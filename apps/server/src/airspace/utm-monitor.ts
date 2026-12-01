@@ -415,16 +415,21 @@ export class UtmMonitor {
     const prev = mine.length > 1 ? mine[mine.length - 2]! : null;
     // The stretch since the previous update (not across a gap in the telemetry).
     const from = prev && cur.t - prev.t <= 3000 ? prev.t : cur.t;
-    for (const other of this.deps.hub.orgDroneStates(orgId)) {
+    // Only the drones connected now can have come close (what the hub holds – nothing is read with
+    // every update, however many drones the organisation has); a closeness reported with one that
+    // is no longer connected is cleared below.
+    const checked = new Set<string>();
+    for (const other of this.deps.hub.connectedDrones(orgId)) {
       if (other.droneId === droneId) continue;
       const key = [droneId, other.droneId].sort().join('|');
+      checked.add(key);
       const o = other.telemetry;
       const theirs = this.recent.get(other.droneId);
       const swarm = this.deps.sameSwarm?.(droneId, other.droneId) ?? false;
       const maxH = swarm ? SWARM_SEPARATION_HORIZONTAL_M : SEPARATION_HORIZONTAL_M;
       const maxV = swarm ? SWARM_SEPARATION_VERTICAL_M : SEPARATION_VERTICAL_M;
       let closest: { h: number; v: number } | null = null;
-      if (t.inAir && other.online && !!o?.inAir && now - o.t < 10_000 && theirs?.length) {
+      if (t.inAir && !!o?.inAir && now - o.t < 10_000 && theirs?.length) {
         const a0 = fixAt(mine, from);
         const b0 = fixAt(theirs, from);
         const b1 = fixAt(theirs, cur.t);
@@ -461,6 +466,14 @@ export class UtmMonitor {
         });
         this.pairs.set(key, { orgId, notificationId: n.id, lastSeen: now });
       } else if (c && now - c.lastSeen > this.clearAfterMs) {
+        this.deps.notifications.resolve(orgId, c.notificationId);
+        this.pairs.delete(key);
+      }
+    }
+    for (const [key, c] of this.pairs) {
+      if (checked.has(key) || c.orgId !== orgId || !key.split('|').includes(droneId)) continue;
+      // The other drone is no longer connected: not close now.
+      if (now - c.lastSeen > this.clearAfterMs) {
         this.deps.notifications.resolve(orgId, c.notificationId);
         this.pairs.delete(key);
       }

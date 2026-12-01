@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { MeDto, OrganisationDto, Permission, Role } from '@athena-sky/shared';
 import { can } from '@athena-sky/shared';
-import { ApiError, api, errorMessage, setUnauthorizedHandler } from '../api/client';
+import { ApiError, api, errorMessage, sessionStarted, setUnauthorizedHandler, signOut } from '../api/client';
 
 interface AuthState {
   me: MeDto | null;
@@ -31,7 +31,12 @@ let shownOrg: string | null = null;
 export const shownOrgId = (): string | null => shownOrg;
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [me, setMe] = useState<MeDto | null>(null);
+  const [me, setMeState] = useState<MeDto | null>(null);
+  // A session shown: the requests of its pages go out (see `signOut`).
+  const setMe = useCallback((m: MeDto | null) => {
+    if (m) sessionStarted();
+    setMeState(m);
+  }, []);
   const [loading, setLoading] = useState(true);
   const [orgId, setOrgIdState] = useState<string | null>(() => localStorage.getItem(ORG_KEY));
   const [org, setOrg] = useState<OrganisationDto | null>(null);
@@ -132,7 +137,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     },
     // Signed out once the server has ended the session (a failure is shown, the session kept).
     logout: async () => {
-      await api('/api/v2/auth/logout', { method: 'POST' });
+      // What the pages ask for meanwhile waits for it – and is not sent once the session ended.
+      await signOut(() => api('/api/v2/auth/logout', { method: 'POST' }));
       sessionReads.current++;
       setMe(null);
     },

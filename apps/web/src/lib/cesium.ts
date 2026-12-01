@@ -15,7 +15,7 @@
  * the vertical datum of the terrain (ion terrain is ellipsoidal, the DEM is above sea level).
  */
 import * as Cesium from 'cesium';
-import { api, errorMessage } from '../api/client';
+import { api, errorMessage, mayRequest } from '../api/client';
 import { ESRI_IMAGERY_URL, SERVER_IMAGERY_URL, clientConfig, type ClientConfig } from './client-config';
 
 export { clientConfig, type ClientConfig };
@@ -40,7 +40,10 @@ function loadTerrarium(z: number, x: number, y: number): Promise<Float32Array | 
   if (!p) {
     p = (async () => {
       try {
-        const res = await fetch(`/api/v2/terrain/tiles/${z}/${x}/${y}.png`, { credentials: 'same-origin' });
+        const path = `/api/v2/terrain/tiles/${z}/${x}/${y}.png`;
+        // Not while signing out (see `signOut`): the view is being left.
+        if (!(await mayRequest(path))) return null;
+        const res = await fetch(path, { credentials: 'same-origin' });
         if (!res.ok) return null;
         const bmp = await createImageBitmap(await res.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
         const canvas = document.createElement('canvas');
@@ -66,7 +69,9 @@ async function demTerrain(): Promise<Cesium.TerrainProvider | string> {
   try {
     const status = await api<{ enabled: boolean }>('/api/v2/terrain');
     if (!status.enabled) return 'no elevation service on this server';
-    const probe = await fetch('/api/v2/terrain/tiles/0/0/0.png', { credentials: 'same-origin' });
+    const first = '/api/v2/terrain/tiles/0/0/0.png';
+    if (!(await mayRequest(first))) return 'signed out';
+    const probe = await fetch(first, { credentials: 'same-origin' });
     if (!probe.ok) return `the elevation tiles could not be loaded: HTTP ${probe.status}`;
   } catch (err) {
     return `the elevation service could not be reached: ${errorMessage(err)}`;

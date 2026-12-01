@@ -8,15 +8,6 @@ import { getFlight, loadSampleSpreadAsync, loadTrackAsync, runAnalysis, runCompl
  * Used for live flights (when the recorder closes them) and uploaded logs.
  */
 export async function finalizeFlight(ctx: Pick<AppContext, 'db' | 'webhooks' | 'logbook' | 'log' | 'airspace'> & Partial<Pick<AppContext, 'maintenance'>>, flightId: string): Promise<void> {
-  // Each step is isolated: a failure is logged and never loses the stored flight or its log file.
-  const step = <T>(name: string, fn: () => T): T | null => {
-    try {
-      return fn();
-    } catch (err) {
-      ctx.log.error({ err, flightId, step: name }, 'post-flight step failed');
-      return null;
-    }
-  };
   // In slices (the event loop is given back in between): a long flight – read once, analysed,
   // checked among large zones – never holds up the live traffic of the other organisations. Of
   // its samples are read the track (what route and compliance checks need of every sample) and
@@ -24,6 +15,7 @@ export async function finalizeFlight(ctx: Pick<AppContext, 'db' | 'webhooks' | '
   const track = await loadTrackAsync(ctx.db, flightId);
   const spread = await loadSampleSpreadAsync(ctx.db, flightId, MAX_ANALYSIS_SAMPLES);
   ctx.db.run('UPDATE flights SET track_preview = ? WHERE id = ?', JSON.stringify(trackPreview(track)), flightId);
+  // Each step is isolated: a failure is logged and never loses the stored flight or its log file.
   const later = async <T>(name: string, fn: () => Promise<T>): Promise<T | null> => {
     try {
       return await fn();
@@ -51,6 +43,6 @@ export async function finalizeFlight(ctx: Pick<AppContext, 'db' | 'webhooks' | '
     }
   }
   ctx.logbook.onFlightClosed(row.org_id, flightId);
-  // New flight hours and health metrics: maintenance due dates and predictive alerts.
-  step('maintenance', () => ctx.maintenance?.check(flight.droneId));
+  // New flight hours and health metrics: maintenance due dates and predictive alerts (a slice at a time).
+  await later('maintenance', () => ctx.maintenance?.checkAsync(flight.droneId) ?? Promise.resolve());
 }

@@ -13,7 +13,11 @@ import type { AppContext } from '../context';
 import { orgAccess } from '../auth/auth';
 import { parseJson } from '../db/database';
 import { resolveRange, zonedDay } from '../lib/util';
-import { FLIGHT_SELECT, flightDto, recentAlerts, trackPreviewAsync } from '../flights/flight-service';
+import { FLIGHT_SELECT, flightDto, recentAlertsSteps, trackPreviewAsync } from '../flights/flight-service';
+import { activitySteps, droneStatsOf, operatorStatsOf } from '../flights/activity';
+import { pacer, runSliced } from '../lib/slice';
+import { flightsByRowid, periodPageSteps } from '../flights/windows';
+import { turns } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
 const RangeQuery = Type.Object({
@@ -41,66 +45,8 @@ export const LOCATIONS_PAGE_MAX = 2000;
 export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db, hub } = ctx;
 
-  const droneStats = (orgId: string, from: string, to: string, fleetId: string | null): DroneStatsDto[] =>
-    db
-      .all<any>(
-        `SELECT d.id, d.name, fl.name AS fleet_name,
-                COUNT(f.id) AS flights, COALESCE(SUM(f.duration_s), 0) AS flight_time, COALESCE(SUM(f.distance_m), 0) AS distance,
-                MAX(f.started_at) AS last_flight, AVG(f.health_score) AS health, COUNT(DISTINCT f.pilot_id) AS pilots
-           FROM drones d
-           LEFT JOIN fleets fl ON fl.id = d.fleet_id
-           LEFT JOIN flights f ON f.drone_id = d.id AND f.started_at BETWEEN ? AND ?
-          WHERE d.org_id = ? AND (? IS NULL OR d.fleet_id = ?)
-          GROUP BY d.id ORDER BY flight_time DESC, flights DESC, d.name`,
-        from,
-        to,
-        orgId,
-        fleetId,
-        fleetId,
-      )
-      .map((r) => ({
-        droneId: r.id,
-        name: r.name,
-        fleetName: r.fleet_name ?? null,
-        flights: r.flights,
-        flightTimeS: r.flight_time,
-        distanceM: r.distance,
-        lastFlightAt: r.last_flight ?? null,
-        avgDurationS: r.flights ? r.flight_time / r.flights : 0,
-        avgHealthScore: r.health === null ? null : Math.round(r.health),
-        pilots: r.pilots,
-      }));
-
-  const operatorStats = (orgId: string, from: string, to: string, fleetId: string | null): OperatorStatsDto[] =>
-    db
-      .all<any>(
-        `SELECT u.id, u.name, u.email, m.role,
-                COUNT(f.id) AS flights, COALESCE(SUM(f.duration_s), 0) AS flight_time, COALESCE(SUM(f.distance_m), 0) AS distance,
-                MAX(f.started_at) AS last_flight, COUNT(DISTINCT f.drone_id) AS drones, COALESCE(MAX(f.duration_s), 0) AS longest
-           FROM memberships m
-           JOIN users u ON u.id = m.user_id
-           LEFT JOIN flights f ON f.pilot_id = u.id AND f.org_id = m.org_id AND f.started_at BETWEEN ? AND ?
-                AND (? IS NULL OR f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?))
-          WHERE m.org_id = ?
-          GROUP BY u.id ORDER BY flight_time DESC, flights DESC, u.name`,
-        from,
-        to,
-        fleetId,
-        fleetId,
-        orgId,
-      )
-      .filter((r) => r.flights > 0 || can(r.role, 'drone.control'))
-      .map((r) => ({
-        userId: r.id,
-        name: r.name,
-        email: r.email,
-        flights: r.flights,
-        flightTimeS: r.flight_time,
-        distanceM: r.distance,
-        lastFlightAt: r.last_flight ?? null,
-        dronesFlown: r.drones,
-        longestFlightS: r.longest,
-      }));
+  /** The drones of a fleet (null: no fleet asked for). */
+  const fleetDrones = (fleetId: string | null): Set<string> | null => (fleetId ? new Set(db.all<{ id: string }>('SELECT id FROM drones WHERE fleet_id = ?', fleetId).map((r) => r.id)) : null);
 
   app.get<{ Params: Static<typeof OrgParams>; Querystring: Q }>(
     '/api/v2/organisations/:orgId/analytics/dashboard',
@@ -112,42 +58,29 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
       const f = from.toISOString();
       const t = to.toISOString();
       const fleetId = req.query.fleetId || null;
-      const agg = db.get<any>(
-        `SELECT COUNT(*) AS flights, COALESCE(SUM(f.duration_s), 0) AS time, COALESCE(SUM(f.distance_m), 0) AS dist
-           FROM flights f JOIN drones d ON d.id = f.drone_id
-          WHERE f.org_id = ? AND f.started_at BETWEEN ? AND ? AND (? IS NULL OR d.fleet_id = ?)`,
-        a.orgId,
-        f,
-        t,
-        fleetId,
-        fleetId,
-      )!;
+      // The flights of the period summed up a page at a time (see flights/activity.ts) – in all, per
+      // day of the viewer's time zone (a flight at 07:00 in Taipei is on that day, not the UTC day
+      // before), per drone and per pilot.
+      const day = zonedDay(req.query.tz);
+      const inFleet = fleetDrones(fleetId);
+      const activity = await runSliced(activitySteps(db, a.orgId, f, t, { drones: inFleet, day }));
       const drones = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM drones WHERE org_id = ? AND (? IS NULL OR fleet_id = ?)', a.orgId, fleetId, fleetId)!.n;
       const members = db.all<{ role: string }>('SELECT role FROM memberships WHERE org_id = ?', a.orgId);
-      const fleetDroneIds = new Set(db.all<{ id: string }>('SELECT id FROM drones WHERE org_id = ? AND (? IS NULL OR fleet_id = ?)', a.orgId, fleetId, fleetId).map((r) => r.id));
-      const live = hub.orgDroneStates(a.orgId).filter((d) => d.online && fleetDroneIds.has(d.droneId));
+      // The drones connected now (of the fleet): what the hub holds, not a read of every drone.
+      const live = hub.onlineDroneStates(a.orgId).filter((d) => !inFleet || inFleet.has(d.droneId));
       const onlineUsers = hub.onlineUsers(a.orgId);
-      // Days of the viewer's time zone: a flight at 07:00 in Taipei is on that day, not the UTC day before.
-      const day = zonedDay(req.query.tz);
       const perDay = new Map<string, { flights: number; flightTimeS: number }>();
       for (const d of daysBetween(day(from), day(to))) perDay.set(d, { flights: 0, flightTimeS: 0 });
-      for (const r of db.all<{ started_at: string; duration_s: number }>(
-        `SELECT f.started_at, f.duration_s FROM flights f JOIN drones d ON d.id = f.drone_id
-          WHERE f.org_id = ? AND f.started_at BETWEEN ? AND ? AND (? IS NULL OR d.fleet_id = ?)`,
-        a.orgId,
-        f,
-        t,
-        fleetId,
-        fleetId,
-      )) {
-        const k = day(r.started_at);
-        const cur = perDay.get(k) ?? { flights: 0, flightTimeS: 0 };
-        perDay.set(k, { flights: cur.flights + 1, flightTimeS: cur.flightTimeS + (r.duration_s ?? 0) });
-      }
-      const alerts = recentAlerts(db, a.orgId, f, t, fleetId);
+      for (const [k, v] of activity.perDay) perDay.set(k, v);
+      // Each part in a turn of its own (see runSliced): a large organisation's never holds up the server.
+      const alerts = await runSliced(recentAlertsSteps(db, a.orgId, f, t, fleetId));
+      await turns.next();
       const recent = db
         .all(`${FLIGHT_SELECT} WHERE f.org_id = ? AND f.started_at BETWEEN ? AND ? AND (? IS NULL OR d.fleet_id = ?) ORDER BY f.started_at DESC LIMIT 10`, a.orgId, f, t, fleetId, fleetId)
         .map(flightDto);
+      const topDrones = droneStatsOf(db, a.orgId, fleetId, activity).slice(0, 5);
+      await turns.next();
+      const topPilots = operatorStatsOf(db, a.orgId, activity).slice(0, 5);
       return {
         range: { from: f, to: t },
         fleetId,
@@ -155,10 +88,10 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
           drones,
           members: members.length,
           pilots: members.filter((m) => can(m.role as never, 'drone.control')).length,
-          flights: agg.flights,
-          flightTimeS: agg.time,
-          distanceM: agg.dist,
-          avgFlightS: agg.flights ? agg.time / agg.flights : 0,
+          flights: activity.flights,
+          flightTimeS: activity.time.value,
+          distanceM: activity.distance.value,
+          avgFlightS: activity.flights ? activity.time.value / activity.flights : 0,
           dronesOnline: live.length,
           // Online: a live connection, or the person asking (whose live connection may still be opening).
           pilotsOnline: new Set([...onlineUsers.filter((u) => can(u.role as never, 'drone.control')).map((u) => u.userId), ...(can(a.role, 'drone.control') ? [a.userId] : [])]).size,
@@ -166,8 +99,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
           alerts: alerts.length,
         },
         flightsPerDay: [...perDay.entries()].sort(([x], [y]) => x.localeCompare(y)).map(([date, v]) => ({ date, ...v })),
-        topDrones: droneStats(a.orgId, f, t, fleetId).slice(0, 5),
-        topPilots: operatorStats(a.orgId, f, t, fleetId).slice(0, 5),
+        topDrones,
+        topPilots,
         recentFlights: recent,
         alerts,
       };
@@ -181,8 +114,10 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
       const a = orgAccess(db, req, req.params.orgId, 'analytics.view');
       const { from, to } = resolveRange(req.query.from, req.query.to, 365);
       const fleetId = req.query.fleetId || null;
-      const drones = droneStats(a.orgId, from.toISOString(), to.toISOString(), fleetId);
-      const operators = operatorStats(a.orgId, from.toISOString(), to.toISOString(), fleetId);
+      // The flights of the period summed up a page at a time (see flights/activity.ts).
+      const activity = await runSliced(activitySteps(db, a.orgId, from.toISOString(), to.toISOString(), { drones: fleetDrones(fleetId) }));
+      const drones = droneStatsOf(db, a.orgId, fleetId, activity);
+      const operators = operatorStatsOf(db, a.orgId, activity);
       const byHours = [...operators].sort((x, y) => y.flightTimeS - x.flightTimeS);
       const byFlights = [...operators].sort((x, y) => y.flights - x.flights);
       return {
@@ -215,22 +150,49 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
       const droneId = req.query.droneId || null;
       const limit = req.query.limit ?? LOCATIONS_PAGE_MAX;
       const offset = req.query.offset ?? 0;
-      // Stored as {"compliant": true|false, …}; NULL until checked.
-      const compliantSql = `CASE WHEN json_valid(f.compliance) THEN json_extract(f.compliance, '$.compliant') END`;
-      const where = `f.org_id = ? AND f.started_at BETWEEN ? AND ? AND (? IS NULL OR d.fleet_id = ?) AND (? IS NULL OR f.drone_id = ?) AND f.start_lat IS NOT NULL`;
-      const args = [a.orgId, from.toISOString(), to.toISOString(), fleetId, fleetId, droneId, droneId];
-      // The summary counts every flight of the period, whatever the page and the compliance filter.
-      const sum = db.get<{ flights: number; compliant: number | null; non_compliant: number | null }>(
-        `SELECT COUNT(*) AS flights, SUM(c = 1) AS compliant, SUM(c = 0) AS non_compliant
-           FROM (SELECT ${compliantSql} AS c FROM flights f JOIN drones d ON d.id = f.drone_id WHERE ${where})`,
-        ...args,
-      )!;
+      // Whether a flight was compliant is kept from its compliance check (stored as {"compliant":
+      // true|false, …}; NULL until checked) in the index of the organisation's flights (migration
+      // 23): the flights are counted and paged there – no flight's row read – a window of their
+      // start at a time (see flights/windows.ts), then the page's flights read by themselves.
+      let where = ' AND f.start_lat IS NOT NULL';
+      const args: string[] = [];
+      if (fleetId) {
+        where += ' AND f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)';
+        args.push(fleetId);
+      }
+      if (droneId) {
+        where += ' AND f.drone_id = ?';
+        args.push(droneId);
+      }
       const filter = req.query.compliance;
-      const filterSql = filter === 'compliant' ? ` AND ${compliantSql} = 1` : filter === 'non_compliant' ? ` AND ${compliantSql} = 0` : filter === 'unchecked' ? ` AND ${compliantSql} IS NULL` : '';
-      const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM flights f JOIN drones d ON d.id = f.drone_id WHERE ${where}${filterSql}`, ...args)!.n;
-      const rows = db.all<any>(`${FLIGHT_SELECT} WHERE ${where}${filterSql} ORDER BY f.started_at DESC, f.id LIMIT ? OFFSET ?`, ...args, limit, offset);
+      const filterSql = filter === 'compliant' ? ' AND f.compliant = 1' : filter === 'non_compliant' ? ' AND f.compliant = 0' : filter === 'unchecked' ? ' AND f.compliant IS NULL' : '';
+      type Counts = { flights: number; compliant: number; non_compliant: number; unchecked: number };
+      const kept = (c: Counts) => (filter === 'compliant' ? c.compliant : filter === 'non_compliant' ? c.non_compliant : filter === 'unchecked' ? c.unchecked : c.flights);
+      // The summary counts every flight of the period, whatever the page and the compliance filter
+      // (and how many the filter keeps – in the same pass).
+      const { sums: sum, rowids } = await runSliced(
+        periodPageSteps<Counts>(db, {
+          orgId: a.orgId,
+          from: from.toISOString(),
+          to: to.toISOString(),
+          where,
+          args,
+          sums: 'COUNT(*) AS flights, SUM(f.compliant = 1) AS compliant, SUM(f.compliant = 0) AS non_compliant, SUM(f.compliant IS NULL) AS unchecked',
+          keys: ['flights', 'compliant', 'non_compliant', 'unchecked'],
+          pageWhere: filterSql,
+          pageCount: kept,
+          order: 'f.started_at DESC, f.id',
+          offset,
+          limit,
+        }),
+      );
+      const total = kept(sum);
+      const rows = await runSliced(flightsByRowid(db, rowids, (r) => r));
       const points: LocationPointDto[] = [];
+      // A turn at a time (each flight's track is made the first time it is shown).
+      const pace = pacer();
       for (const r of rows) {
+        await pace();
         const fd = flightDto(r);
         // Stored with the flight (read from its samples the first time, a page at a time).
         const track = await trackPreviewAsync(db, r);
@@ -250,8 +212,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
           track,
         });
       }
-      const compliant = sum.compliant ?? 0;
-      const nonCompliant = sum.non_compliant ?? 0;
+      const compliant = sum.compliant;
+      const nonCompliant = sum.non_compliant;
       return {
         range: { from: from.toISOString(), to: to.toISOString() },
         points,

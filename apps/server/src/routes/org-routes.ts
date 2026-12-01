@@ -352,7 +352,7 @@ export function registerOrgRoutes(app: FastifyInstance, ctx: AppContext): void {
     { schema: { tags: ['realtime'], summary: 'Drones and users connected right now', params: OrgParams } },
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId);
-      return { drones: hub.orgDroneStates(a.orgId).filter((d) => d.online), users: hub.onlineUsers(a.orgId) };
+      return { drones: hub.onlineDroneStates(a.orgId), users: hub.onlineUsers(a.orgId) };
     },
   );
 

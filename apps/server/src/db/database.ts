@@ -1,5 +1,6 @@
 import { chmodSync, closeSync, openSync } from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import { MIGRATIONS } from './schema';
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
@@ -89,15 +90,79 @@ export class Db {
     }
   }
 
+  /** The thread that checkpoints the WAL (see `checkpointInBackground`), while it runs. */
+  private checkpointer: Worker | null = null;
+
+  /**
+   * Checkpoints of the write-ahead log – copying what was written into the database file – in a
+   * thread of their own. SQLite makes one every ~4 MB written, in the statement that writes:
+   * ~15–30 ms with the event loop held. This connection makes none (`wal_autocheckpoint = 0`);
+   * the thread's connection makes one every `everyMs` (the server's writes never wait for it).
+   * Should the thread stop, this connection makes them again.
+   */
+  checkpointInBackground(file: string, everyMs = CHECKPOINT_EVERY_MS): void {
+    if (this.checkpointer) return;
+    const worker = new Worker(CHECKPOINTER, { eval: true, workerData: { file, everyMs } });
+    worker.unref();
+    const fallBack = () => {
+      if (this.checkpointer !== worker) return;
+      this.checkpointer = null;
+      try {
+        this.raw.exec(`PRAGMA wal_autocheckpoint = ${AUTO_CHECKPOINT_PAGES}`);
+      } catch {
+        // closed meanwhile
+      }
+    };
+    worker.on('error', fallBack);
+    worker.on('exit', fallBack);
+    this.checkpointer = worker;
+    this.raw.exec('PRAGMA wal_autocheckpoint = 0');
+  }
+
   close(): void {
+    const worker = this.checkpointer;
+    this.checkpointer = null;
+    // The thread closes its connection (the last one closed checkpoints what is left).
+    worker?.postMessage('stop');
     this.cache.clear();
     this.raw.close();
   }
 }
 
+/** How often the checkpoint thread checkpoints (ms). */
+const CHECKPOINT_EVERY_MS = 500;
+/** SQLite's own checkpoints: every this many pages written (its default). */
+const AUTO_CHECKPOINT_PAGES = 1000;
+
+/** The checkpoint thread (see `Db.checkpointInBackground`). */
+const CHECKPOINTER = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(workerData.file);
+db.exec('PRAGMA busy_timeout = 0');
+const timer = setInterval(() => {
+  try {
+    db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+  } catch {
+    // busy or locked: the next time
+  }
+}, workerData.everyMs);
+parentPort.on('message', (m) => {
+  if (m !== 'stop') return;
+  clearInterval(timer);
+  try {
+    db.close();
+  } catch {
+    // already gone
+  }
+  parentPort.close();
+});
+`;
+
 export function openDb(file: string): Db {
   const db = new Db(file);
   db.migrate();
+  if (file !== ':memory:') db.checkpointInBackground(file);
   return db;
 }
 

@@ -7,8 +7,10 @@ import { REPORT_SECTIONS } from '@athena-sky/shared';
 import type { Db } from '../db/database';
 import { csvCell } from '../lib/csv';
 import { parseJson } from '../db/database';
-import type { MaintenanceService } from '../maintenance/maintenance-service';
+import { OverdueLookup, type MaintenanceService } from '../maintenance/maintenance-service';
+import { badRequest } from '../lib/errors';
 import { runAtOnce, type Steps } from '../lib/slice';
+import { periodPageSteps } from '../flights/windows';
 
 export interface ReportOptions {
   from: string;
@@ -47,33 +49,62 @@ export function buildReport(db: Db, maintenance: MaintenanceService, orgId: stri
   return runAtOnce(buildReportSteps(db, maintenance, orgId, opts));
 }
 
+/**
+ * Flights a report covers at most: a longer period of a busy organisation is refused, saying so
+ * (each flight is held in memory while the report is made).
+ */
+export const REPORT_MAX_FLIGHTS = 20_000;
+/** Flights read per page (each page a step). */
+const REPORT_PAGE = 500;
+
 /** The report, a few flights (or a section) at a time (see `runSliced`): a long period never holds up the server. */
 export function* buildReportSteps(db: Db, maintenance: MaintenanceService, orgId: string, opts: ReportOptions): Steps<ReportDto> {
   const sections = opts.sections?.length ? opts.sections : [...REPORT_SECTIONS];
-  const rows = db.all<FlightRow>(
-    `SELECT f.id, f.drone_id, d.name AS drone_name, f.pilot_id, u.name AS pilot_name, f.mission_id, m.name AS mission_name, f.started_at,
-            f.duration_s, f.distance_m, f.max_alt_m, f.battery_start, f.battery_end, f.health_score, f.compliance, a.metrics, a.findings
-       FROM flights f JOIN drones d ON d.id = f.drone_id LEFT JOIN users u ON u.id = f.pilot_id LEFT JOIN missions m ON m.id = f.mission_id
-       LEFT JOIN flight_analyses a ON a.flight_id = f.id
-      WHERE f.org_id = ? AND f.started_at >= ? AND f.started_at <= ?
-        AND (? IS NULL OR d.fleet_id = ?) AND (? IS NULL OR f.drone_id = ?) AND (? IS NULL OR f.pilot_id = ?)
-      ORDER BY f.started_at`,
+  // The flights of the period (and filters): counted in the index of the organisation's flights
+  // first – a window of their start at a time (see flights/windows.ts) – then read a page at a time
+  // in the order of their start.
+  const conds = ['f.org_id = ?', 'f.started_at >= ?', 'f.started_at <= ?'];
+  const args: string[] = [orgId, opts.from, opts.to];
+  if (opts.fleetId) {
+    conds.push('f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)');
+    args.push(opts.fleetId);
+  }
+  if (opts.droneId) {
+    conds.push('f.drone_id = ?');
+    args.push(opts.droneId);
+  }
+  if (opts.pilotId) {
+    conds.push('f.pilot_id = ?');
+    args.push(opts.pilotId);
+  }
+  const where = conds.join(' AND ');
+  const counted = yield* periodPageSteps<{ n: number }>(db, {
     orgId,
-    opts.from,
-    opts.to,
-    opts.fleetId ?? null,
-    opts.fleetId ?? null,
-    opts.droneId ?? null,
-    opts.droneId ?? null,
-    opts.pilotId ?? null,
-    opts.pilotId ?? null,
-  );
+    from: opts.from,
+    to: opts.to,
+    where: conds
+      .slice(3)
+      .map((c) => ` AND ${c}`)
+      .join(''),
+    args: args.slice(3),
+    sums: 'COUNT(*) AS n',
+    keys: ['n'],
+    order: 'f.started_at DESC',
+    offset: 0,
+    limit: 0,
+  });
+  const count = counted.sums.n;
+  if (count > REPORT_MAX_FLIGHTS) {
+    throw badRequest(`The report would cover ${count} flights – at most ${REPORT_MAX_FLIGHTS} fit in one: choose a shorter period, or a fleet, drone or pilot`);
+  }
+  // Whether each flight was flown with overdue maintenance: each drone's tasks and flights read once.
+  const overdueAt = new OverdueLookup(db);
   const toRow = (f: FlightRow): ReportFlightRow & { droneId: string; pilotId: string | null; warnings: number; criticals: number; batteryRate: number | null; overdue: string[]; violations: string[]; durationS: number; distanceM: number } => {
     const metrics = parseJson<Record<string, number>>(f.metrics, {});
     const findings = parseJson<{ severity: string; code: string }[]>(f.findings, []);
     const compliance = parseJson<ComplianceDto | null>(f.compliance, null);
     const violations = (compliance?.violations ?? []).map((v) => v.type);
-    const overdue = maintenance.overdueAt(f.drone_id, f.started_at);
+    const overdue = overdueAt.at(f.drone_id, f.started_at);
     const issues = [...(compliance?.violations ?? []).map((v) => v.message), ...overdue.map((n) => `Flown with overdue maintenance: ${n}`)];
     return {
       id: f.id,
@@ -102,9 +133,33 @@ export function* buildReportSteps(db: Db, maintenance: MaintenanceService, orgId
     };
   };
   const flights: ReturnType<typeof toRow>[] = [];
-  for (let i = 0; i < rows.length; i++) {
-    if (i % 16 === 15) yield;
-    flights.push(toRow(rows[i]!));
+  // After the last flight read: from its start on in the index (those started at the same moment
+  // told apart by their rowid).
+  let after: [string, number] = [opts.from, -1];
+  const pageWhere = where.replace('f.started_at >= ?', 'f.started_at >= ? AND (f.started_at > ? OR f.rowid > ?)');
+  for (;;) {
+    const page = db.all<FlightRow & { rid: number }>(
+      `SELECT f.rowid AS rid, f.id, f.drone_id, d.name AS drone_name, f.pilot_id, u.name AS pilot_name, f.mission_id, m.name AS mission_name, f.started_at,
+              f.duration_s, f.distance_m, f.max_alt_m, f.battery_start, f.battery_end, f.health_score, f.compliance, a.metrics, a.findings
+         FROM flights f JOIN drones d ON d.id = f.drone_id LEFT JOIN users u ON u.id = f.pilot_id LEFT JOIN missions m ON m.id = f.mission_id
+         LEFT JOIN flight_analyses a ON a.flight_id = f.id
+        WHERE ${pageWhere}
+        ORDER BY f.started_at, f.rowid LIMIT ${REPORT_PAGE}`,
+      args[0],
+      after[0],
+      ...after,
+      ...args.slice(2),
+    );
+    for (let i = 0; i < page.length; i++) {
+      if (i % 16 === 15) yield;
+      const f = page[i]!;
+      yield* overdueAt.prepare(f.drone_id);
+      flights.push(toRow(f));
+    }
+    if (page.length < REPORT_PAGE) break;
+    const last = page[page.length - 1]!;
+    after = [last.started_at, last.rid];
+    yield;
   }
   yield;
   const totalS = (fs: typeof flights) => fs.reduce((s, f) => s + f.durationS, 0);
@@ -130,7 +185,9 @@ export function* buildReportSteps(db: Db, maintenance: MaintenanceService, orgId
       for (const f of flights) {
         const k = key(f);
         if (!k) continue;
-        by.set(k, [...(by.get(k) ?? []), f]);
+        const list = by.get(k);
+        if (list) list.push(f);
+        else by.set(k, [f]);
       }
       return [...by.entries()]
         .map(([id, fs]) => {
@@ -191,7 +248,7 @@ export function* buildReportSteps(db: Db, maintenance: MaintenanceService, orgId
   }
   yield;
   if (sections.includes('maintenance')) {
-    const ov = maintenance.overview(orgId);
+    const ov = yield* maintenance.overviewSteps(orgId);
     const scope = new Set(
       db
         .all<{ id: string }>('SELECT id FROM drones WHERE org_id = ? AND (? IS NULL OR fleet_id = ?) AND (? IS NULL OR id = ?)', orgId, opts.fleetId ?? null, opts.fleetId ?? null, opts.droneId ?? null, opts.droneId ?? null)

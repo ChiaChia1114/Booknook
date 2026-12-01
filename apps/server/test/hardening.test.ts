@@ -165,6 +165,17 @@ describe('names', () => {
       // Migration 22: the points of authorisations' volumes.
       a.ctx.db.run('DROP INDEX authorizations_org_open');
       a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN points');
+      // Migration 23: what the lists, counts and sums of flights go through.
+      for (const trigger of ['flights_compliant_inserted', 'flights_compliant_checked']) a.ctx.db.run(`DROP TRIGGER ${trigger}`);
+      for (const index of ['flights_org_list', 'flights_drone_usage', 'drones_fleet']) a.ctx.db.run(`DROP INDEX ${index}`);
+      a.ctx.db.run('ALTER TABLE flights DROP COLUMN compliant');
+      a.ctx.db.run('CREATE INDEX flights_drone ON flights(drone_id, started_at)');
+      // A flight checked then: whether it was compliant is read from its check (migration 23).
+      a.ctx.db.run(
+        `INSERT INTO flights (id, org_id, drone_id, source, status, started_at, created_at, compliance) VALUES ('00000000-0000-4000-8000-0000000000f1', ?, ?, 'upload', 'completed', '2026-01-01T10:00:00.000Z', '2026-01-01T10:00:00.000Z', '{"compliant":false,"violations":[]}')`,
+        v.orgId,
+        d.id,
+      );
       // Migrations 17 and 18: requests decided by an external flight authority.
       a.ctx.db.run('DROP INDEX authorizations_authority');
       a.ctx.db.run('DROP INDEX authorizations_authority_open');
@@ -228,6 +239,11 @@ describe('names', () => {
         // The points of their volumes (migration 22): a corridor's line, a cylinder 1.
         const points = (ref: string) => b.ctx.db.get<{ points: number }>('SELECT points FROM authorizations WHERE reference = ?', ref)!.points;
         expect([points('ATH-C5'), points('ATH-OLD')]).toEqual([3, 1]);
+        // Whether the flight checked then was compliant (migration 23), and kept as it is checked again.
+        const compliant = () => b.ctx.db.get<{ c: number | null }>("SELECT compliant AS c FROM flights WHERE id = '00000000-0000-4000-8000-0000000000f1'")!.c;
+        expect(compliant()).toBe(0);
+        b.ctx.db.run(`UPDATE flights SET compliance = '{"compliant":true,"violations":[]}' WHERE id = '00000000-0000-4000-8000-0000000000f1'`);
+        expect(compliant()).toBe(1);
       } finally {
         await b.close();
       }

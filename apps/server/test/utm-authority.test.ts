@@ -810,9 +810,12 @@ describe('upgrades and address changes', () => {
       first.ctx.db.run("UPDATE authorizations SET status = 'cancelled', authority_state = 'closed', authority_error = 'unreachable (fetch failed)' WHERE id = ?", stale.id);
       first.ctx.db.run("UPDATE authorizations SET status = 'cancelled', authority_state = 'closed', authority_error = 'Could not withdraw the flight plan: unreachable (fetch failed)' WHERE id = ?", givenUp.id);
       first.ctx.db.run("UPDATE authorizations SET authority_error = 'unreachable (fetch failed)' WHERE id = ?", open.id);
-      // Migrations 21 and 22 run again too: as before them, without their indexes and column.
-      for (const index of ['missions_org_updated', 'authorizations_org_window', 'authorizations_org_list', 'authorizations_public', 'authorizations_org_open']) first.ctx.db.run(`DROP INDEX ${index}`);
+      // Migrations 21 to 23 run again too: as before them, without their indexes, triggers and columns.
+      for (const index of ['missions_org_updated', 'authorizations_org_window', 'authorizations_org_list', 'authorizations_public', 'authorizations_org_open', 'flights_org_list', 'flights_drone_usage', 'drones_fleet']) first.ctx.db.run(`DROP INDEX ${index}`);
+      for (const trigger of ['flights_compliant_inserted', 'flights_compliant_checked']) first.ctx.db.run(`DROP TRIGGER ${trigger}`);
       first.ctx.db.run('ALTER TABLE authorizations DROP COLUMN points');
+      first.ctx.db.run('ALTER TABLE flights DROP COLUMN compliant');
+      first.ctx.db.run('CREATE INDEX flights_drone ON flights(drone_id, started_at)');
       first.ctx.db.run('UPDATE schema_version SET version = 19');
       await first.close();
       const second = await startServer({ dataDir, config, authorityPollMs: 3_600_000 });

@@ -81,7 +81,8 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
 
   app.get<{ Params: Static<typeof OrgParams> }>('/api/v2/organisations/:orgId/maintenance', { schema: { ...tag, summary: 'Maintenance overview: due tasks and predictive alerts per drone', params: OrgParams } }, async (req) => {
     const a = orgAccess(db, req, req.params.orgId);
-    return maintenance.overview(a.orgId);
+    // A drone at a time (see runSliced): a large fleet with long histories never holds up the server.
+    return runSliced(maintenance.overviewSteps(a.orgId));
   });
 
   app.get<{ Params: Static<typeof DroneParams> }>(
@@ -213,23 +214,34 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
       // busy organisation's heatmap never holds up the live connections or anyone's requests.
       const heatmap = await runSliced(
         (function* (): Steps<HeatmapDto> {
-          const flights = db.all<{ id: string }>(
-            `SELECT f.id FROM flights f JOIN drones d ON d.id = f.drone_id
-              WHERE f.org_id = ? AND f.started_at >= ? AND f.started_at <= ? AND (? IS NULL OR d.fleet_id = ?)
-              ORDER BY f.started_at DESC`,
-            a.orgId,
-            from.toISOString(),
-            to.toISOString(),
-            fleetId,
-            fleetId,
-          );
+          // The flights of the period, the most recent first, a page at a time (in the index of the
+          // organisation's flights) – only as many as it takes to fill the heatmap.
+          function* flights(): Generator<{ id: string }, void, void> {
+            let before: [string, number] | null = null;
+            for (;;) {
+              const page: { id: string; started_at: string; rid: number }[] = db.all<{ id: string; started_at: string; rid: number }>(
+                `SELECT f.id, f.started_at, f.rowid AS rid FROM flights f
+                  WHERE f.org_id = ? AND f.started_at >= ? AND f.started_at <= ?${fleetId ? ' AND f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)' : ''}${before ? ' AND (f.started_at < ? OR f.rowid < ?)' : ''}
+                  ORDER BY f.started_at DESC, f.rowid DESC LIMIT 200`,
+                a.orgId,
+                from.toISOString(),
+                before ? before[0] : to.toISOString(),
+                ...(fleetId ? [fleetId] : []),
+                ...(before ?? []),
+              );
+              yield* page;
+              if (page.length < 200) return;
+              const last = page[page.length - 1]!;
+              before = [last.started_at, last.rid];
+            }
+          }
           const room = heatmapRooms.pop() ?? new Float64Array(2 * HEATMAP_POINTS);
           try {
             let n = 0;
             let minLat = Infinity;
             let maxLat = -Infinity;
             const full = () => n >= HEATMAP_POINTS;
-            for (const f of flights) {
+            for (const f of flights()) {
               if (full()) break;
               yield* samplePagesSteps(
                 db,
@@ -279,48 +291,80 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
   app.get<{ Params: Static<typeof OrgParams>; Querystring: Static<typeof TrendQuery> }>(
     '/api/v2/organisations/:orgId/analytics/trends',
     { schema: { tags: ['analytics'], summary: 'Trend of a per-flight metric with anomalies (robust z-score) and daily means', params: OrgParams, querystring: TrendQuery } },
-    async (req): Promise<TrendDto> => {
+    async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId, 'analytics.view');
-      const m = TREND_METRICS[req.query.metric];
+      const metric = req.query.metric;
+      const m = TREND_METRICS[metric];
       if (!m) throw badRequest(`Unknown metric; one of ${Object.keys(TREND_METRICS).join(', ')}`);
       const { from, to } = resolveRange(req.query.from, req.query.to, 90, 731);
-      const rows = db.all<{ id: string; started_at: string; drone_name: string; metrics: string | null; v: number | null }>(
-        `SELECT f.id, f.started_at, d.name AS drone_name, a.metrics, ${m.source === 'flight' ? `f.${FLIGHT_COLUMN[req.query.metric]}` : 'NULL'} AS v
-           FROM flights f JOIN drones d ON d.id = f.drone_id LEFT JOIN flight_analyses a ON a.flight_id = f.id
-          WHERE f.org_id = ? AND f.started_at >= ? AND f.started_at <= ? AND (? IS NULL OR d.fleet_id = ?) AND (? IS NULL OR f.drone_id = ?)
-          ORDER BY f.started_at`,
-        a.orgId,
-        from.toISOString(),
-        to.toISOString(),
-        req.query.fleetId ?? null,
-        req.query.fleetId ?? null,
-        req.query.droneId ?? null,
-        req.query.droneId ?? null,
+      const fleetId = req.query.fleetId ?? null;
+      const droneId = req.query.droneId ?? null;
+      const tz = req.query.tz;
+      // The flights of the period read a page at a time in the order of their start, the values
+      // computed in steps (see runSliced) and written in parts: a long period of a busy
+      // organisation never holds up the server.
+      const trend = await runSliced(
+        (function* (): Steps<TrendDto> {
+          const vals: { r: { id: string; started_at: string; drone_name: string }; value: number }[] = [];
+          // After the last flight read: from its start on in the index (those started at the same
+          // moment told apart by their rowid).
+          let after: [string, number] = [from.toISOString(), -1];
+          for (;;) {
+            const page = db.all<{ rid: number; id: string; started_at: string; drone_name: string; metrics: string | null; v: number | null }>(
+              `SELECT f.rowid AS rid, f.id, f.started_at, d.name AS drone_name, a.metrics, ${m.source === 'flight' ? `f.${FLIGHT_COLUMN[metric]}` : 'NULL'} AS v
+                 FROM flights f JOIN drones d ON d.id = f.drone_id LEFT JOIN flight_analyses a ON a.flight_id = f.id
+                WHERE f.org_id = ? AND f.started_at >= ? AND f.started_at <= ?${fleetId ? ' AND d.fleet_id = ?' : ''}${droneId ? ' AND f.drone_id = ?' : ''}
+                  AND (f.started_at > ? OR f.rowid > ?)
+                ORDER BY f.started_at, f.rowid LIMIT 1000`,
+              a.orgId,
+              after[0],
+              to.toISOString(),
+              ...(fleetId ? [fleetId] : []),
+              ...(droneId ? [droneId] : []),
+              ...after,
+            );
+            for (const r of page) {
+              const value = m.source === 'flight' ? r.v : parseJson<Record<string, number>>(r.metrics, {})[metric];
+              if (typeof value === 'number' && Number.isFinite(value)) vals.push({ r: { id: r.id, started_at: r.started_at, drone_name: r.drone_name }, value });
+            }
+            if (page.length < 1000) break;
+            const last = page[page.length - 1]!;
+            after = [last.started_at, last.rid];
+            yield;
+          }
+          yield;
+          // Robust z-score (median / MAD): one bad flight does not hide the others.
+          const sorted = Float64Array.from(vals, (v) => v.value).sort();
+          const med = sorted.length ? sorted[Math.floor(sorted.length / 2)]! : 0;
+          yield;
+          const mad = sorted.length ? sorted.map((v) => Math.abs(v - med)).sort()[Math.floor(sorted.length / 2)]! : 0;
+          yield;
+          const scale = Math.max(1.4826 * mad, Math.abs(med) * 0.02, 1e-9);
+          const points: TrendDto['points'] = [];
+          for (let i = 0; i < vals.length; i++) {
+            if ((i & 4095) === 4095) yield;
+            const { r, value } = vals[i]!;
+            const z = (value - med) / scale;
+            points.push({ flightId: r.id, at: r.started_at, droneName: r.drone_name, value: Math.round(value * 1000) / 1000, z: Math.round(z * 100) / 100, anomaly: Math.abs(z) > 3.5 && vals.length >= 8 });
+          }
+          const dayOf = zonedDay(tz);
+          const days = new Map<string, number[]>();
+          for (let i = 0; i < points.length; i++) {
+            if ((i & 4095) === 4095) yield;
+            const p = points[i]!;
+            const k = dayOf(p.at);
+            const list = days.get(k);
+            if (list) list.push(p.value);
+            else days.set(k, [p.value]);
+          }
+          yield;
+          const daily = [...days.entries()].map(([day, v]) => ({ day, mean: Math.round((v.reduce((s, x) => s + x, 0) / v.length) * 1000) / 1000, n: v.length }));
+          const t0 = points.length ? Date.parse(points[0]!.at) : 0;
+          const tr = linearTrend(points.map((p) => ({ x: (Date.parse(p.at) - t0) / 86_400_000, y: p.value })));
+          return { metric, label: m.label, unit: m.unit, points, daily, trend: tr ? { slopePerDay: Math.round(tr.slope * 10000) / 10000, r2: Math.round(tr.r2 * 1000) / 1000 } : null };
+        })(),
       );
-      const vals = rows
-        .map((r) => ({ r, value: m.source === 'flight' ? r.v : parseJson<Record<string, number>>(r.metrics, {})[req.query.metric] }))
-        .filter((x): x is { r: (typeof rows)[number]; value: number } => typeof x.value === 'number' && Number.isFinite(x.value));
-      // Robust z-score (median / MAD): one bad flight does not hide the others.
-      const sorted = vals.map((v) => v.value).sort((x, y) => x - y);
-      const med = sorted.length ? sorted[Math.floor(sorted.length / 2)]! : 0;
-      const mad = sorted.length ? [...sorted.map((v) => Math.abs(v - med))].sort((x, y) => x - y)[Math.floor(sorted.length / 2)]! : 0;
-      const scale = Math.max(1.4826 * mad, Math.abs(med) * 0.02, 1e-9);
-      const points = vals.map(({ r, value }) => {
-        const z = (value - med) / scale;
-        return { flightId: r.id, at: r.started_at, droneName: r.drone_name, value: Math.round(value * 1000) / 1000, z: Math.round(z * 100) / 100, anomaly: Math.abs(z) > 3.5 && vals.length >= 8 };
-      });
-      const dayOf = zonedDay(req.query.tz);
-      const days = new Map<string, number[]>();
-      for (const p of points) {
-        const k = dayOf(p.at);
-        const list = days.get(k);
-        if (list) list.push(p.value);
-        else days.set(k, [p.value]);
-      }
-      const daily = [...days.entries()].map(([day, v]) => ({ day, mean: Math.round((v.reduce((s, x) => s + x, 0) / v.length) * 1000) / 1000, n: v.length }));
-      const t0 = points.length ? Date.parse(points[0]!.at) : 0;
-      const tr = linearTrend(points.map((p) => ({ x: (Date.parse(p.at) - t0) / 86_400_000, y: p.value })));
-      return { metric: req.query.metric, label: m.label, unit: m.unit, points, daily, trend: tr ? { slopePerDay: Math.round(tr.slope * 10000) / 10000, r2: Math.round(tr.r2 * 1000) / 1000 } : null };
+      return sendJsonInParts(reply, trend);
     },
   );
 

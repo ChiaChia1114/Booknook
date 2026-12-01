@@ -1,8 +1,9 @@
 /**
- * Helpers of the web application: where signing in leads, names on map tags, and loading the
- * new version of the application after a server update.
+ * Helpers of the web application: where signing in leads, names on map tags, loading the new
+ * version of the application after a server update, and what the pages ask for while signing out.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { api, sessionStarted, signOut } from '../src/api/client';
 import { orgSwitchTarget, safeNext } from '../src/lib/navigation';
 import { tagName } from '../src/lib/labels';
 import { isChunkLoadError, reloadForUpdate } from '../src/lib/update';
@@ -183,5 +184,60 @@ describe('the top bar\'s count of the live drones', () => {
     ];
     expect(liveCounts(drones, true)).toEqual({ online: 4, flying: 1, noData: 2 });
     expect(liveCounts(drones, false)).toEqual({ online: 0, flying: 0, noData: 0 });
+  });
+});
+
+describe('signing out', () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    sessionStarted();
+  });
+  const sent: string[] = [];
+  const answering = () => {
+    sent.length = 0;
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      sent.push(String(url));
+      return new Response(JSON.stringify({ ok: true }), { headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  it('what the pages ask for meanwhile is not sent once the session ended – nor after it until a session starts again', async () => {
+    answering();
+    let end!: () => void;
+    const out = signOut(() => new Promise<void>((r) => (end = r)));
+    const asked = api('/api/v2/organisations/o1/analytics/trends');
+    let answered = false;
+    void asked.then(() => (answered = true));
+    await tick();
+    expect(sent).toEqual([]);
+    end();
+    await out;
+    await tick();
+    expect(sent).toEqual([]);
+    expect(answered).toBe(false);
+    // Signed out: what needs a session is not sent; signing in (or the public safety map) is.
+    void api('/api/v2/organisations/o1/fleets');
+    await api('/api/v2/auth/session');
+    await api('/api/v2/public/safety-map');
+    expect(sent).toEqual(['/api/v2/auth/session', '/api/v2/public/safety-map']);
+    // A session again: requests go out.
+    sessionStarted();
+    await api('/api/v2/organisations/o1/fleets');
+    expect(sent).toEqual(['/api/v2/auth/session', '/api/v2/public/safety-map', '/api/v2/organisations/o1/fleets']);
+  });
+
+  it('when signing out fails, what was asked meanwhile goes out after all', async () => {
+    answering();
+    let fail!: (err: Error) => void;
+    const out = signOut(() => new Promise<void>((_, reject) => (fail = reject)));
+    const asked = api<{ ok: boolean }>('/api/v2/organisations/o1/fleets');
+    await tick();
+    expect(sent).toEqual([]);
+    fail(new Error('offline'));
+    await expect(out).rejects.toThrow('offline');
+    expect(await asked).toEqual({ ok: true });
+    expect(sent).toEqual(['/api/v2/organisations/o1/fleets']);
   });
 });

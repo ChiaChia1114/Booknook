@@ -17,17 +17,19 @@ function setup(sameSwarm = false) {
   const events = new EventEmitter();
   const latest = new Map<string, Telemetry>();
   const created: { droneId?: string | null; code: string; message: string; data: unknown }[] = [];
+  const resolved: string[] = [];
+  // Only the drones connected now are looked at (nothing is read with an update).
   const hub = {
     events,
     droneName: (id: string) => id.toUpperCase(),
-    orgDroneStates: () => [...latest.entries()].map(([droneId, telemetry]) => ({ droneId, name: droneId.toUpperCase(), online: true, telemetry })),
+    connectedDrones: () => [...latest.entries()].map(([droneId, telemetry]) => ({ droneId, name: droneId.toUpperCase(), telemetry })),
   } as unknown as Hub;
   const notifications = {
     create: (_org: string, n: { droneId?: string | null; code: string; message: string; data: unknown }) => {
       created.push(n);
       return { id: `n${created.length}` };
     },
-    resolve: () => undefined,
+    resolve: (_org: string, id: string) => void resolved.push(id),
   } as unknown as NotificationService;
   // Only the separation check runs (zones are checked at most once per "interval").
   new UtmMonitor({ db: {} as Db, hub, airspace: {} as AirspaceService, notifications, sameSwarm: () => sameSwarm }, { intervalMs: Number.MAX_SAFE_INTEGER, clearAfterMs: 10_000 });
@@ -36,7 +38,7 @@ function setup(sameSwarm = false) {
     latest.set(droneId, t);
     events.emit('telemetry', 'org', droneId, t);
   };
-  return { report, created };
+  return { report, created, resolved, disconnect: (droneId: string) => latest.delete(droneId) };
 }
 
 describe('loss of separation between telemetry updates', () => {
@@ -77,6 +79,25 @@ describe('loss of separation between telemetry updates', () => {
     gap.report('b', destinationPoint(HOME, 90, 300), 40);
     gap.report('a', HOME, 40);
     expect(gap.created).toHaveLength(0);
+  });
+
+  it('clears a loss of separation once the other drone is no longer connected (and only after the usual wait)', () => {
+    const { report, created, resolved, disconnect } = setup();
+    report('a', HOME, 40);
+    report('b', destinationPoint(HOME, 90, 3), 40);
+    expect(created.map((n) => n.code)).toEqual(['loss_of_separation']);
+    // B's link is gone: it is not among the connected drones any more.
+    disconnect('b');
+    vi.advanceTimersByTime(5000);
+    report('a', HOME, 40);
+    expect(resolved).toEqual([]);
+    vi.advanceTimersByTime(6000);
+    report('a', HOME, 40);
+    expect(resolved).toEqual(['n1']);
+    // Cleared once: nothing more to clear with later updates.
+    vi.advanceTimersByTime(20_000);
+    report('a', HOME, 40);
+    expect(resolved).toEqual(['n1']);
   });
 
   it('uses the tighter limits within a swarm operation, between updates as well', () => {

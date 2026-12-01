@@ -553,3 +553,84 @@ describe('rate limits behind a reverse proxy', () => {
     }
   });
 });
+
+describe('the drones the live hub holds (nothing read per drone)', () => {
+  it('lists the connected drones by name as the database orders them – a replaced connection once, a deleted or closed one not – and every drone in the snapshot', async () => {
+    const WebSocket = (await import('ws')).default;
+    const boss = await signup(s.app, { name: 'Hub Owner' });
+    const stranger = await signup(s.app, { name: 'Other Organisation' });
+    const make = async (session: Session, name: string) => (await api(s.app, session)('POST', `/api/v2/organisations/${session.orgId}/drones`, { name })).json() as { id: string; linkKey: string };
+    const b = await make(boss, 'a-drone');
+    const a = await make(boss, 'B-drone');
+    await make(boss, 'c-drone');
+    const x = await make(stranger, 'X-drone');
+    const open = async (key: string) => {
+      const ws = new WebSocket(`${s.wsBase}/api/v2/link`, { headers: { authorization: `Bearer ${key}` } });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      return ws;
+    };
+    const online = async () => (await api(s.app, boss)('GET', `/api/v2/organisations/${boss.orgId}/online`)).json().drones.map((d: any) => `${d.name}:${d.online}`) as string[];
+    const linkB = await open(b.linkKey);
+    const linkA = await open(a.linkKey);
+    const linkX = await open(x.linkKey);
+    await waitFor(async () => (await online()).length === 2);
+    // Upper case before lower case (BINARY – not as a locale orders them), and only this organisation's.
+    expect(await online()).toEqual(['B-drone:true', 'a-drone:true']);
+    // The dashboard counts the connected drones of the fleet asked for.
+    const fleet = (await api(s.app, boss)('POST', `/api/v2/organisations/${boss.orgId}/fleets`, { name: 'Night shift' })).json();
+    expect((await api(s.app, boss)('PATCH', `/api/v2/organisations/${boss.orgId}/drones/${a.id}`, { fleetId: fleet.id })).statusCode).toBe(200);
+    const dashOnline = async (q: string) => (await api(s.app, boss)('GET', `/api/v2/organisations/${boss.orgId}/analytics/dashboard${q}`)).json().totals.dronesOnline;
+    expect(await dashOnline('')).toBe(2);
+    expect(await dashOnline(`?fleetId=${fleet.id}`)).toBe(1);
+    const v = new Viewer(`${s.wsBase}/api/v2/live?org=${boss.orgId}`, { cookie: boss.cookie, origin: s.baseUrl });
+    await v.opened;
+    const snapshot = await v.wait((m) => m.type === 'snapshot');
+    expect(snapshot.drones.map((d: any) => `${d.name}:${d.online}`)).toEqual(['B-drone:true', 'a-drone:true', 'c-drone:false']);
+    // A newer connection of the same drone replaces the older one: listed once, also once the older one closed.
+    const replaced = new Promise<number>((resolve) => linkB.once('close', (code) => resolve(code)));
+    const linkB2 = await open(b.linkKey);
+    expect(await replaced).toBe(4409);
+    expect(await online()).toEqual(['B-drone:true', 'a-drone:true']);
+    // A deleted drone is not listed, even while its link is still closing.
+    const removed = new Promise<number>((resolve) => linkA.once('close', (code) => resolve(code)));
+    s.ctx.hub.removeDrone(a.id);
+    expect(s.ctx.hub.onlineDroneStates(boss.orgId).map((d) => d.name)).toEqual(['a-drone']);
+    expect(s.ctx.hub.connectedDrones(boss.orgId).map((d) => d.name)).toEqual(['a-drone']);
+    expect(await removed).toBe(4410);
+    expect(await online()).toEqual(['a-drone:true']);
+    linkB2.close();
+    await waitFor(async () => (await online()).length === 0);
+    v.close();
+    linkX.close();
+  });
+});
+
+describe('the write-ahead log is checkpointed in a thread of its own', () => {
+  it('writes never checkpoint (the thread does, the database file grows) – and SQLite checkpoints again should the thread stop', async () => {
+    const { openDb } = await import('../src/db/database');
+    const dir = mkdtempSync(join(tmpdir(), 'athena-wal-'));
+    const file = join(dir, 'athena.db');
+    const db = openDb(file);
+    try {
+      expect(db.get<{ wal_autocheckpoint: number }>('PRAGMA wal_autocheckpoint')!.wal_autocheckpoint).toBe(0);
+      db.exec('CREATE TABLE blob_rows (id INTEGER PRIMARY KEY, v TEXT)');
+      await new Promise((r) => setTimeout(r, 1200));
+      const before = statSync(file).size;
+      // ~5 MB in many small writes (SQLite alone would checkpoint every ~4 MB): none of them copies
+      // the log into the database file itself.
+      for (let i = 0; i < 2500; i++) db.run('INSERT INTO blob_rows (v) VALUES (?)', 'x'.repeat(2000));
+      expect(statSync(file).size).toBe(before);
+      await waitFor(() => statSync(file).size > before + 3_000_000, 10_000);
+      // The thread is gone: SQLite's own checkpoints again.
+      const worker = (db as unknown as { checkpointer: { terminate(): Promise<number> } }).checkpointer;
+      await worker.terminate();
+      await waitFor(() => db.get<{ wal_autocheckpoint: number }>('PRAGMA wal_autocheckpoint')!.wal_autocheckpoint === 1000, 5000);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

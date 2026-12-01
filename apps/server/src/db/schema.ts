@@ -674,4 +674,23 @@ UPDATE authorizations SET points = COALESCE(json_array_length(geometry, '$.line'
  WHERE json_valid(geometry) AND json_extract(geometry, '$.kind') = 'corridor';
 CREATE INDEX authorizations_org_open ON authorizations(org_id, status, end_at, points);
 `,
+  // 23: what the lists, counts and sums of an organisation's flights go through, in indexes of their
+  // own – counted and summed without reading a flight's row (its track, plan and checks): whether
+  // the flight was compliant (kept from its compliance check by triggers), the columns lists filter
+  // and order by, and each drone's flight time, distance, health and batteries (replacing the index
+  // of the drone's flights by start: the same first columns).
+  `
+ALTER TABLE flights ADD COLUMN compliant INTEGER;
+UPDATE flights SET compliant = CASE WHEN json_valid(compliance) THEN json_extract(compliance, '$.compliant') END WHERE compliance IS NOT NULL;
+CREATE TRIGGER flights_compliant_inserted AFTER INSERT ON flights WHEN NEW.compliance IS NOT NULL BEGIN
+  UPDATE flights SET compliant = CASE WHEN json_valid(NEW.compliance) THEN json_extract(NEW.compliance, '$.compliant') END WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER flights_compliant_checked AFTER UPDATE OF compliance ON flights BEGIN
+  UPDATE flights SET compliant = CASE WHEN json_valid(NEW.compliance) THEN json_extract(NEW.compliance, '$.compliant') END WHERE rowid = NEW.rowid;
+END;
+DROP INDEX IF EXISTS flights_drone;
+CREATE INDEX flights_org_list ON flights(org_id, started_at, drone_id, pilot_id, status, compliant, start_lat, id);
+CREATE INDEX flights_drone_usage ON flights(drone_id, started_at, duration_s, distance_m, health_score, battery_start, battery_end, status);
+CREATE INDEX drones_fleet ON drones(fleet_id);
+`,
 ];

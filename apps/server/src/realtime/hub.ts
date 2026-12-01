@@ -37,7 +37,7 @@ import type { FlightRecorder } from '../flights/recorder';
 import type { WebhookDispatcher } from '../integrations/webhooks';
 import { audit } from '../lib/audit';
 import { sha256Hex } from '../lib/crypto';
-import { nowIso, uuid } from '../lib/util';
+import { binaryCompare, nowIso, uuid } from '../lib/util';
 import { EventEmitter } from 'node:events';
 import { FlowControl } from './flow';
 
@@ -86,6 +86,17 @@ interface PendingCommand {
   resolve: ((r: { result: AckResult; message?: string }) => void) | null;
   timer: ReturnType<typeof setTimeout>;
 }
+
+/** What a drone's state is made of when it is not connected (see `offlineState`). */
+interface DroneRow {
+  id: string;
+  name: string;
+  fleet_id: string | null;
+  model: string;
+  firmware_version: string | null;
+  last_seen_at: string | null;
+}
+const DRONE_ROW = 'id, name, fleet_id, model, firmware_version, last_seen_at';
 
 interface DroneConn extends DroneMeta {
   connId: string;
@@ -263,6 +274,8 @@ export class Hub {
   /** Grace period of a disconnected pilot's control lock (ms). */
   controlGraceMs = CONTROL_GRACE_MS;
   private readonly drones = new Map<string, DroneConn>();
+  /** The connected drones of each organisation (their ids): what is connected is found without a read. */
+  private readonly orgDrones = new Map<string, Set<string>>();
   /** Last time a flight-recording failure was logged per drone (the log is rate limited). */
   private readonly recorderErrorAt = new Map<string, number>();
   private readonly viewers = new Map<string, ViewerConn>();
@@ -337,7 +350,7 @@ export class Hub {
     const previous = this.drones.get(meta.droneId);
     if (previous) {
       // A new connection from the same drone (e.g. after an LTE hand-over) replaces the old one.
-      this.drones.delete(meta.droneId);
+      this.removeConn(previous);
       previous.socket.close(4409, 'replaced by a newer connection');
     }
     const conn: DroneConn = {
@@ -371,6 +384,9 @@ export class Hub {
       telemetryAt: null,
     };
     this.drones.set(meta.droneId, conn);
+    let connected = this.orgDrones.get(conn.orgId);
+    if (!connected) this.orgDrones.set(conn.orgId, (connected = new Set()));
+    connected.add(conn.droneId);
     socket.on('pong', () => {
       conn.alive = true;
     });
@@ -396,11 +412,19 @@ export class Hub {
     if (!previous) this.fire('online', meta.orgId, meta.droneId);
   }
 
+  /** The drone's connection is no longer the one it has (closed, or replaced by a newer one). */
+  private removeConn(conn: DroneConn): void {
+    this.drones.delete(conn.droneId);
+    const connected = this.orgDrones.get(conn.orgId);
+    connected?.delete(conn.droneId);
+    if (connected?.size === 0) this.orgDrones.delete(conn.orgId);
+  }
+
   private onDroneClose(conn: DroneConn): void {
     if (conn.videoTimer) clearTimeout(conn.videoTimer);
     conn.videoTimer = null;
     if (this.drones.get(conn.droneId) !== conn) return; // replaced
-    this.drones.delete(conn.droneId);
+    this.removeConn(conn);
     // Shutting down: positions are saved and flights stay open for the next start (the database
     // may already be closed when the socket reports it).
     if (this.stopping) return;
@@ -1663,21 +1687,24 @@ export class Hub {
   droneState(droneId: string): LiveDroneState | null {
     const conn = this.drones.get(droneId);
     if (conn) return this.stateOf(conn);
-    const meta = this.loadMeta(droneId);
-    if (!meta) return null;
-    const row = this.deps.db.get<{ last_seen_at: string | null }>('SELECT last_seen_at FROM drones WHERE id = ?', droneId);
+    const row = this.deps.db.get<DroneRow>(`SELECT ${DRONE_ROW} FROM drones WHERE id = ?`, droneId);
+    return row ? this.offlineState(row) : null;
+  }
+
+  /** A drone not connected, as its row has it. */
+  private offlineState(r: DroneRow): LiveDroneState {
     return {
-      droneId,
-      name: meta.name,
-      fleetId: meta.fleetId,
-      model: meta.model,
-      firmware: meta.firmware,
+      droneId: r.id,
+      name: r.name,
+      fleetId: r.fleet_id,
+      model: r.model || null,
+      firmware: r.firmware_version,
       online: false,
       connectedAt: null,
-      lastSeenAt: row?.last_seen_at ? new Date(row.last_seen_at).getTime() : null,
+      lastSeenAt: r.last_seen_at ? new Date(r.last_seen_at).getTime() : null,
       telemetry: null,
       controller: null,
-      flightId: this.deps.recorder.activeFlightId(droneId),
+      flightId: this.deps.recorder.activeFlightId(r.id),
       videoAvailable: false,
       mission: null,
     };
@@ -1705,9 +1732,36 @@ export class Hub {
     };
   }
 
+  /** Every drone of the organisation, connected or not, by name – its drones read at once (not one by one). */
   orgDroneStates(orgId: string): LiveDroneState[] {
-    const ids = this.deps.db.all<{ id: string }>('SELECT id FROM drones WHERE org_id = ? ORDER BY name', orgId);
-    return ids.map((r) => this.droneState(r.id)).filter((s): s is LiveDroneState => s !== null);
+    return this.deps.db.all<DroneRow>(`SELECT ${DRONE_ROW} FROM drones WHERE org_id = ? ORDER BY name`, orgId).map((r) => {
+      const conn = this.drones.get(r.id);
+      return conn ? this.stateOf(conn) : this.offlineState(r);
+    });
+  }
+
+  /** The organisation's connected drones, by name – from what the hub holds (nothing read). */
+  onlineDroneStates(orgId: string): LiveDroneState[] {
+    return this.connectedConns(orgId).map((conn) => this.stateOf(conn));
+  }
+
+  /**
+   * The organisation's connected drones, by name: their name and latest telemetry – from what the
+   * hub holds (nothing read), for what looks at them with every update (e.g. the separation check).
+   */
+  connectedDrones(orgId: string): { droneId: string; name: string; telemetry: Telemetry | null }[] {
+    return this.connectedConns(orgId).map((conn) => ({ droneId: conn.droneId, name: conn.name, telemetry: conn.telemetry }));
+  }
+
+  private connectedConns(orgId: string): DroneConn[] {
+    const out: DroneConn[] = [];
+    for (const id of this.orgDrones.get(orgId) ?? []) {
+      const conn = this.drones.get(id);
+      // A deleted drone is gone, even while its link is still closing.
+      if (conn && !conn.removed) out.push(conn);
+    }
+    // As the database orders names (see binaryCompare).
+    return out.sort((a, b) => binaryCompare(a.name, b.name) || binaryCompare(a.droneId, b.droneId));
   }
 
   onlineUsers(orgId: string): OnlineUser[] {

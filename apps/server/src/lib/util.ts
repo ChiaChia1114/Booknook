@@ -3,6 +3,27 @@ import { badRequest } from './errors';
 import { zonedDayKey } from '@athena-sky/shared';
 
 export const uuid = (): string => randomUUID();
+
+/**
+ * Text compared as SQLite compares it (BINARY: the bytes of its UTF-8 – the order of the code
+ * points), without making the bytes: UTF-16 code units compare so, except the surrogates (of the
+ * code points beyond U+FFFF), which are moved past U+E000–U+FFFF.
+ */
+export function binaryCompare(a: string, b: string): number {
+  if (a === b) return 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const x = a.charCodeAt(i);
+    const y = b.charCodeAt(i);
+    if (x !== y) {
+      const kx = x >= 0xe000 ? x - 0x800 : x >= 0xd800 ? x + 0x2000 : x;
+      const ky = y >= 0xe000 ? y - 0x800 : y >= 0xd800 ? y + 0x2000 : y;
+      return kx - ky;
+    }
+  }
+  return a.length - b.length;
+}
+
 export const nowIso = (): string => new Date().toISOString();
 
 /** Gives the event loop a turn (between the long steps of a request: other requests go on). */

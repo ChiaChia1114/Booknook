@@ -14,6 +14,8 @@ import { clearFlightRows, dronesInFlight, flightsOf, storedFilesOf } from '../fl
 import { FLIGHT_SELECT, trackPreviewAsync } from '../flights/flight-service';
 import { readMultipart } from '../lib/multipart';
 import { nowIso, uuid } from '../lib/util';
+import { rowsInParts } from '../lib/json-parts';
+import { ownerOfWork } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
 const TracksQuery = Type.Object({
@@ -182,10 +184,29 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
   app.get<{ Params: Static<typeof OrgParams>; Querystring: { fleetId?: string } }>(
     '/api/v2/organisations/:orgId/drones',
     { schema: { ...tag, summary: 'Fleet assets with live status, firmware, flight hours, battery and next mission', params: OrgParams } },
-    async (req) => {
+    async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId);
       const fleetId = req.query.fleetId || null;
-      return db.all(`${DRONE_SELECT} WHERE d.org_id = ? AND (? IS NULL OR d.fleet_id = ?) ORDER BY d.name`, a.orgId, fleetId, fleetId).map(droneDto);
+      // In order of name, a page of drones at a time, each read (with its flight time, distance,
+      // health and batteries – from the index of its flights) and written by itself in a turn of
+      // the event loop's (see json-parts.ts): a large fleet never holds up the server.
+      const body = rowsInParts<{ name: string; rid: number }>(
+        ownerOfWork(),
+        (after) =>
+          db.all<{ name: string; rid: number }>(
+            `SELECT d.name, d.rowid AS rid FROM drones d WHERE d.org_id = ? AND (? IS NULL OR d.fleet_id = ?)${after ? ' AND (d.name, d.rowid) > (?, ?)' : ''} ORDER BY d.name, d.rowid LIMIT 200`,
+            a.orgId,
+            fleetId,
+            fleetId,
+            ...(after ? [after.name, after.rid] : []),
+          ),
+        ({ rid }) => {
+          const r = db.get<any>(`${DRONE_SELECT} WHERE d.rowid = ? AND d.org_id = ?`, rid, a.orgId);
+          return r ? JSON.stringify(droneDto(r)) : null;
+        },
+        200,
+      );
+      return reply.type('application/json; charset=utf-8').send(body);
     },
   );
 

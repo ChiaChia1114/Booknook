@@ -1,5 +1,5 @@
 import Fastify, { LogController, type FastifyError, type FastifyInstance, type FastifyRequest } from 'fastify';
-import { cleanName } from '@athena-sky/shared';
+import { cleanName, zonedDayKey } from '@athena-sky/shared';
 import cookie from '@fastify/cookie';
 import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
@@ -149,6 +149,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   });
 
   const db = openDb(config.dbFile);
+  // The time zone data is loaded the first time a date is formatted in a zone (~14 ms): here,
+  // before the first request – not while it is answered.
+  zonedDayKey('UTC')(0);
   const allowPrivate = opts.allowPrivateTargets ?? process.env.ATHENA_ALLOW_PRIVATE_TARGETS === '1';
   const ctx = { config, db, log: app.log, allowPrivateTargets: allowPrivate } as AppContext;
   ctx.storage = new FileStorage(config.dataDir);

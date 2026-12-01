@@ -562,17 +562,45 @@ function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: strin
 
 /** Most recent warning / critical findings of an organisation's flights. */
 export function recentAlerts(db: Db, orgId: string, from: string, to: string, fleetId: string | null, limit = 20): AlertDto[] {
-  const rows = db.all<any>(
-    `SELECT a.flight_id, a.findings, a.computed_at, f.drone_id, d.name AS drone_name, f.started_at
-       FROM flight_analyses a JOIN flights f ON f.id = a.flight_id JOIN drones d ON d.id = f.drone_id
-      WHERE f.org_id = ? AND f.started_at BETWEEN ? AND ? AND (? IS NULL OR d.fleet_id = ?)
-      ORDER BY f.started_at DESC LIMIT 200`,
-    orgId,
-    from,
-    to,
-    fleetId,
-    fleetId,
-  );
+  return runAtOnce(recentAlertsSteps(db, orgId, from, to, fleetId, limit));
+}
+
+/**
+ * `recentAlerts` a page of flights at a time: the analyses of the latest 200 flights analysed in
+ * the period – looked for among the flights, most recent first, a page at a time (however many of
+ * them were not analysed).
+ */
+export function* recentAlertsSteps(db: Db, orgId: string, from: string, to: string, fleetId: string | null, limit = 20): Steps<AlertDto[]> {
+  const rows: any[] = [];
+  let before: [string, number] | null = null;
+  while (rows.length < 200) {
+    const page: { rid: number; started_at: string }[] = db.all<{ rid: number; started_at: string }>(
+      `SELECT f.rowid AS rid, f.started_at FROM flights f
+        WHERE f.org_id = ? AND f.started_at >= ? AND f.started_at <= ?${fleetId ? ' AND f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)' : ''}${before ? ' AND (f.started_at < ? OR f.rowid < ?)' : ''}
+        ORDER BY f.started_at DESC, f.rowid DESC LIMIT 500`,
+      orgId,
+      from,
+      before ? before[0] : to,
+      ...(fleetId ? [fleetId] : []),
+      ...(before ?? []),
+    );
+    if (!page.length) break;
+    const found = db.all<any>(
+      `SELECT f.rowid AS rid, a.flight_id, a.findings, a.computed_at, f.drone_id, d.name AS drone_name, f.started_at
+         FROM flight_analyses a JOIN flights f ON f.id = a.flight_id JOIN drones d ON d.id = f.drone_id
+        WHERE f.rowid IN (${page.map(() => '?').join(',')})`,
+      ...page.map((r) => r.rid),
+    );
+    const byRowid = new Map(found.map((r) => [r.rid, r]));
+    for (const r of page) {
+      const x = byRowid.get(r.rid);
+      if (x && rows.length < 200) rows.push(x);
+    }
+    if (page.length < 500) break;
+    const last = page[page.length - 1]!;
+    before = [last.started_at, last.rid];
+    yield;
+  }
   const alerts: AlertDto[] = [];
   for (const r of rows) {
     for (const f of parseJson<{ severity: string; title: string; detail: string }[]>(r.findings, [])) {

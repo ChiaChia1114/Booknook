@@ -16,7 +16,6 @@ import { isSafeImageType, sniffImageFile } from '../lib/images';
 import { csvCell } from '../lib/csv';
 import { exportParts, type ExportFormat } from '../flights/export';
 import {
-  FLIGHT_SELECT,
   analysisDto,
   flightDto,
   flownPlanJson,
@@ -37,6 +36,7 @@ import { assertPilot } from '../orgs/org-service';
 import { ULogError } from '../flights/ulog';
 import { ulogFields, ulogTopics } from '../flights/ulog-cache';
 import { runSliced } from '../lib/slice';
+import { flightsByRowid, periodPageSteps } from '../flights/windows';
 import { sendJsonInParts } from '../lib/json-parts';
 import { ownerOfWork, turns } from '../lib/turns';
 
@@ -102,14 +102,36 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
       const range = q.from || q.to ? resolveRange(q.from, q.to, 3650) : null;
       const limit = q.limit ?? 50;
       const offset = q.offset ?? 0;
-      const where = `WHERE f.org_id = ? AND (? IS NULL OR f.started_at >= ?) AND (? IS NULL OR f.started_at <= ?)
-        AND (? IS NULL OR f.drone_id = ?) AND (? IS NULL OR f.pilot_id = ?) AND (? IS NULL OR d.fleet_id = ?) AND (? IS NULL OR f.status = ?)`;
-      const from = range?.from.toISOString() ?? null;
-      const to = range?.to.toISOString() ?? null;
-      const args = [a.orgId, from, from, to, to, q.droneId ?? null, q.droneId ?? null, q.pilotId ?? null, q.pilotId ?? null, q.fleetId ?? null, q.fleetId ?? null, q.status ?? null, q.status ?? null];
-      const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM flights f JOIN drones d ON d.id = f.drone_id ${where}`, ...args)!.n;
-      const items = db.all(`${FLIGHT_SELECT} ${where} ORDER BY f.started_at DESC LIMIT ? OFFSET ?`, ...args, limit, offset).map(flightDto);
-      return { items, total, limit, offset };
+      // Only the filters asked for: counted and paged in the index of the organisation's flights
+      // (migration 23 – no flight's row read) a window of their start at a time (see
+      // flights/windows.ts), then the page's flights read by themselves.
+      let where = '';
+      const args: string[] = [];
+      const filter = (cond: string, value: string | undefined | null) => {
+        if (value === undefined || value === null || value === '') return;
+        where += ` AND ${cond}`;
+        args.push(value);
+      };
+      filter('f.drone_id = ?', q.droneId);
+      filter('f.pilot_id = ?', q.pilotId);
+      filter('f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)', q.fleetId);
+      filter('f.status = ?', q.status);
+      const { sums, rowids } = await runSliced(
+        periodPageSteps<{ n: number }>(db, {
+          orgId: a.orgId,
+          from: range ? range.from.toISOString() : null,
+          to: range ? range.to.toISOString() : null,
+          where,
+          args,
+          sums: 'COUNT(*) AS n',
+          keys: ['n'],
+          order: 'f.started_at DESC, f.rowid DESC',
+          offset,
+          limit,
+        }),
+      );
+      const items = await runSliced(flightsByRowid(db, rowids, flightDto));
+      return { items, total: sums.n, limit, offset };
     },
   );
 
