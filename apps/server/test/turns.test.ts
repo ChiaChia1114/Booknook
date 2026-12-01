@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import { FairLock, JOBS_PER_OWNER, JOBS_WAITING_PER_MEMBER, JobSlots, Turns, jobSlots, workOwner } from '../src/lib/turns';
 import { runAtOnce, runSliced, type Steps } from '../src/lib/slice';
-import { hasLongList, jsonPartsSteps, partsBody } from '../src/lib/json-parts';
+import { ROW_PIECE_CHARS, hasLongList, jsonPartsSteps, partsBody, rowsInParts } from '../src/lib/json-parts';
 
 const busy = (ms: number) => {
   const until = performance.now() + ms;
@@ -141,6 +141,22 @@ describe('long answers written in parts (lib/json-parts.ts)', () => {
     const large = written(Array.from({ length: 40 }, (_, i) => ({ i, plan: 'w'.repeat(10_000) })));
     for (const p of large) expect(p.length).toBeLessThan(65_536 + 10_100);
     expect(large.length).toBeGreaterThan(5);
+  });
+
+  it('rows read one by one – a long one as pieces written as they are: the same JSON, never one long string', async () => {
+    const long = 'x'.repeat(ROW_PIECE_CHARS - 2);
+    const rows: (string | string[] | null)[] = ['{"a":1}', ['{"b":', `"${long}"`, ',"c":[1,2]}'], null, ['{"d":', '"é✈\u{1F681}"', '}'], '{"e":2}', ['{"f":', '3}']];
+    const written: string[] = [];
+    for await (const part of rowsInParts<number>('reader', (after) => (after === null ? rows.map((_, i) => i) : []), (i) => rows[i]!, 100)) written.push(String(part));
+    expect(JSON.parse(written.join(''))).toEqual([{ a: 1 }, { b: long, c: [1, 2] }, { d: 'é✈\u{1F681}' }, { e: 2 }, { f: 3 }]);
+    expect(Math.max(...written.map((p) => p.length))).toBe(ROW_PIECE_CHARS);
+    // The first row a long one; none at all.
+    const one: string[] = [];
+    for await (const part of rowsInParts<number>('reader', (after) => (after === null ? [0] : []), () => ['{"g":', '[]}'], 10)) one.push(String(part));
+    expect(JSON.parse(one.join(''))).toEqual([{ g: [] }]);
+    const none: string[] = [];
+    for await (const part of rowsInParts<number>('reader', () => [], () => null, 10)) none.push(String(part));
+    expect(JSON.parse(none.join(''))).toEqual([]);
   });
 
   it('long lists, and only those, are written in parts; a long answer is sent as a stream', () => {

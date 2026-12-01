@@ -22,7 +22,7 @@ import { scheduleWindow } from '../lib/schedule-window';
 import { assertPilot, getOrgSettings } from '../orgs/org-service';
 import { checkMissionAirspaceAsync, enforceMissionAirspace } from '../airspace/mission-check';
 import { chargeTiles } from '../geo/tile-store';
-import { rowsInParts } from '../lib/json-parts';
+import { ROW_PIECE_CHARS, rowsInParts } from '../lib/json-parts';
 import { ownerOfWork } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
@@ -103,24 +103,38 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
    * waypoints is hundreds of kB); its statistics kept with it (worked out the first time, and again
    * after the plan changes). Null: gone meanwhile.
    */
-  const listedMission = (id: string): string | null => {
+  const listedMission = (id: string): string[] | null => {
+    // The statistics are kept once worked out (and cleared with every change of the plan): a plan
+    // they are kept for was valid JSON when stored – it is not looked at again.
     const r = db.get<any>(
       `SELECT m.id, m.name, m.description, m.created_by, u.name AS created_by_name, m.created_at, m.updated_at, m.swarm_id, s.stats,
-              CASE WHEN json_valid(m.plan) THEN m.plan END AS plan, CASE WHEN json_valid(m.terrain) THEN m.terrain END AS terrain
+              CASE WHEN s.stats IS NULL THEN json_valid(m.plan) ELSE 1 END AS plan_ok, length(m.plan) AS plan_len,
+              CASE WHEN json_valid(m.terrain) THEN m.terrain END AS terrain
          FROM missions m LEFT JOIN users u ON u.id = m.created_by LEFT JOIN mission_stats s ON s.mission_id = m.id WHERE m.id = ?`,
       id,
     );
     if (!r) return null;
-    let plan: string = r.plan ?? JSON.stringify(normalizePlan({}));
     let stats: string | null = r.stats;
+    let plan: string[];
     if (stats === null) {
-      const parsed = parseJson<MissionPlan>(plan, normalizePlan({}));
-      plan = JSON.stringify(parsed);
+      const stored = r.plan_ok ? db.get<{ p: string }>('SELECT plan AS p FROM missions WHERE id = ?', id)!.p : null;
+      const parsed = stored === null ? normalizePlan({}) : parseJson<MissionPlan>(stored, normalizePlan({}));
+      const text = JSON.stringify(parsed);
       stats = JSON.stringify(missionStats(parsed));
-      if (r.plan !== null) db.run('INSERT OR REPLACE INTO mission_stats (mission_id, stats) VALUES (?, ?)', r.id, stats);
+      if (stored !== null) db.run('INSERT OR REPLACE INTO mission_stats (mission_id, stats) VALUES (?, ?)', r.id, stats);
+      plan = [];
+      for (let at = 0; at < text.length; at += ROW_PIECE_CHARS) plan.push(text.slice(at, at + ROW_PIECE_CHARS));
+    } else {
+      // The stored text as it is, read a piece at a time (no long string: see json-parts.ts).
+      plan = [];
+      for (let at = 1; at <= r.plan_len; at += ROW_PIECE_CHARS) plan.push(db.get<{ p: string }>('SELECT substr(plan, ?, ?) AS p FROM missions WHERE id = ?', at, ROW_PIECE_CHARS, id)!.p);
     }
     const j = JSON.stringify;
-    return `{"id":${j(r.id)},"name":${j(r.name)},"description":${j(r.description)},"plan":${plan},"stats":${stats},"createdBy":${j(r.created_by)},"createdByName":${j(r.created_by_name ?? null)},"createdAt":${j(r.created_at)},"updatedAt":${j(r.updated_at)},"terrain":${r.terrain ?? 'null'},"swarmId":${j(r.swarm_id ?? null)}}`;
+    return [
+      `{"id":${j(r.id)},"name":${j(r.name)},"description":${j(r.description)},"plan":`,
+      ...plan,
+      `,"stats":${stats},"createdBy":${j(r.created_by)},"createdByName":${j(r.created_by_name ?? null)},"createdAt":${j(r.created_at)},"updatedAt":${j(r.updated_at)},"terrain":${r.terrain ?? 'null'},"swarmId":${j(r.swarm_id ?? null)}}`,
+    ];
   };
   const loadMission = (orgId: string, id: string) => {
     const r = db.get(`${SELECT} WHERE m.id = ? AND m.org_id = ?`, id, orgId);

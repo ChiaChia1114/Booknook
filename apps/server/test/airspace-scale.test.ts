@@ -7,6 +7,7 @@
  * being checked never sent after a later stop.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { get } from 'node:http';
 import { destinationPoint, shapeDistanceM, type LatLon, type Shape, type Telemetry } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
 import { PreparedVolume } from '../src/airspace/volume';
@@ -462,13 +463,23 @@ describe('authorisations and the public safety map', () => {
     const window = { startAt: iso(now + 600_000), endAt: iso(now + 4_200_000) };
     const checked = await longestStretch(async () => {
       const check = await theirs('POST', `${at}/airspace/check`, { geometry: { kind: 'cylinder', center: destinationPoint(HOME, 180, 50_000), radiusM: 100 }, maxAltM: 100, ...window });
-      const map = await s.app.inject({ method: 'GET', url: '/api/v2/public/safety-map' });
+      // The map read over a connection of its own, each piece let go as it comes (the authorisations
+      // in effect of this file's other tests make it tens of megabytes: gathered into one buffer in
+      // this process – as inject does – that alone would hold the loop tens of ms).
+      const map = await new Promise<{ statusCode: number; bytes: number }>((resolve, reject) => {
+        get(`${s.baseUrl}/api/v2/public/safety-map`, (res) => {
+          let bytes = 0;
+          res.on('data', (d: Buffer) => (bytes += d.length));
+          res.on('end', () => resolve({ statusCode: res.statusCode ?? 0, bytes }));
+        }).on('error', reject);
+      });
       const tel = { t: now, lat: HOME.lat, lon: HOME.lon, altRel: 40, altMsl: 50, inAir: true } as unknown as Telemetry;
       await s.ctx.utm.detectWhenReady(c.orgId, 'drone', 'Kite', tel);
       return { check, map };
     });
     expect(checked.value.check.statusCode).toBe(200);
     expect(checked.value.map.statusCode).toBe(200);
+    expect(checked.value.map.bytes).toBeGreaterThan(0);
     expect(checked.longestMs).toBeLessThan(40);
   }, 120_000);
 });

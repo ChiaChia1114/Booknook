@@ -11,6 +11,7 @@ import { GeoJsonFeedProvider, feedIssues } from '../src/airspace/providers';
 import { encodeTerrarium } from '../src/geo/terrain';
 import { DiskTileCache, TileBudget, chargeTiles } from '../src/geo/tile-store';
 import { effectiveStart, runCompliance } from '../src/flights/flight-service';
+import { ROW_PIECE_CHARS } from '../src/lib/json-parts';
 import { addMember, api, multipart, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
@@ -1018,6 +1019,12 @@ describe('what an organisation keeps', () => {
     const a = (await call('POST', `${org}/missions`, { name: 'Ünïcode ✈ \u{1F681} one', description: 'With "quotes"\nand lines', plan: plan(3) })).json();
     const b = (await call('POST', `${org}/missions`, { name: 'Plain', plan: plan(50) })).json();
     const c = (await call('POST', `${org}/missions`, { name: 'Broken', plan: plan(1) })).json();
+    // A plan of many pieces (read and written a piece at a time), with characters of every width.
+    const long = plan(1500);
+    long.items.forEach((it, i) => (it.id = `wé✈\u{1F681}${i}`));
+    const d = (await call('POST', `${org}/missions`, { name: 'Long', plan: long })).json();
+    const storedLength = s.ctx.db.get<{ n: number }>('SELECT length(plan) AS n FROM missions WHERE id = ?', d.id)!.n;
+    expect(storedLength).toBeGreaterThan(4 * ROW_PIECE_CHARS);
     // Terrain stored with one; a stored plan that is not JSON (as a damaged row would be) with another.
     s.ctx.db.run('UPDATE missions SET terrain = ? WHERE id = ?', JSON.stringify({ minM: 1.5, maxM: 2 }), a.id);
     s.ctx.db.run('UPDATE missions SET plan = ? WHERE id = ?', '{not json', c.id);
@@ -1025,9 +1032,10 @@ describe('what an organisation keeps', () => {
     // Listed twice: the statistics worked out the first time, kept the second.
     for (let k = 0; k < 2; k++) {
       const list = (await call('GET', `${org}/missions`)).json();
-      expect(list.map((m: { name: string }) => m.name)).toEqual(['Broken', 'Plain', 'Ünïcode ✈ \u{1F681} one']);
+      expect(list.map((m: { name: string }) => m.name)).toEqual(['Long', 'Broken', 'Plain', 'Ünïcode ✈ \u{1F681} one']);
       for (const m of list) expect(m, m.name).toEqual((await call('GET', `${org}/missions/${m.id}`)).json());
       expect(statsOf(b.id)).not.toBeNull();
+      expect(list[0].plan.items[1500].id).toBe('wé✈\u{1F681}1500');
     }
     // The plan changed: its statistics are worked out again.
     expect((await call('PUT', `${org}/missions/${b.id}`, { plan: plan(7) })).statusCode).toBe(200);

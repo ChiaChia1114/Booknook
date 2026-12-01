@@ -322,8 +322,10 @@ describe('Live link: a drone with a slow uplink', () => {
     d.setSkew(SKEW + STEP);
     await waitFor(() => got.filter((g) => g.t >= stepAt + SKEW + STEP).length >= 40, 20_000);
     // When each sample was really taken (in the cloud's clock): its stamp less the clock's offset then.
-    // (Never later than that – beyond the jitter of the test's timers.)
-    const taken = (t: number) => (t < stepAt + SKEW ? t - SKEW : t - SKEW - STEP);
+    // (Never later than that – beyond the jitter of the test's timers.) Stamped before the step: at
+    // most stepAt + SKEW (one made in the very millisecond of stepAt is that); after it: at least
+    // stepAt + SKEW + STEP – told apart half way.
+    const taken = (t: number) => (t < stepAt + SKEW + STEP / 2 ? t - SKEW : t - SKEW - STEP);
     for (const g of got) expect(g.at).toBeLessThanOrEqual(taken(g.t) + 150);
     // …and told as old as it is (the uplink's delay), not much older.
     const after = got.filter((g) => g.t >= stepAt + SKEW + STEP);

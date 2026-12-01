@@ -11,6 +11,12 @@ import { ownerOfWork, turns } from './turns';
 /** Array items written per part – fewer once a part is this long (characters): large items (a mission's plan) one or a few at a time. */
 const ITEMS_PER_PART = 256;
 const PART_CHARS = 65_536;
+/**
+ * The longest piece of a long row (characters): shorter than V8's large objects (strings of more
+ * than ~128 KB are freed only by a full collection – a list of hundreds of megabytes of them made
+ * long pauses); written as it is, it is gone at the next minor collection.
+ */
+export const ROW_PIECE_CHARS = 32_768;
 /** Answers up to this size (bytes) are sent as one string (with their length). */
 const JOINED_BYTES = 262_144;
 
@@ -99,14 +105,21 @@ export async function sendJsonInParts(reply: FastifyReply, value: unknown): Prom
 /**
  * A JSON array of rows read one by one: `keys(after)` gives the next page of rows' keys in order
  * (read without their large columns; fewer than `pageSize` – or none – at the end), `row(key)`
- * the row's JSON (null: gone meanwhile). Written as it goes, each part in a turn of the owner's
- * own (see turns.ts) and only as fast as the answer is taken: many large rows never hold up the
- * server. A turn begins no row it would likely end beyond `SLICE_MS` (by what the latest rows
- * took), nor one more once it wrote `PART_CHARS`: a long row (a mission's plan) is a turn of its
- * own, not one more at the end of a turn.
+ * the row's JSON (null: gone meanwhile) – a long one as pieces (`ROW_PIECE_CHARS` at most each),
+ * written one after the other: never one long string. Written as it goes, each part in a turn of
+ * the owner's own (see turns.ts) and only as fast as the answer is taken: many large rows never
+ * hold up the server. A turn begins no row it would likely end beyond `SLICE_MS` (by what the
+ * latest rows took), nor one more once it wrote `PART_CHARS`: a long row (a mission's plan) is a
+ * turn of its own, not one more at the end of a turn.
  * `before` / `after` wrap the array (an object around it).
  */
-export function rowsInParts<K>(owner: string, keys: (after: K | null) => K[], row: (key: K) => string | null, pageSize: number, wrap: { before: string; after: string } = { before: '[', after: ']' }): Readable {
+export function rowsInParts<K>(
+  owner: string,
+  keys: (after: K | null) => K[],
+  row: (key: K) => string | readonly string[] | null,
+  pageSize: number,
+  wrap: { before: string; after: string } = { before: '[', after: ']' },
+): Readable {
   async function* body(): AsyncGenerator<string> {
     yield wrap.before;
     let first = true;
@@ -119,22 +132,37 @@ export function rowsInParts<K>(owner: string, keys: (after: K | null) => K[], ro
       let start = performance.now();
       let rows = 0;
       let text = '';
+      /** Written in this turn (characters). */
+      let written = 0;
       for (const key of page) {
         // A turn's part ends once it would likely last beyond SLICE_MS – or is long already (large
         // rows, a mission's plan, are written one or a few at a time, not megabytes at once).
-        if (rows > 0 && (performance.now() - start + rowMs >= SLICE_MS || text.length >= PART_CHARS)) {
+        if (rows > 0 && (performance.now() - start + rowMs >= SLICE_MS || written >= PART_CHARS)) {
           if (text) yield text;
           text = '';
           await turns.next(owner);
           start = performance.now();
           rows = 0;
+          written = 0;
         }
         const began = performance.now();
         const json = row(key);
         rowMs = Math.max(performance.now() - began, rowMs * 0.75);
         rows++;
         if (json === null) continue;
-        text += (first ? '' : ',') + json;
+        if (typeof json === 'string') {
+          text += (first ? '' : ',') + json;
+          written += json.length;
+        } else {
+          // Its pieces as they are (each short: no long string made of them).
+          text += first ? '' : ',';
+          if (text) yield text;
+          text = '';
+          for (const piece of json) {
+            yield piece;
+            written += piece.length;
+          }
+        }
         first = false;
       }
       if (text) yield text;
