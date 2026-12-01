@@ -9,10 +9,11 @@ import type {
   FlightSampleDto,
   MissionPlan,
 } from '@athena-sky/shared';
-import type { Db, SqlValue } from '../db/database';
+import type { Db } from '../db/database';
 import { parseJson } from '../db/database';
 import { listZones } from '../airspace/airspace-service';
 import { authShape } from '../airspace/geometry';
+import { inEffectRow, inEffectSteps } from '../airspace/in-effect';
 import { boxesOverlap, grow, shapeBox } from '../airspace/zone-index';
 import { getOrgSettings } from '../orgs/org-service';
 import { MAX_ANALYSIS_SAMPLES, analyzeFlight } from './analysis';
@@ -21,6 +22,8 @@ import { checkCompliance, checkComplianceAsync, type ComplianceInput } from './c
 import type { GeofencePeriod } from './recorder';
 import { nowIso } from '../lib/util';
 import { runAtOnce, runSliced, type Steps } from '../lib/slice';
+// (windows.ts reads flights as FLIGHT_SELECT does: each uses the other only when called.)
+import { flightsInWindows } from './windows';
 
 export const FLIGHT_SELECT = `SELECT f.*, d.name AS drone_name, d.fleet_id AS fleet_id, u.name AS pilot_name
   FROM flights f JOIN drones d ON d.id = f.drone_id LEFT JOIN users u ON u.id = f.pilot_id`;
@@ -448,8 +451,6 @@ export async function runComplianceAsync(
   return result;
 }
 
-/** Authorisations read for a flight's compliance: keys a page at a time (see `complianceInputSteps`). */
-const COMPLIANCE_PAGE = 256;
 /** Other operators' reservations further than this from every sample are not read (m). */
 const RESERVATION_NEAR_M = 100;
 
@@ -467,28 +468,18 @@ function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: strin
   );
   if (!f) return null;
   const end = f.ended_at ?? nowIso();
-  /** Rows (by rowid) in effect at some time of the flight that `where` selects, approved then (cancelled since or not). */
-  function* inEffect(where: string, args: SqlValue[], read: (rid: number) => void): Steps<void> {
+  /**
+   * The rows (`select`ed) of the authorisations in effect at some time of the flight – the
+   * organisation's (`own`) or the others' – approved then (cancelled since or not): found by their
+   * end (those ended before never read: see airspace/in-effect.ts), each row read in a step.
+   */
+  function* inEffect<R>(own: boolean, select: string, read: (row: R) => void): Steps<void> {
     // An approval is kept when the authorisation is cancelled (or withdrawn) later.
     for (const status of ['approved', 'cancelled']) {
-      let after: [string, string, number] = ['', '', -1];
-      for (;;) {
-        const page = db.all<{ rid: number; start_at: string; end_at: string }>(
-          `SELECT rowid AS rid, start_at, end_at FROM authorizations
-            WHERE ${where} AND status = ? AND start_at <= ? AND end_at >= ? AND (start_at, end_at, rowid) > (?, ?, ?)
-            ORDER BY start_at, end_at, rowid LIMIT ${COMPLIANCE_PAGE}`,
-          ...args,
-          status,
-          end,
-          f!.started_at,
-          ...after,
-        );
-        for (const r of page) {
-          after = [r.start_at, r.end_at, r.rid];
-          read(r.rid);
-          yield;
-        }
-        if (page.length < COMPLIANCE_PAGE) break;
+      const keys = yield* inEffectSteps(db, { status, from: f!.started_at, to: end, ...(own ? { orgId: f!.org_id } : { where: ' AND a.org_id != ?', args: [f!.org_id] }) });
+      for (const key of keys) {
+        const row = inEffectRow<R>(db, key, status, select);
+        if (row) read(row);
         yield;
       }
     }
@@ -496,18 +487,18 @@ function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: strin
   // The flight's own drone, or an organisation-wide authorisation (no drone) – as the live UTM
   // monitor; every one that was in effect during the flight, cancelled since or not.
   const auths: ComplianceInput['authorizations'] = [];
-  yield* inEffect('org_id = ?', [f.org_id], (rid) => {
-    const a = db.get<{ reference: string; geometry: string; max_alt_m: number; drone_id: string | null; mission_id: string | null; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null }>(
-      'SELECT reference, geometry, max_alt_m, drone_id, mission_id, start_at, end_at, approved_at, cancelled_at FROM authorizations WHERE rowid = ?',
-      rid,
-    );
-    if (!a || !a.approved_at || (a.drone_id !== null && a.drone_id !== f.drone_id)) return;
-    const geometry = parseJson<AuthGeometry | null>(a.geometry, null);
-    const startAt = effectiveStart(a.start_at, a.approved_at);
-    const endAt = effectiveEnd(a.end_at, a.cancelled_at);
-    if (!geometry || startAt > endAt) return;
-    auths.push({ reference: a.reference, geometry, maxAltM: a.max_alt_m, scope: a.drone_id ? 'drone' : 'org', missionId: a.mission_id, startAt, endAt });
-  });
+  yield* inEffect<{ reference: string; geometry: string; max_alt_m: number; drone_id: string | null; mission_id: string | null; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null }>(
+    true,
+    'a.reference, a.geometry, a.max_alt_m, a.drone_id, a.mission_id, a.start_at, a.end_at, a.approved_at, a.cancelled_at',
+    (a) => {
+      if (!a.approved_at || (a.drone_id !== null && a.drone_id !== f.drone_id)) return;
+      const geometry = parseJson<AuthGeometry | null>(a.geometry, null);
+      const startAt = effectiveStart(a.start_at, a.approved_at);
+      const endAt = effectiveEnd(a.end_at, a.cancelled_at);
+      if (!geometry || startAt > endAt) return;
+      auths.push({ reference: a.reference, geometry, maxAltM: a.max_alt_m, scope: a.drone_id ? 'drone' : 'org', missionId: a.mission_id, startAt, endAt });
+    },
+  );
   // Airspace other operators had reserved during the flight (named only when public) – near it.
   let box: BBox | null = null;
   for (let i = 0; i < samples.length; i++) {
@@ -526,23 +517,23 @@ function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: strin
   const operators = new Map<string, string>();
   const reservations: NonNullable<ComplianceInput['reservations']> = [];
   if (near) {
-    yield* inEffect('org_id != ?', [f.org_id], (rid) => {
-      const r = db.get<{ org_id: string; reference: string; geometry: string; max_alt_m: number; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null; is_public: number }>(
-        'SELECT org_id, reference, geometry, max_alt_m, start_at, end_at, approved_at, cancelled_at, is_public FROM authorizations WHERE rowid = ?',
-        rid,
-      );
-      if (!r || !r.approved_at) return;
-      const geometry = parseJson<AuthGeometry | null>(r.geometry, null);
-      const startAt = effectiveStart(r.start_at, r.approved_at);
-      const endAt = effectiveEnd(r.end_at, r.cancelled_at);
-      if (!geometry || startAt > endAt || !boxesOverlap(shapeBox(authShape(geometry)), near)) return;
-      let operator = operators.get(r.org_id);
-      if (operator === undefined) {
-        operator = db.get<{ name: string }>('SELECT name FROM organisations WHERE id = ?', r.org_id)?.name ?? 'another operator';
-        operators.set(r.org_id, operator);
-      }
-      reservations.push({ label: r.is_public === 1 ? `${operator} (${r.reference})` : 'another operator', geometry, maxAltM: r.max_alt_m, startAt, endAt });
-    });
+    yield* inEffect<{ org_id: string; reference: string; geometry: string; max_alt_m: number; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null; is_public: number }>(
+      false,
+      'a.org_id, a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.approved_at, a.cancelled_at, a.is_public',
+      (r) => {
+        if (!r.approved_at) return;
+        const geometry = parseJson<AuthGeometry | null>(r.geometry, null);
+        const startAt = effectiveStart(r.start_at, r.approved_at);
+        const endAt = effectiveEnd(r.end_at, r.cancelled_at);
+        if (!geometry || startAt > endAt || !boxesOverlap(shapeBox(authShape(geometry)), near)) return;
+        let operator = operators.get(r.org_id);
+        if (operator === undefined) {
+          operator = db.get<{ name: string }>('SELECT name FROM organisations WHERE id = ?', r.org_id)?.name ?? 'another operator';
+          operators.set(r.org_id, operator);
+        }
+        reservations.push({ label: r.is_public === 1 ? `${operator} (${r.reference})` : 'another operator', geometry, maxAltM: r.max_alt_m, startAt, endAt });
+      },
+    );
   }
   const plan = parseJson<MissionPlan | null>(flownPlanJson(db, f)?.plan, null);
   // The geofences the drone enforced (recorded with live flights – also those that flew no
@@ -566,39 +557,47 @@ export function recentAlerts(db: Db, orgId: string, from: string, to: string, fl
 }
 
 /**
- * `recentAlerts` a page of flights at a time: the analyses of the latest 200 flights analysed in
- * the period – looked for among the flights, most recent first, a page at a time (however many of
- * them were not analysed).
+ * `recentAlerts` a window of flights at a time: the analyses of the latest 200 flights analysed in
+ * the period – looked for among the flights (of the fleet), most recent first, a window of their
+ * start at a time (see windows.ts): however many of them were not analysed, or flown by other
+ * fleets, a step looks through at most a window of them.
  */
 export function* recentAlertsSteps(db: Db, orgId: string, from: string, to: string, fleetId: string | null, limit = 20): Steps<AlertDto[]> {
   const rows: any[] = [];
-  let before: [string, number] | null = null;
-  while (rows.length < 200) {
-    const page: { rid: number; started_at: string }[] = db.all<{ rid: number; started_at: string }>(
-      `SELECT f.rowid AS rid, f.started_at FROM flights f
-        WHERE f.org_id = ? AND f.started_at >= ? AND f.started_at <= ?${fleetId ? ' AND f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)' : ''}${before ? ' AND (f.started_at < ? OR f.rowid < ?)' : ''}
-        ORDER BY f.started_at DESC, f.rowid DESC LIMIT 500`,
-      orgId,
-      from,
-      before ? before[0] : to,
-      ...(fleetId ? [fleetId] : []),
-      ...(before ?? []),
-    );
-    if (!page.length) break;
+  let window: number[] = [];
+  /** The analyses of the window's flights (in the same step as the window was read), in its order. */
+  const take = () => {
+    if (!window.length) return;
     const found = db.all<any>(
       `SELECT f.rowid AS rid, a.flight_id, a.findings, a.computed_at, f.drone_id, d.name AS drone_name, f.started_at
          FROM flight_analyses a JOIN flights f ON f.id = a.flight_id JOIN drones d ON d.id = f.drone_id
-        WHERE f.rowid IN (${page.map(() => '?').join(',')})`,
-      ...page.map((r) => r.rid),
+        WHERE f.rowid IN (${window.map(() => '?').join(',')}) AND +f.org_id = ?`,
+      ...window,
+      orgId,
     );
     const byRowid = new Map(found.map((r) => [r.rid, r]));
-    for (const r of page) {
-      const x = byRowid.get(r.rid);
+    for (const rid of window) {
+      const x = byRowid.get(rid);
       if (x && rows.length < 200) rows.push(x);
     }
-    if (page.length < 500) break;
-    const last = page[page.length - 1]!;
-    before = [last.started_at, last.rid];
+    window = [];
+  };
+  for (const r of flightsInWindows<{ rid: number }>(db, {
+    orgId,
+    from,
+    to,
+    dir: 'desc',
+    select: 'f.rowid AS rid',
+    where: fleetId ? ' AND f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)' : '',
+    args: fleetId ? [fleetId] : [],
+    order: 'f.started_at DESC, f.rowid DESC',
+  })) {
+    if (r !== null) {
+      window.push(r.rid);
+      continue;
+    }
+    take();
+    if (rows.length >= 200) break;
     yield;
   }
   const alerts: AlertDto[] = [];

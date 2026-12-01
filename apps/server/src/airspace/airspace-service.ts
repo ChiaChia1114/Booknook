@@ -4,6 +4,7 @@ import { parseJson } from '../db/database';
 import { authShape, type ReservationLike } from './geometry';
 import { boxesOverlap, shapeBox } from './zone-index';
 import { runAtOnce, type Steps } from '../lib/slice';
+import { inEffectRow, inEffectSteps } from './in-effect';
 import { feedOrigin } from '../lib/util';
 
 export function zoneDto(r: any): AirspaceZoneDto {
@@ -28,13 +29,15 @@ export function listZones(db: Db, orgId: string): AirspaceZoneDto[] {
   return db.all('SELECT * FROM airspace_zones WHERE org_id = ? ORDER BY name', orgId).map(zoneDto);
 }
 
-export const AUTH_SELECT = `SELECT a.*, d.name AS drone_name, u.name AS requester_name, du.name AS decider_name, cu.name AS canceller_name, o.name AS org_name
-  FROM authorizations a
+const AUTH_COLUMNS = 'a.*, d.name AS drone_name, u.name AS requester_name, du.name AS decider_name, cu.name AS canceller_name, o.name AS org_name';
+const AUTH_JOINS = `
   LEFT JOIN drones d ON d.id = a.drone_id
   LEFT JOIN users u ON u.id = a.requested_by
   LEFT JOIN users du ON du.id = a.decided_by
   LEFT JOIN users cu ON cu.id = a.cancelled_by
   JOIN organisations o ON o.id = a.org_id`;
+export const AUTH_SELECT = `SELECT ${AUTH_COLUMNS}
+  FROM authorizations a${AUTH_JOINS}`;
 
 /** `decides`: whether the configured external flight authority decides this request (see AuthorityService.decides). */
 export function authorizationDto(r: any, decides = false): AuthorizationDto {
@@ -91,38 +94,23 @@ const reservationOf = (r: any): ReservationLike => ({
   operator: r.org_name,
 });
 
-/** Approved reservations read per query (see `activeReservationsSteps`). */
-const RESERVATION_PAGE = 100;
-
 /**
  * The approved reservations (authorisations) of every operator in effect at some time of
- * [from, to] – read a page at a time, in steps (see `runSliced`); with `near`, only those whose box
- * (their radius included) overlaps it.
+ * [from, to] – found by their end (the ended ones never read: see in-effect.ts) and read one by
+ * one, in steps (see `runSliced`); with `near`, only those whose box (their radius included)
+ * overlaps it.
  */
 export function* activeReservationsSteps(db: Db, from: string, to: string, excludeId?: string, near?: BBox): Steps<ReservationLike[]> {
   const out: ReservationLike[] = [];
-  // In the order of the window index (only the rows in effect then are read).
-  let after: [string, string, number] = ['', '', -1];
-  for (;;) {
-    const rows = db.all<any>(
-      `${AUTH_SELECT.replace('SELECT a.*', 'SELECT a.rowid AS rid, a.*')} WHERE a.status = 'approved' AND a.start_at <= ? AND a.end_at >= ? AND (a.start_at, a.end_at, a.rowid) > (?, ?, ?)
-        ORDER BY a.start_at, a.end_at, a.rowid LIMIT ?`,
-      to,
-      from,
-      ...after,
-      RESERVATION_PAGE,
-    );
-    for (const r of rows) {
-      after = [r.start_at, r.end_at, r.rid];
-      if (r.id === excludeId) continue;
-      const res = reservationOf(r);
-      if (near && !boxesOverlap(shapeBox(authShape(res.geometry)), near)) continue;
-      out.push(res);
-      yield;
-    }
-    if (rows.length < RESERVATION_PAGE) return out;
+  for (const key of yield* inEffectSteps(db, { status: 'approved', from, to })) {
+    const r = inEffectRow<any>(db, key, 'approved', AUTH_COLUMNS, AUTH_JOINS);
     yield;
+    if (!r || r.id === excludeId) continue;
+    const res = reservationOf(r);
+    if (near && !boxesOverlap(shapeBox(authShape(res.geometry)), near)) continue;
+    out.push(res);
   }
+  return out;
 }
 
 /** `activeReservationsSteps` at once. */

@@ -13,6 +13,7 @@ import { PreparedVolume } from '../src/airspace/volume';
 import { checkVolumeSteps } from '../src/airspace/geometry';
 import { AirspaceService, OrgZoneProvider } from '../src/airspace/providers';
 import { checkMissionAirspaceAsync, checkOrgVolumeAsync } from '../src/airspace/mission-check';
+import { inEffectRow, inEffectSteps, inEffectWindows } from '../src/airspace/in-effect';
 import { runAtOnce } from '../src/lib/slice';
 import { JOBS_PER_OWNER, JOBS_WAITING_PER_MEMBER, jobSlots, workOwner } from '../src/lib/turns';
 import { START_WAITING_MAX } from '../src/realtime/hub';
@@ -55,21 +56,40 @@ function storeZones(orgId: string, zones: { name: string; type?: string; polygon
   s.ctx.airspace.invalidate(orgId);
 }
 
-/** The event loop's longest stretch while `f` runs. */
+/** CPU time used by this thread – the server's event loop – in ms (by the process where Node cannot tell; tests run in their own process). */
+const threadCpuMs = (): number => {
+  const p = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
+  const u = p.threadCpuUsage ? p.threadCpuUsage() : process.cpuUsage();
+  return (u.user + u.system) / 1000;
+};
+
+/**
+ * The event loop's longest stretch of work of its own while `f` runs: between two turns, the CPU
+ * time of its thread (at most the time that passed) – a stretch made long by other load on the
+ * machine, which keeps the thread from running, adds nothing to it. The garbage of the set-up is
+ * collected first: only the work of `f` is measured.
+ */
 async function longestStretch<T>(f: () => Promise<T>): Promise<{ value: T; longestMs: number }> {
+  (globalThis as { gc?: () => void }).gc?.();
   let last = performance.now();
+  let lastCpu = threadCpuMs();
   let longest = 0;
-  const tick = setInterval(() => {
+  const gap = () => {
     const now = performance.now();
-    longest = Math.max(longest, now - last);
+    const cpu = threadCpuMs();
+    longest = Math.max(longest, Math.min(now - last, cpu - lastCpu));
     last = now;
-  }, 1);
+    lastCpu = cpu;
+  };
+  const tick = setInterval(gap, 1);
   try {
     await new Promise((r) => setTimeout(r, 20));
     last = performance.now();
+    lastCpu = threadCpuMs();
     longest = 0;
     const value = await f();
-    return { value, longestMs: Math.max(longest, performance.now() - last) };
+    gap();
+    return { value, longestMs: longest };
   } finally {
     clearInterval(tick);
   }
@@ -201,6 +221,28 @@ describe("an organisation's most zones", () => {
     expect((await theirs('DELETE', `${at}/airspace/zones/${full.json().id}`)).statusCode).toBe(200);
     expect((await theirs('POST', `${at}/airspace/zones/import`, { geojson })).statusCode).toBe(201);
   }, 60_000);
+
+  it('two imports at once never both fit in the room of one – an organisation\'s zones change one after the other', async () => {
+    const other = await signup(s.app, { name: 'Rita Race' });
+    const at = `/api/v2/organisations/${other.orgId}`;
+    const theirs = api(s.app, other);
+    const masts = (n: number, from: number) => ({
+      type: 'FeatureCollection',
+      features: Array.from({ length: n }, (_, k) => ({ type: 'Feature', properties: { name: `Mast ${from + k}`, radiusM: 30 }, geometry: { type: 'Point', coordinates: [zoneAt(from + k).lon, zoneAt(from + k).lat] } })),
+    });
+    // The member's computations wait meanwhile (as while its checks run elsewhere): both imports
+    // are read and waiting to be stored at once.
+    const member = `user:${other.userId}`;
+    const held = await Promise.all(Array.from({ length: JOBS_PER_OWNER }, () => jobSlots.take(member)));
+    const both = Promise.all([theirs('POST', `${at}/airspace/zones/import`, { geojson: masts(1500, 0) }), theirs('POST', `${at}/airspace/zones/import`, { geojson: masts(1500, 1500) })]);
+    await new Promise((r) => setTimeout(r, 500));
+    for (const release of held) release();
+    const answers = await both;
+    expect(answers.map((r) => r.statusCode).sort()).toEqual([201, 409]);
+    expect(answers.find((r) => r.statusCode === 409)!.json().message).toBe('An organisation can have at most 2000 airspace zones (this one has 1500) – delete some first');
+    expect(s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM airspace_zones WHERE org_id = ?', other.orgId)!.n).toBe(1500);
+    expect((await theirs('GET', `${at}/airspace/zones`)).json()).toHaveLength(1500);
+  }, 60_000);
 });
 
 describe('authorisations and the public safety map', () => {
@@ -310,6 +352,125 @@ describe('authorisations and the public safety map', () => {
     expect(mine.slice(0, 2).map((r: { reference: string }) => r.reference)).toEqual(['R-249', 'R-248']);
     expect(typeof map.from).toBe('string');
   });
+
+  it('in effect at some time of a period: exactly those a full look finds, in the order of their start – whatever the window of the index', async () => {
+    const { db } = s.ctx;
+    const a = await signup(s.app, { name: 'Ivy Interval' });
+    const b = await signup(s.app, { name: 'Ian Interval' });
+    const T = Date.parse('2027-03-01T00:00:00.000Z');
+    const iso = (ms: number) => new Date(ms).toISOString();
+    let seed = 11;
+    const random = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return seed / 2_147_483_648;
+    };
+    const spans = [60_000, 3_600_000, 6 * 3_600_000, 86_400_000, 7 * 86_400_000];
+    const statuses = ['approved', 'approved', 'cancelled', 'pending', 'rejected'];
+    // Of every span (up to 7 days), many starting – and ending – at the same moments; two organisations'.
+    db.tx(() => {
+      for (let k = 0; k < 3000; k++) {
+        const start = T + Math.floor(random() * 60) * 4 * 3_600_000;
+        db.run(
+          `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, ?, '{}', 100, ?, ?, ?, '[]', ?, ?)`,
+          crypto.randomUUID(),
+          random() < 0.5 ? a.orgId : b.orgId,
+          `IV-${k}`,
+          iso(start),
+          iso(start + spans[Math.floor(random() * spans.length)]!),
+          statuses[Math.floor(random() * statuses.length)]!,
+          random() < 0.5 ? 1 : 0,
+          iso(T),
+        );
+      }
+    });
+    const windows = [
+      [T, T],
+      [T + 8 * 3_600_000, T + 9 * 3_600_000],
+      [T - 10 * 86_400_000, T + 20 * 86_400_000],
+      [T + 6 * 86_400_000, T + 8 * 86_400_000],
+      [T + 4 * 3_600_000, T + 4 * 3_600_000 + 60_000],
+      [T + 40 * 86_400_000, T + 41 * 86_400_000],
+      [T - 30 * 86_400_000, T - 29 * 86_400_000],
+    ];
+    const before = inEffectWindows.size;
+    try {
+      for (const size of [1, 2, 3, 7, 500]) {
+        inEffectWindows.size = size;
+        for (const [from, to] of windows) {
+          for (const status of ['approved', 'cancelled']) {
+            for (const scope of [{ orgId: a.orgId }, { where: ' AND a.org_id != ?', args: [a.orgId] }, { where: ' AND a.is_public = 1' }] as const) {
+              const keys = runAtOnce(inEffectSteps(db, { status, from: iso(from!), to: iso(to!), ...scope }));
+              const plain = db.all(
+                `SELECT a.rowid AS rid, a.start_at, a.end_at FROM authorizations a
+                  WHERE a.status = ? AND a.start_at <= ? AND a.end_at >= ?${'orgId' in scope ? ' AND a.org_id = ?' : scope.where} ORDER BY a.start_at, a.end_at, a.rowid`,
+                status,
+                iso(to!),
+                iso(from!),
+                ...('orgId' in scope ? [scope.orgId] : (scope.args ?? [])),
+              );
+              expect(keys, `window ${size}, ${iso(from!)}–${iso(to!)}, ${status}, ${JSON.stringify(scope)}`).toEqual(plain);
+            }
+          }
+        }
+      }
+    } finally {
+      inEffectWindows.size = before;
+    }
+    // A key read later is the row it was – not another's that took its rowid.
+    const key = runAtOnce(inEffectSteps(db, { status: 'approved', from: iso(T), to: iso(T + 30 * 86_400_000), orgId: a.orgId })).at(-1)!;
+    expect(inEffectRow(db, key, 'approved', 'a.reference')).not.toBeNull();
+    expect(inEffectRow(db, { ...key, end_at: iso(Date.parse(key.end_at) + 1) }, 'approved', 'a.reference')).toBeNull();
+    expect(inEffectRow(db, key, 'cancelled', 'a.reference')).toBeNull();
+  });
+
+  it('however many ended before, finding those in effect never reads through them – checks, the live monitor and compliance stay quick', async () => {
+    const { db } = s.ctx;
+    const c = await signup(s.app, { name: 'Hal History' });
+    const now = Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    // 400 000 approved, ended over the last year (4 minutes each), and one in effect now.
+    db.tx(() => {
+      for (let k = 0; k < 400_000; k++) {
+        const end = now - 60_000 - k * 78_000;
+        db.run(
+          `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, ?, ?, 100, ?, ?, 'approved', '[]', 1, ?)`,
+          crypto.randomUUID(),
+          c.orgId,
+          `OLD-${k}`,
+          JSON.stringify({ kind: 'cylinder', center: destinationPoint(HOME, 180, 50_000), radiusM: 50 }),
+          iso(end - 240_000),
+          iso(end),
+          iso(end - 240_000),
+        );
+      }
+    });
+    // Each step of the walk: a window of the index of their end – not the year before (the work of
+    // a step: the CPU time of this thread, at most the time it took).
+    const steps = inEffectSteps(db, { status: 'approved', from: iso(now), to: iso(now + 3_600_000) });
+    let longest = 0;
+    for (;;) {
+      const t0 = performance.now();
+      const c0 = threadCpuMs();
+      const r = steps.next();
+      longest = Math.max(longest, Math.min(performance.now() - t0, threadCpuMs() - c0));
+      if (r.done) break;
+    }
+    expect(longest).toBeLessThan(10);
+    // A check, a request (its own reservations and every operator's) and the live monitor's reading.
+    const theirs = api(s.app, c);
+    const at = `/api/v2/organisations/${c.orgId}`;
+    const window = { startAt: iso(now + 600_000), endAt: iso(now + 4_200_000) };
+    const checked = await longestStretch(async () => {
+      const check = await theirs('POST', `${at}/airspace/check`, { geometry: { kind: 'cylinder', center: destinationPoint(HOME, 180, 50_000), radiusM: 100 }, maxAltM: 100, ...window });
+      const map = await s.app.inject({ method: 'GET', url: '/api/v2/public/safety-map' });
+      const tel = { t: now, lat: HOME.lat, lon: HOME.lon, altRel: 40, altMsl: 50, inAir: true } as unknown as Telemetry;
+      await s.ctx.utm.detectWhenReady(c.orgId, 'drone', 'Kite', tel);
+      return { check, map };
+    });
+    expect(checked.value.check.statusCode).toBe(200);
+    expect(checked.value.map.statusCode).toBe(200);
+    expect(checked.longestMs).toBeLessThan(40);
+  }, 120_000);
 });
 
 describe('zones at hand', () => {
@@ -463,6 +624,22 @@ describe('a start being checked', () => {
     expect(started).toMatchObject({ result: 'rejected', delivered: false });
     expect(started.message).toBe('Swift was told to stop (hold, land, return or pause) while the airspace was checked – mission_start not sent');
     expect(received).toEqual(['hold']);
+    // What waits for the start was sent before the stop: it is not sent after it either (start,
+    // fly somewhere, hold: the drone holds; start, take off, land: it never takes off after landing).
+    for (const [moving, params, stop] of [
+      ['goto', { ...destinationPoint(HOME, 0, 40), alt: 20 }, 'hold'],
+      ['takeoff', { alt: 10 }, 'land'],
+    ] as const) {
+      received.length = 0;
+      const begin = s.ctx.hub.sendCommand(owner.orgId, droneId, me, 'mission_start');
+      const move = s.ctx.hub.sendCommand(owner.orgId, droneId, me, moving, params);
+      const halt = s.ctx.hub.sendCommand(owner.orgId, droneId, me, stop);
+      const [begun, moved, halted] = await Promise.all([begin, move, halt]);
+      expect(halted.delivered).toBe(true);
+      expect(begun).toMatchObject({ result: 'rejected', delivered: false });
+      expect(moved).toEqual({ result: 'rejected', delivered: false, message: `Swift was told to stop (hold, land, return or pause) after ${moving} was sent – ${moving} not sent` });
+      expect(received).toEqual([stop]);
+    }
     // Another command waits for the start being checked: the drone gets them in the order sent.
     received.length = 0;
     const again = s.ctx.hub.sendCommand(owner.orgId, droneId, me, 'mission_start');

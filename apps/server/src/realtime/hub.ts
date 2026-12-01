@@ -830,8 +830,12 @@ export class Hub {
   missionStartCheck: ((orgId: string, droneId: string, plan: MissionPlan, userId: string) => Promise<string | null>) | null = null;
   /** Per drone: a start (or resume) whose airspace is being checked – later commands wait for it (see `sendCommand`). */
   private readonly startChecks = new Map<string, Promise<void>>();
-  /** Per drone: commands waiting for a start being checked (at most START_WAITING_MAX). */
-  private readonly startWaiting = new Map<string, number>();
+  /**
+   * Per drone: the commands waiting for a start being checked (at most START_WAITING_MAX) – each
+   * given up (with why) when the drone is told to stop meanwhile: sent before the stop, they are
+   * never sent after it.
+   */
+  private readonly startWaiting = new Map<string, Set<(stop: string) => void>>();
 
   /** Latest telemetry of an online drone. */
   telemetryOf(droneId: string): Telemetry | null {
@@ -927,18 +931,33 @@ export class Hub {
   ): Promise<CommandOutcome> {
     const reject = (message: string): Promise<CommandOutcome> => Promise.resolve({ result: 'rejected', message, delivered: false });
     // A start being checked goes first: later commands wait for it, in order – except one stopping
-    // the drone, which goes at once (and the start is then not sent after it).
+    // the drone, which goes at once: neither the start nor the commands waiting for it are then sent
+    // after it (see `startWaiting`).
     const checking = this.startChecks.get(droneId);
     if (checking && !options.airspaceChecked && !STOP_COMMANDS.includes(command)) {
       // A few at most (a flood of commands never piles up behind a check).
-      const waiting = this.startWaiting.get(droneId) ?? 0;
-      if (waiting >= START_WAITING_MAX) return reject(`${waiting} commands wait for the airspace check of ${this.drones.get(droneId)?.name ?? 'the drone'}'s start – try again once it is answered`);
-      this.startWaiting.set(droneId, waiting + 1);
-      return checking.then(() => {
-        const left = (this.startWaiting.get(droneId) ?? 1) - 1;
-        if (left > 0) this.startWaiting.set(droneId, left);
-        else this.startWaiting.delete(droneId);
-        return this.sendCommand(orgId, droneId, user, command, params, origin, options);
+      let waiting = this.startWaiting.get(droneId);
+      if (waiting && waiting.size >= START_WAITING_MAX) return reject(`${waiting.size} commands wait for the airspace check of ${this.drones.get(droneId)?.name ?? 'the drone'}'s start – try again once it is answered`);
+      if (!waiting) this.startWaiting.set(droneId, (waiting = new Set()));
+      const waiters = waiting;
+      return new Promise<CommandOutcome>((resolve) => {
+        let settled = false;
+        const leave = () => {
+          settled = true;
+          waiters.delete(giveUp);
+          if (!waiters.size && this.startWaiting.get(droneId) === waiters) this.startWaiting.delete(droneId);
+        };
+        const giveUp = (stop: string) => {
+          if (settled) return;
+          leave();
+          resolve({ result: 'rejected', message: `${stop} after ${command} was sent – ${command} not sent`, delivered: false });
+        };
+        waiters.add(giveUp);
+        void checking.then(() => {
+          if (settled) return;
+          leave();
+          resolve(this.sendCommand(orgId, droneId, user, command, params, origin, options));
+        });
       });
     }
     const conn = this.drones.get(droneId);
@@ -1026,7 +1045,11 @@ export class Hub {
         timer: setTimeout(() => this.resolvePending(id, 'timeout', 'No acknowledgement from the drone'), COMMAND_TIMEOUT_MS),
       };
       this.pending.set(id, p);
-      if (STOP_COMMANDS.includes(command)) conn.stopsSent++;
+      if (STOP_COMMANDS.includes(command)) {
+        conn.stopsSent++;
+        // What waited for a start being checked was sent before this stop: it is not sent after it.
+        for (const giveUp of [...(this.startWaiting.get(droneId) ?? [])]) giveUp(`${conn.name} was told to stop (hold, land, return or pause)`);
+      }
       send(conn.socket, { type: 'command', id, command: command as CommandName, params: clean } satisfies LinkDownMessage);
     });
   }

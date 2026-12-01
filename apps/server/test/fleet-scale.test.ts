@@ -11,13 +11,18 @@ import { checkCompliance } from '../src/flights/compliance';
 import { OverdueLookup } from '../src/maintenance/maintenance-service';
 import { REPORT_MAX_FLIGHTS } from '../src/reports/report';
 import { runAtOnce } from '../src/lib/slice';
-import { periodPageSteps, windows } from '../src/flights/windows';
+import { flightsByRowid, flightsInWindows, periodPageSteps, windows } from '../src/flights/windows';
 import { signup, startServer, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 const DAY = 86_400_000;
 /** The longest the server's thread may work without a turn of its event loop (ms, CPU time – see long-logs.test.ts). */
 const BLOCK_MS = 100;
+/**
+ * The longest stretch when filters keep few of the flights (ms): looked for through all 30,000 in one
+ * statement, it is ~45 ms; a window of them at a time, a few ms.
+ */
+const SPARSE_BLOCK_MS = 20;
 
 const threadCpuMs = (): number => {
   const p = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
@@ -262,6 +267,31 @@ describe('a large fleet with a long history', () => {
     expect(overview.value.json().drones).toHaveLength(800);
   }, 120_000);
 
+  it('filters that keep few of the flights – a drone\'s, a pilot\'s, an idle fleet\'s – and the Fleet map never hold the loop', async () => {
+    const { db } = s.ctx;
+    // An idle fleet: one drone that never flew.
+    const idle = randomUUID();
+    db.run('INSERT INTO fleets (id, org_id, name, description, created_at) VALUES (?, ?, ?, ?, ?)', idle, u.orgId, 'Idle fleet', '', iso(now));
+    db.run('INSERT INTO drones (id, org_id, fleet_id, name, link_key_hash, link_key_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', randomUUID(), u.orgId, idle, 'Idle drone', randomUUID(), 'k', iso(now));
+    const rare = db.get<{ p: string }>('SELECT pilot_id AS p FROM flights WHERE org_id = ? AND pilot_id IS NOT NULL GROUP BY pilot_id ORDER BY COUNT(*), pilot_id LIMIT 1', u.orgId)!.p;
+    const paths = [
+      `${org}/analytics/dashboard?${range}&fleetId=${idle}`,
+      `${org}/analytics/heatmap?${range}&fleetId=${idle}`,
+      `${org}/analytics/trends?metric=healthScore&${range}&droneId=${drones[17]}`,
+      `${org}/analytics/trends?metric=batteryRatePctPerMin&${range}&fleetId=${idle}`,
+      `${org}/reports/flights?${range}&droneId=${drones[17]}`,
+      `${org}/reports/flights?${range}&pilotId=${rare}`,
+      // Twice: the flights' tracks are stored the first time (and read as stored the second).
+      `${org}/fleet/tracks?days=60`,
+      `${org}/fleet/tracks?days=60`,
+    ];
+    for (const path of paths) {
+      const r = await blockedWhile(() => get(path));
+      expect(r.value.statusCode, `${path}: ${r.value.body.slice(0, 200)}`).toBe(200);
+      expect(r.blocked, `${path}: longest stretch of work (ms)`).toBeLessThan(SPARSE_BLOCK_MS);
+    }
+  });
+
   it('the report: flights flown with overdue maintenance as checked one by one; a period of more flights than a report holds is refused, saying so', async () => {
     const { db } = s.ctx;
     // Overdue at each flight's start, from the drone's tasks, completions and flights read once.
@@ -292,6 +322,12 @@ describe('a large fleet with a long history', () => {
     const all = await get(`${org}/reports/flights?${range}`);
     expect(all.statusCode).toBe(400);
     expect(all.json().message).toBe(`The report would cover ${FLIGHTS} flights – at most ${REPORT_MAX_FLIGHTS} fit in one: choose a shorter period, or a fleet, drone or pilot`);
+    // Asked first (as the Reports page does): how many it would cover, and how many one can – no refusal.
+    const counted = await get(`${org}/reports/flights/count?${range}`);
+    expect(counted.statusCode).toBe(200);
+    expect(counted.json()).toMatchObject({ flights: FLIGHTS, max: REPORT_MAX_FLIGHTS });
+    const oneDrone = await get(`${org}/reports/flights/count?${range}&droneId=${drones[17]}`);
+    expect(oneDrone.json().flights).toBe(s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM flights WHERE drone_id = ?', drones[17])!.n);
   }, 120_000);
 
   it('whether a flight was compliant is kept from its compliance check – whoever writes it', () => {
@@ -351,7 +387,7 @@ describe('counting and paging in windows of the flights\' start (flights/windows
       { from: starts[5]!, to: starts[5]!, where: " AND f.status = 'completed' AND f.pilot_id = ?", args: [w.userId], pageWhere: '', key: 'flights', order: 'f.started_at DESC, f.rowid DESC' },
       { from: starts[20]!, to: null, where: '', args: [], pageWhere: '', key: 'flights', order: 'f.started_at DESC, f.rowid DESC' },
     ];
-    const before = windows.size;
+    const before = { ...windows };
     try {
       for (const size of [1, 2, 3, 7, 64, 4000]) {
         windows.size = size;
@@ -388,6 +424,20 @@ describe('counting and paging in windows of the flights\' start (flights/windows
             expect(page.rowids, `window ${size}, offset ${offset}, limit ${limit}, ${JSON.stringify(c)}`).toEqual(expected);
           }
         }
+        // Read in windows, either way: the rows plain SQL gives, in its order.
+        windows.rows = size;
+        for (const c of cases) {
+          const bounds = `${c.from === null ? '' : ' AND f.started_at >= ?'}${c.to === null ? '' : ' AND f.started_at <= ?'}`;
+          const bArgs = [...(c.from === null ? [] : [c.from]), ...(c.to === null ? [] : [c.to])];
+          for (const dir of ['asc', 'desc'] as const) {
+            const order = dir === 'asc' ? 'f.started_at, f.rowid' : 'f.started_at DESC, f.rowid DESC';
+            const read = [...flightsInWindows<{ rid: number } | null>(db, { orgId: w.orgId, from: c.from, to: c.to, dir, select: 'f.rowid AS rid', where: `${c.where}${c.pageWhere}`, args: c.args, order })]
+              .filter((r): r is { rid: number } => r !== null)
+              .map((r) => r.rid);
+            const plain = db.all<{ rid: number }>(`SELECT f.rowid AS rid FROM flights f WHERE f.org_id = ?${bounds}${c.where}${c.pageWhere} ORDER BY ${order}`, w.orgId, ...bArgs, ...c.args).map((r) => r.rid);
+            expect(read, `rows in windows of ${size}, ${dir}, ${JSON.stringify(c)}`).toEqual(plain);
+          }
+        }
         // Through the flight list and Flight Locations: the same pages and totals as plain SQL, deep into them.
         const call = async (path: string) => {
           const r = await s.app.inject({ method: 'GET', url: `/api/v2/organisations/${w.orgId}/${path}`, headers: { cookie: w.cookie } });
@@ -410,8 +460,33 @@ describe('counting and paging in windows of the flights\' start (flights/windows
         );
       }
     } finally {
-      windows.size = before;
+      Object.assign(windows, before);
     }
+  });
+});
+
+describe('flights read by their rowid in a later step', () => {
+  it('are only ever the organisation\'s own – a deleted flight\'s rowid can go to another organisation\'s next one', async () => {
+    const { db } = s.ctx;
+    const a = await signup(s.app, { name: 'Rowan Rowid' });
+    const b = await signup(s.app, { name: 'Bea Rowid' });
+    const droneOf = (orgId: string) => {
+      const id = randomUUID();
+      db.run('INSERT INTO drones (id, org_id, fleet_id, name, link_key_hash, link_key_prefix, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?)', id, orgId, 'R', randomUUID(), 'k', iso(now));
+      return id;
+    };
+    const fly = (orgId: string, droneId: string) => {
+      const id = randomUUID();
+      db.run(`INSERT INTO flights (id, org_id, drone_id, source, status, started_at, start_lat, start_lon, created_at) VALUES (?, ?, ?, 'upload', 'completed', ?, 25, 121, ?)`, id, orgId, droneId, iso(now), iso(now));
+      return { id, rid: db.get<{ r: number }>('SELECT rowid AS r FROM flights WHERE id = ?', id)!.r };
+    };
+    // A's newest flight is found (its rowid the highest), then deleted; B's next flight takes the rowid.
+    const mine = fly(a.orgId, droneOf(a.orgId));
+    db.run('DELETE FROM flights WHERE id = ?', mine.id);
+    const theirs = fly(b.orgId, droneOf(b.orgId));
+    expect(theirs.rid).toBe(mine.rid);
+    expect(runAtOnce(flightsByRowid(db, a.orgId, [mine.rid], (r) => r.id))).toEqual([]);
+    expect(runAtOnce(flightsByRowid(db, b.orgId, [mine.rid], (r) => r.id))).toEqual([theirs.id]);
   });
 });
 

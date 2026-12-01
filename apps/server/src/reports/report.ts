@@ -10,7 +10,7 @@ import { parseJson } from '../db/database';
 import { OverdueLookup, type MaintenanceService } from '../maintenance/maintenance-service';
 import { badRequest } from '../lib/errors';
 import { runAtOnce, type Steps } from '../lib/slice';
-import { periodPageSteps } from '../flights/windows';
+import { flightsInWindows, periodPageSteps } from '../flights/windows';
 
 export interface ReportOptions {
   from: string;
@@ -54,46 +54,42 @@ export function buildReport(db: Db, maintenance: MaintenanceService, orgId: stri
  * (each flight is held in memory while the report is made).
  */
 export const REPORT_MAX_FLIGHTS = 20_000;
-/** Flights read per page (each page a step). */
-const REPORT_PAGE = 500;
+
+/** The filters of a report beyond the organisation and the period (each ` AND …` on `f`), and their arguments. */
+function reportFilters(opts: Pick<ReportOptions, 'fleetId' | 'droneId' | 'pilotId'>): { extra: string; args: string[] } {
+  let extra = '';
+  const args: string[] = [];
+  if (opts.fleetId) {
+    extra += ' AND f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)';
+    args.push(opts.fleetId);
+  }
+  if (opts.droneId) {
+    extra += ' AND f.drone_id = ?';
+    args.push(opts.droneId);
+  }
+  if (opts.pilotId) {
+    extra += ' AND f.pilot_id = ?';
+    args.push(opts.pilotId);
+  }
+  return { extra, args };
+}
+
+/**
+ * The flights a report of the period (and filters) would cover: counted in the index of the
+ * organisation's flights – a window of their start at a time (see flights/windows.ts).
+ */
+export function* reportFlightCountSteps(db: Db, orgId: string, opts: Pick<ReportOptions, 'from' | 'to' | 'fleetId' | 'droneId' | 'pilotId'>): Steps<number> {
+  const { extra, args } = reportFilters(opts);
+  const counted = yield* periodPageSteps<{ n: number }>(db, { orgId, from: opts.from, to: opts.to, where: extra, args, sums: 'COUNT(*) AS n', keys: ['n'], order: 'f.started_at DESC', offset: 0, limit: 0 });
+  return counted.sums.n;
+}
 
 /** The report, a few flights (or a section) at a time (see `runSliced`): a long period never holds up the server. */
 export function* buildReportSteps(db: Db, maintenance: MaintenanceService, orgId: string, opts: ReportOptions): Steps<ReportDto> {
   const sections = opts.sections?.length ? opts.sections : [...REPORT_SECTIONS];
-  // The flights of the period (and filters): counted in the index of the organisation's flights
-  // first – a window of their start at a time (see flights/windows.ts) – then read a page at a time
-  // in the order of their start.
-  const conds = ['f.org_id = ?', 'f.started_at >= ?', 'f.started_at <= ?'];
-  const args: string[] = [orgId, opts.from, opts.to];
-  if (opts.fleetId) {
-    conds.push('f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)');
-    args.push(opts.fleetId);
-  }
-  if (opts.droneId) {
-    conds.push('f.drone_id = ?');
-    args.push(opts.droneId);
-  }
-  if (opts.pilotId) {
-    conds.push('f.pilot_id = ?');
-    args.push(opts.pilotId);
-  }
-  const where = conds.join(' AND ');
-  const counted = yield* periodPageSteps<{ n: number }>(db, {
-    orgId,
-    from: opts.from,
-    to: opts.to,
-    where: conds
-      .slice(3)
-      .map((c) => ` AND ${c}`)
-      .join(''),
-    args: args.slice(3),
-    sums: 'COUNT(*) AS n',
-    keys: ['n'],
-    order: 'f.started_at DESC',
-    offset: 0,
-    limit: 0,
-  });
-  const count = counted.sums.n;
+  // The flights of the period (and filters): counted first, then read a window of their start at a time.
+  const { extra, args } = reportFilters(opts);
+  const count = yield* reportFlightCountSteps(db, orgId, opts);
   if (count > REPORT_MAX_FLIGHTS) {
     throw badRequest(`The report would cover ${count} flights – at most ${REPORT_MAX_FLIGHTS} fit in one: choose a shorter period, or a fleet, drone or pilot`);
   }
@@ -133,33 +129,25 @@ export function* buildReportSteps(db: Db, maintenance: MaintenanceService, orgId
     };
   };
   const flights: ReturnType<typeof toRow>[] = [];
-  // After the last flight read: from its start on in the index (those started at the same moment
-  // told apart by their rowid).
-  let after: [string, number] = [opts.from, -1];
-  const pageWhere = where.replace('f.started_at >= ?', 'f.started_at >= ? AND (f.started_at > ? OR f.rowid > ?)');
-  for (;;) {
-    const page = db.all<FlightRow & { rid: number }>(
-      `SELECT f.rowid AS rid, f.id, f.drone_id, d.name AS drone_name, f.pilot_id, u.name AS pilot_name, f.mission_id, m.name AS mission_name, f.started_at,
-              f.duration_s, f.distance_m, f.max_alt_m, f.battery_start, f.battery_end, f.health_score, f.compliance, a.metrics, a.findings
-         FROM flights f JOIN drones d ON d.id = f.drone_id LEFT JOIN users u ON u.id = f.pilot_id LEFT JOIN missions m ON m.id = f.mission_id
-         LEFT JOIN flight_analyses a ON a.flight_id = f.id
-        WHERE ${pageWhere}
-        ORDER BY f.started_at, f.rowid LIMIT ${REPORT_PAGE}`,
-      args[0],
-      after[0],
-      ...after,
-      ...args.slice(2),
-    );
-    for (let i = 0; i < page.length; i++) {
-      if (i % 16 === 15) yield;
-      const f = page[i]!;
-      yield* overdueAt.prepare(f.drone_id);
-      flights.push(toRow(f));
-    }
-    if (page.length < REPORT_PAGE) break;
-    const last = page[page.length - 1]!;
-    after = [last.started_at, last.rid];
-    yield;
+  // In the order of their start, a window of it at a time (see flights/windows.ts): however few of
+  // the period's flights the filters keep, a step looks through at most a window of them.
+  let n = 0;
+  for (const f of flightsInWindows<FlightRow>(db, {
+    orgId,
+    from: opts.from,
+    to: opts.to,
+    dir: 'asc',
+    select: `f.id, f.drone_id, d.name AS drone_name, f.pilot_id, u.name AS pilot_name, f.mission_id, m.name AS mission_name, f.started_at,
+             f.duration_s, f.distance_m, f.max_alt_m, f.battery_start, f.battery_end, f.health_score, f.compliance, a.metrics, a.findings`,
+    join: ' JOIN drones d ON d.id = f.drone_id LEFT JOIN users u ON u.id = f.pilot_id LEFT JOIN missions m ON m.id = f.mission_id LEFT JOIN flight_analyses a ON a.flight_id = f.id',
+    where: extra,
+    args,
+    order: 'f.started_at, f.rowid',
+  })) {
+    if (f === null || ++n % 16 === 0) yield;
+    if (f === null) continue;
+    yield* overdueAt.prepare(f.drone_id);
+    flights.push(toRow(f));
   }
   yield;
   const totalS = (fs: typeof flights) => fs.reduce((s, f) => s + f.durationS, 0);

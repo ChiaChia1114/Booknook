@@ -1,52 +1,94 @@
 /**
- * An organisation's flights of a period counted and paged a window at a time.
+ * An organisation's flights of a period counted, paged and read a window at a time.
  *
- * Counting every flight of a period, or skipping thousands of them to reach a page, is work that
- * grows with the flights; done in one statement it holds the event loop as long (~20–35 ms per
- * 100,000 flights). Here the period is walked in windows of their start, the latest first – each
- * holding about `windows.size` flights, found in the index of the organisation's flights by start (only
- * the start read) – and each window counted (and, while the page is not full, paged) in a step of
- * its own (see `runSliced`). Every flight started at the same moment is in one window, so a
- * window's flights are next to each other in the order of the list (the latest first, and
- * whatever the flights started at the same moment are then ordered by).
+ * Counting every flight of a period, skipping thousands of them to reach a page, or looking for
+ * the few a filter keeps (one drone's, one pilot's, an idle fleet's) is work that grows with the
+ * flights of the period; done in one statement it holds the event loop as long (~20–35 ms per
+ * 100,000 flights to count them, ~150 ms to look through them). Here the period is walked in
+ * windows of their start – each holding about `windows.size` flights (`ROWS_WINDOW` when rows are
+ * read), found in the index of the organisation's flights by start (only the start read) – and
+ * each window counted, paged or read in a step of its own (see `runSliced`). Every flight started
+ * at the same moment is in one window, so a window's flights are next to each other in the order of
+ * their start (and whatever the flights started at the same moment are then ordered by).
  */
 import type { Db } from '../db/database';
 import type { Steps } from '../lib/slice';
 import { FLIGHT_SELECT } from './flight-service';
 
 /**
- * Flights per window (about: the flights started at its earliest moment are all in it) – a step of
- * ~2–3 ms. Tests make it small, to have many windows.
+ * Flights per window when they are counted (about: the flights started at its earliest moment are
+ * all in it) – a step of ~2–3 ms. Tests make it small, to have many windows.
  */
-export const windows = { size: 4000 };
+export const windows = { size: 4000, rows: 400 };
 
 /** A window: the condition on `f.started_at` and its arguments. */
-interface StartWindow {
+export interface StartWindow {
   sql: string;
   args: string[];
 }
 
-/** The windows of the organisation's flights started in [from, to] (null: unbounded), the latest first. */
-export function* startWindows(db: Db, orgId: string, from: string | null, to: string | null, size = windows.size): Generator<StartWindow, void, void> {
-  // The window's upper end: `to` (included) at first, then the earliest start of the window before (excluded).
+/**
+ * The windows of the organisation's flights started in [from, to] (null: unbounded), the latest
+ * first (`desc`) or the earliest first (`asc`).
+ */
+export function* startWindows(db: Db, orgId: string, from: string | null, to: string | null, size = windows.size, dir: 'asc' | 'desc' = 'desc'): Generator<StartWindow, void, void> {
+  /** The flights started from `lo` to `hi` (null: unbounded; each included or not), on `col`. */
+  const between = (col: string, lo: string | null, loIn: boolean, hi: string | null, hiIn: boolean): StartWindow => ({
+    sql: `${lo === null ? '' : loIn ? ` AND ${col} >= ?` : ` AND ${col} > ?`}${hi === null ? '' : hiIn ? ` AND ${col} <= ?` : ` AND ${col} < ?`}`,
+    args: [...(lo === null ? [] : [lo]), ...(hi === null ? [] : [hi])],
+  });
+  // What is left of the period: past each window, its end is excluded – its earliest start going
+  // back (desc), its latest going forward (asc).
+  let lo = from;
   let hi = to;
-  let hiIncluded = true;
-  const upper = (col: string) => (hi === null ? '' : hiIncluded ? ` AND ${col} <= ?` : ` AND ${col} < ?`);
+  let loIn = true;
+  let hiIn = true;
   for (;;) {
-    const earliest = db.get<{ s: string }>(
-      `SELECT started_at AS s FROM flights WHERE org_id = ?${from === null ? '' : ' AND started_at >= ?'}${upper('started_at')}
-        ORDER BY started_at DESC LIMIT 1 OFFSET ${size - 1}`,
-      orgId,
-      ...(from === null ? [] : [from]),
-      ...(hi === null ? [] : [hi]),
-    );
-    // From the start of its `size`-th latest flight (with every flight started at that moment) – or,
-    // when fewer are left, from the start of the period.
-    const lo = earliest ? earliest.s : from;
-    yield { sql: `${lo === null ? '' : ' AND f.started_at >= ?'}${upper('f.started_at')}`, args: [...(lo === null ? [] : [lo]), ...(hi === null ? [] : [hi])] };
-    if (!earliest) return;
-    hi = earliest.s;
-    hiIncluded = false;
+    // The start of the `size`-th flight from where the window begins: the window ends there, with
+    // every flight started at that moment.
+    const left = between('started_at', lo, loIn, hi, hiIn);
+    const edge = db.get<{ s: string }>(`SELECT started_at AS s FROM flights WHERE org_id = ?${left.sql} ORDER BY started_at ${dir === 'desc' ? 'DESC' : 'ASC'} LIMIT 1 OFFSET ${size - 1}`, orgId, ...left.args);
+    if (!edge) {
+      // Fewer are left: the rest of the period.
+      yield between('f.started_at', lo, loIn, hi, hiIn);
+      return;
+    }
+    if (dir === 'desc') {
+      yield between('f.started_at', edge.s, true, hi, hiIn);
+      hi = edge.s;
+      hiIn = false;
+    } else {
+      yield between('f.started_at', lo, loIn, edge.s, true);
+      lo = edge.s;
+      loIn = false;
+    }
+  }
+}
+
+/**
+ * The organisation's flights started in [from, to] that `where` keeps – `select`ed from `flights f`
+ * (and what `join` adds), in `order` (that of their start: `dir`) – read a window of their start at
+ * a time: however few of them `where` keeps, a step reads at most a window of the index (and its
+ * rows). `null` between two windows: a step.
+ */
+export function* flightsInWindows<R>(
+  db: Db,
+  q: {
+    orgId: string;
+    from: string | null;
+    to: string | null;
+    dir: 'asc' | 'desc';
+    select: string;
+    join?: string;
+    where?: string;
+    args?: readonly (string | number)[];
+    order: string;
+    size?: number;
+  },
+): Generator<R | null, void, void> {
+  for (const w of startWindows(db, q.orgId, q.from, q.to, q.size ?? windows.rows, q.dir)) {
+    yield* db.all<R>(`SELECT ${q.select} FROM flights f${q.join ?? ''} WHERE f.org_id = ?${w.sql}${q.where ?? ''} ORDER BY ${q.order}`, q.orgId, ...w.args, ...(q.args ?? []));
+    yield null;
   }
 }
 
@@ -117,15 +159,20 @@ export function* periodPageSteps<S extends Record<string, number>>(
 const ROWS_PER_STEP = 200;
 
 /**
- * The flights of `rowids` – in that order, those still there – read as `FLIGHT_SELECT` reads them
- * (with their rowid as `rid`), each made into `make(row)`: `ROWS_PER_STEP` a step.
+ * The organisation's flights of `rowids` – in that order, those still there – read as
+ * `FLIGHT_SELECT` reads them (with their rowid as `rid`), each made into `make(row)`:
+ * `ROWS_PER_STEP` a step. Only the organisation's: a flight deleted after its rowid was found can
+ * have left the rowid to another organisation's new flight. (`+f.org_id`: checked on the rows the
+ * rowids give – not looked for through the organisation's flights.)
  */
-export function* flightsByRowid<T>(db: Db, rowids: readonly number[], make: (row: any) => T): Steps<T[]> {
+export function* flightsByRowid<T>(db: Db, orgId: string, rowids: readonly number[], make: (row: any) => T): Steps<T[]> {
   const out: T[] = [];
   for (let i = 0; i < rowids.length; i += ROWS_PER_STEP) {
     const part = rowids.slice(i, i + ROWS_PER_STEP);
     const rows = new Map(
-      db.all<any>(`${FLIGHT_SELECT.replace('SELECT f.*', 'SELECT f.rowid AS rid, f.*')} WHERE f.rowid IN (${part.map(() => '?').join(',')})`, ...part).map((r) => [r.rid as number, r]),
+      db
+        .all<any>(`${FLIGHT_SELECT.replace('SELECT f.*', 'SELECT f.rowid AS rid, f.*')} WHERE f.rowid IN (${part.map(() => '?').join(',')}) AND +f.org_id = ?`, ...part, orgId)
+        .map((r) => [r.rid as number, r]),
     );
     for (const id of part) {
       const r = rows.get(id);

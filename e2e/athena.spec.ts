@@ -1392,6 +1392,20 @@ test.describe('Athena-sky end-to-end', () => {
     const text = Buffer.concat(csv).toString('utf8');
     expect(text.split('\n')[0]).toContain('Started (UTC),Drone,Pilot');
     expect(text.trim().split('\n').length).toBeGreaterThan(20);
+    // A period of more flights than a report holds: said so on the page – the report is not asked
+    // for (no refused request, no console error), nor can it be exported.
+    let reportAsked = false;
+    await page.route('**/reports/flights/count?**', (route) => route.fulfill({ json: { range: { from: '2026-01-01T00:00:00.000Z', to: '2026-02-01T00:00:00.000Z' }, flights: 36826, max: 20000 } }));
+    page.on('request', (r) => {
+      if (/\/reports\/flights\?/.test(r.url())) reportAsked = true;
+    });
+    await page.reload();
+    await expect(page.getByTestId('report-too-many')).toHaveText('36,826 flights in this period – a report covers at most 20,000: choose a shorter period, or a fleet, drone or pilot.');
+    await expect(page.getByTestId('report-preview')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Export CSV' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Printable report' })).toBeDisabled();
+    expect(reportAsked).toBe(false);
+    await page.unroute('**/reports/flights/count?**');
   });
 
   test('Responsive: phone and tablet navigation, panels and live console menus', async ({ page, consoleErrors }) => {

@@ -11,6 +11,7 @@ import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { nowIso, parseDate, uuid } from '../lib/util';
 import { authShape, parseAuthGeometry, parseZoneGeometry, verdictOf, zonePoints } from '../airspace/geometry';
 import { checkOrgVolumeAsync } from '../airspace/mission-check';
+import { inEffectRow, inEffectSteps, type InEffectKey } from '../airspace/in-effect';
 import { AUTH_SELECT, authorizationDto, publicReservationDto, zoneDto } from '../airspace/airspace-service';
 import { zoneDefaults } from '../airspace/geojson';
 import { runSliced } from '../lib/slice';
@@ -107,6 +108,24 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
    * all (every check may go through them all): `more` zones of `morePoints` points (in place of
    * `lessPoints`) fit?
    */
+  /**
+   * The changes of an organisation's zones, one after another: whether one fits (see roomForZones)
+   * is decided with every change before it stored (and its zones at hand) – two requests at once
+   * never both fit in the room of one.
+   */
+  const zoneEdits = new Map<string, Promise<void>>();
+  const editZones = <T>(orgId: string, edit: () => Promise<T>): Promise<T> => {
+    const run = (zoneEdits.get(orgId) ?? Promise.resolve()).then(edit);
+    const done = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    zoneEdits.set(orgId, done);
+    void done.then(() => {
+      if (zoneEdits.get(orgId) === done) zoneEdits.delete(orgId);
+    });
+    return run;
+  };
   const roomForZones = async (orgId: string, more: number, morePoints: number, lessPoints = 0): Promise<void> => {
     const { n } = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM airspace_zones WHERE org_id = ?', orgId)!;
     if (n + more > MAX_ORG_ZONES) throw conflict(`An organisation can have at most ${MAX_ORG_ZONES} airspace zones (this one has ${n}) – delete some first`);
@@ -148,29 +167,31 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       const a = orgAccess(db, req, req.params.orgId, 'airspace.manage');
       const b = req.body;
       const geometry = parseZoneGeometry(b.geometry);
-      await roomForZones(a.orgId, 1, zonePoints(geometry));
       const d = zoneDefaults(b.type);
       const floor = b.floorM ?? d.floor;
       const ceiling = b.ceilingM ?? d.ceiling;
       if (ceiling <= floor) throw badRequest('ceilingM must be above floorM');
       checkWindow(b.activeFrom ?? null, b.activeTo ?? null);
       const id = uuid();
-      db.run(
-        `INSERT INTO airspace_zones (id, org_id, name, type, geometry, floor_m, ceiling_m, active_from, active_to, source, notes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)`,
-        id,
-        a.orgId,
-        b.name.trim(),
-        b.type,
-        JSON.stringify(geometry),
-        floor,
-        ceiling,
-        b.activeFrom ?? null,
-        b.activeTo ?? null,
-        b.notes ?? '',
-        nowIso(),
-      );
-      await ctx.airspace.changed(a.orgId, [id]);
+      await editZones(a.orgId, async () => {
+        await roomForZones(a.orgId, 1, zonePoints(geometry));
+        db.run(
+          `INSERT INTO airspace_zones (id, org_id, name, type, geometry, floor_m, ceiling_m, active_from, active_to, source, notes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)`,
+          id,
+          a.orgId,
+          b.name.trim(),
+          b.type,
+          JSON.stringify(geometry),
+          floor,
+          ceiling,
+          b.activeFrom ?? null,
+          b.activeTo ?? null,
+          b.notes ?? '',
+          nowIso(),
+        );
+        await ctx.airspace.changed(a.orgId, [id]);
+      });
       audit(db, a.orgId, a.userId, 'airspace.zone.create', id, { name: b.name, type: b.type });
       reply.code(201);
       return zoneDto(db.get('SELECT * FROM airspace_zones WHERE id = ?', id));
@@ -194,37 +215,39 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       // holds up the live connections.
       await roomForZones(a.orgId, 1, 0);
       const { zones: parsed, points, skipped, warnings } = await ctx.planner.run('parseZones', { geojson: req.body.geojson, defaultType: req.body.defaultType ?? 'restricted', maxFeatures: 2000 });
-      await roomForZones(a.orgId, parsed.length, points);
       const ids = parsed.map(() => uuid());
-      await runSliced(
-        (function* () {
-          for (let i = 0; i < parsed.length; i += 100) {
-            if (i) yield;
-            db.tx(() => {
-              for (let k = i; k < Math.min(parsed.length, i + 100); k++) {
-                const z = parsed[k]!;
-                db.run(
-                  `INSERT INTO airspace_zones (id, org_id, name, type, geometry, floor_m, ceiling_m, active_from, active_to, source, notes, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'geojson', ?, ?)`,
-                  ids[k],
-                  a.orgId,
-                  z.name,
-                  z.type,
-                  z.geometryJson,
-                  z.floorM,
-                  z.ceilingM,
-                  z.activeFrom,
-                  z.activeTo,
-                  z.notes,
-                  nowIso(),
-                );
-              }
-            });
-          }
-        })(),
-      );
+      await editZones(a.orgId, async () => {
+        await roomForZones(a.orgId, parsed.length, points);
+        await runSliced(
+          (function* () {
+            for (let i = 0; i < parsed.length; i += 100) {
+              if (i) yield;
+              db.tx(() => {
+                for (let k = i; k < Math.min(parsed.length, i + 100); k++) {
+                  const z = parsed[k]!;
+                  db.run(
+                    `INSERT INTO airspace_zones (id, org_id, name, type, geometry, floor_m, ceiling_m, active_from, active_to, source, notes, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'geojson', ?, ?)`,
+                    ids[k],
+                    a.orgId,
+                    z.name,
+                    z.type,
+                    z.geometryJson,
+                    z.floorM,
+                    z.ceilingM,
+                    z.activeFrom,
+                    z.activeTo,
+                    z.notes,
+                    nowIso(),
+                  );
+                }
+              });
+            }
+          })(),
+        );
+        await ctx.airspace.changed(a.orgId, ids);
+      });
       const imported = parsed.length;
-      await ctx.airspace.changed(a.orgId, ids);
       audit(db, a.orgId, a.userId, 'airspace.zone.import', null, { imported, skipped: skipped.length });
       reply.code(201);
       return { imported, skipped, warnings };
@@ -237,37 +260,42 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId, 'airspace.manage');
       if (req.params.zoneId.startsWith('feed:')) throw conflict('Zones from an external airspace feed are read-only');
-      const z = db.get<any>('SELECT * FROM airspace_zones WHERE id = ? AND org_id = ?', req.params.zoneId, a.orgId);
-      if (!z) throw notFound('Zone');
-      const b = req.body;
-      const floor = b.floorM ?? z.floor_m;
-      const ceiling = b.ceilingM ?? z.ceiling_m;
-      if (ceiling <= floor) throw badRequest('ceilingM must be above floorM');
-      checkWindow(b.activeFrom === undefined ? z.active_from : b.activeFrom, b.activeTo === undefined ? z.active_to : b.activeTo);
-      const geometry = b.geometry === undefined ? null : parseZoneGeometry(b.geometry);
-      if (geometry) await roomForZones(a.orgId, 0, zonePoints(geometry), zonePoints(zoneDto(z).geometry));
-      db.run(
-        'UPDATE airspace_zones SET name = ?, type = ?, geometry = ?, floor_m = ?, ceiling_m = ?, active_from = ?, active_to = ?, notes = ? WHERE id = ?',
-        b.name?.trim() ?? z.name,
-        b.type ?? z.type,
-        geometry ? JSON.stringify(geometry) : z.geometry,
-        floor,
-        ceiling,
-        b.activeFrom === undefined ? z.active_from : b.activeFrom,
-        b.activeTo === undefined ? z.active_to : b.activeTo,
-        b.notes ?? z.notes,
-        z.id,
-      );
-      await ctx.airspace.changed(a.orgId, [z.id]);
-      return zoneDto(db.get('SELECT * FROM airspace_zones WHERE id = ?', z.id));
+      return editZones(a.orgId, async () => {
+        // As it is now (after any change before this one).
+        const z = db.get<any>('SELECT * FROM airspace_zones WHERE id = ? AND org_id = ?', req.params.zoneId, a.orgId);
+        if (!z) throw notFound('Zone');
+        const b = req.body;
+        const floor = b.floorM ?? z.floor_m;
+        const ceiling = b.ceilingM ?? z.ceiling_m;
+        if (ceiling <= floor) throw badRequest('ceilingM must be above floorM');
+        checkWindow(b.activeFrom === undefined ? z.active_from : b.activeFrom, b.activeTo === undefined ? z.active_to : b.activeTo);
+        const geometry = b.geometry === undefined ? null : parseZoneGeometry(b.geometry);
+        if (geometry) await roomForZones(a.orgId, 0, zonePoints(geometry), zonePoints(zoneDto(z).geometry));
+        db.run(
+          'UPDATE airspace_zones SET name = ?, type = ?, geometry = ?, floor_m = ?, ceiling_m = ?, active_from = ?, active_to = ?, notes = ? WHERE id = ?',
+          b.name?.trim() ?? z.name,
+          b.type ?? z.type,
+          geometry ? JSON.stringify(geometry) : z.geometry,
+          floor,
+          ceiling,
+          b.activeFrom === undefined ? z.active_from : b.activeFrom,
+          b.activeTo === undefined ? z.active_to : b.activeTo,
+          b.notes ?? z.notes,
+          z.id,
+        );
+        await ctx.airspace.changed(a.orgId, [z.id]);
+        return zoneDto(db.get('SELECT * FROM airspace_zones WHERE id = ?', z.id));
+      });
     },
   );
 
   app.delete<{ Params: { orgId: string; zoneId: string } }>('/api/v2/organisations/:orgId/airspace/zones/:zoneId', { schema: tag }, async (req) => {
     const a = orgAccess(db, req, req.params.orgId, 'airspace.manage');
     if (req.params.zoneId.startsWith('feed:')) throw conflict('Zones from an external airspace feed are read-only');
-    if (db.run('DELETE FROM airspace_zones WHERE id = ? AND org_id = ?', req.params.zoneId, a.orgId).changes === 0) throw notFound('Zone');
-    await ctx.airspace.changed(a.orgId, [req.params.zoneId]);
+    await editZones(a.orgId, async () => {
+      if (db.run('DELETE FROM airspace_zones WHERE id = ? AND org_id = ?', req.params.zoneId, a.orgId).changes === 0) throw notFound('Zone');
+      await ctx.airspace.changed(a.orgId, [req.params.zoneId]);
+    });
     audit(db, a.orgId, a.userId, 'airspace.zone.delete', req.params.zoneId);
     return { ok: true };
   });
@@ -547,24 +575,20 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       const to = req.query.to ? parseDate(req.query.to, 'to') : new Date(Date.now() + 7 * 86_400_000);
       if (to.getTime() - from.getTime() > 31 * 86_400_000) throw badRequest('Window cannot exceed 31 days');
       const window = { from: from.toISOString(), to: to.toISOString() };
-      // Read and written a page at a time (see json-parts.ts): many reservations with long corridors
-      // never hold the server.
-      // In the order of the public window index (only the rows in effect then are read).
-      const body = rowsInParts<{ start: string; end: string; rid: number }>(
+      // The public ones in effect then – found by their end (the ended ones never read: see
+      // airspace/in-effect.ts) – read and written a page at a time (see json-parts.ts): many
+      // reservations with long corridors never hold the server.
+      const keys = await runSliced(inEffectSteps(db, { status: 'approved', from: window.from, to: window.to, where: ' AND a.is_public = 1' }));
+      const body = rowsInParts<InEffectKey & { i: number }>(
         ownerOfWork(),
-        (after) =>
-          db.all<{ start: string; end: string; rid: number }>(
-            `SELECT a.start_at AS start, a.end_at AS end, a.rowid AS rid FROM authorizations a WHERE a.status = 'approved' AND a.is_public = 1 AND a.start_at <= ? AND a.end_at >= ?
-               AND (a.start_at, a.end_at, a.rowid) > (?, ?, ?) ORDER BY a.start_at, a.end_at, a.rowid LIMIT ${AUTH_PAGE}`,
-            window.to,
-            window.from,
-            after?.start ?? '',
-            after?.end ?? '',
-            after?.rid ?? -1,
-          ),
-        ({ rid }) => {
-          const r = db.get<any>('SELECT a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, o.name AS org_name FROM authorizations a JOIN organisations o ON o.id = a.org_id WHERE a.rowid = ?', rid);
-          return r ? JSON.stringify(publicReservationDto(r)) : null;
+        (after) => {
+          const i = after ? after.i + 1 : 0;
+          return keys.slice(i, i + AUTH_PAGE).map((k, j) => ({ ...k, i: i + j }));
+        },
+        (key) => {
+          // As it still is: public and approved (another's rowid never shown in its place).
+          const r = inEffectRow<any>(db, key, 'approved', 'a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.is_public, o.name AS org_name', ' JOIN organisations o ON o.id = a.org_id');
+          return r && r.is_public === 1 ? JSON.stringify(publicReservationDto(r)) : null;
         },
         AUTH_PAGE,
         { before: `${JSON.stringify(window).slice(0, -1)},"reservations":[`, after: ']}' },

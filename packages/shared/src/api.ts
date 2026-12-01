@@ -873,6 +873,13 @@ export interface ReportFlightRow {
   issues: string[];
 }
 
+/** How many flights a report of a period (and filters) would cover, and how many one can. */
+export interface ReportFlightCountDto {
+  range: { from: string; to: string };
+  flights: number;
+  max: number;
+}
+
 export interface ReportDto {
   generatedAt: string;
   range: { from: string; to: string };

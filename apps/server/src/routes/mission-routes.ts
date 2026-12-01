@@ -97,6 +97,31 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
     };
   };
   const SELECT = 'SELECT m.*, u.name AS created_by_name FROM missions m LEFT JOIN users u ON u.id = m.created_by';
+  /**
+   * A mission of the list as JSON – `missionDto`'s, its stored plan written as it is (stored as
+   * JSON.stringify wrote it: the same text), not read and written again (a plan of thousands of
+   * waypoints is hundreds of kB); its statistics kept with it (worked out the first time, and again
+   * after the plan changes). Null: gone meanwhile.
+   */
+  const listedMission = (id: string): string | null => {
+    const r = db.get<any>(
+      `SELECT m.id, m.name, m.description, m.created_by, u.name AS created_by_name, m.created_at, m.updated_at, m.swarm_id, s.stats,
+              CASE WHEN json_valid(m.plan) THEN m.plan END AS plan, CASE WHEN json_valid(m.terrain) THEN m.terrain END AS terrain
+         FROM missions m LEFT JOIN users u ON u.id = m.created_by LEFT JOIN mission_stats s ON s.mission_id = m.id WHERE m.id = ?`,
+      id,
+    );
+    if (!r) return null;
+    let plan: string = r.plan ?? JSON.stringify(normalizePlan({}));
+    let stats: string | null = r.stats;
+    if (stats === null) {
+      const parsed = parseJson<MissionPlan>(plan, normalizePlan({}));
+      plan = JSON.stringify(parsed);
+      stats = JSON.stringify(missionStats(parsed));
+      if (r.plan !== null) db.run('INSERT OR REPLACE INTO mission_stats (mission_id, stats) VALUES (?, ?)', r.id, stats);
+    }
+    const j = JSON.stringify;
+    return `{"id":${j(r.id)},"name":${j(r.name)},"description":${j(r.description)},"plan":${plan},"stats":${stats},"createdBy":${j(r.created_by)},"createdByName":${j(r.created_by_name ?? null)},"createdAt":${j(r.created_at)},"updatedAt":${j(r.updated_at)},"terrain":${r.terrain ?? 'null'},"swarmId":${j(r.swarm_id ?? null)}}`;
+  };
   const loadMission = (orgId: string, id: string) => {
     const r = db.get(`${SELECT} WHERE m.id = ? AND m.org_id = ?`, id, orgId);
     if (!r) throw notFound('Mission');
@@ -150,10 +175,7 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
             after?.updated_at ?? null,
             after?.id ?? null,
           ),
-        ({ id }) => {
-          const r = db.get<any>(`${SELECT} WHERE m.id = ?`, id);
-          return r ? JSON.stringify(missionDto(r)) : null;
-        },
+        ({ id }) => listedMission(id),
         LIST_PAGE,
       );
       return reply.type('application/json; charset=utf-8').send(body);

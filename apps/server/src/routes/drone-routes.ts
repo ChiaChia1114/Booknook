@@ -11,10 +11,11 @@ import { audit } from '../lib/audit';
 import { randomToken, sha256Hex } from '../lib/crypto';
 import { HttpError, badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { clearFlightRows, dronesInFlight, flightsOf, storedFilesOf } from '../flights/cleanup';
-import { FLIGHT_SELECT, trackPreviewAsync } from '../flights/flight-service';
+import { trackPreviewAsync } from '../flights/flight-service';
 import { readMultipart } from '../lib/multipart';
 import { nowIso, uuid } from '../lib/util';
 import { rowsInParts } from '../lib/json-parts';
+import { pacer } from '../lib/slice';
 import { ownerOfWork } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
@@ -69,7 +70,8 @@ export function batteryHealth(rates: number[]): number | null {
 export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db, hub, storage, config } = ctx;
 
-  const nextMission = (droneId: string): NextMissionDto | null => {
+  /** The drone's next scheduled mission – its route, of a mission met before in `routes` (one answer), not read again. */
+  const nextMission = (droneId: string, routes?: Map<string, [number, number][]>): NextMissionDto | null => {
     const r = db.get<any>(
       `SELECT s.id, s.mission_id, s.planned_at, m.name, m.terrain, m.plan FROM schedules s JOIN missions m ON m.id = s.mission_id
         WHERE s.drone_id = ? AND s.status IN ('scheduled','uploaded') AND s.planned_at >= ? ORDER BY s.planned_at LIMIT 1`,
@@ -77,10 +79,14 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
       new Date(Date.now() - 6 * 3_600_000).toISOString(),
     );
     if (!r) return null;
-    const path = missionPath(parseJson<MissionPlan>(r.plan, normalizePlan({})));
-    // At most ~500 points (a survey grid can have thousands): enough for a map.
-    const k = Math.max(1, Math.ceil(path.length / 500));
-    const route = path.filter((_, i) => i % k === 0 || i === path.length - 1).map((p) => [p.lat, p.lon] as [number, number]);
+    let route = routes?.get(r.mission_id);
+    if (!route) {
+      const path = missionPath(parseJson<MissionPlan>(r.plan, normalizePlan({})));
+      // At most ~500 points (a survey grid can have thousands): enough for a map.
+      const k = Math.max(1, Math.ceil(path.length / 500));
+      route = path.filter((_, i) => i % k === 0 || i === path.length - 1).map((p) => [p.lat, p.lon] as [number, number]);
+      routes?.set(r.mission_id, route);
+    }
     return { scheduleId: r.id, missionId: r.mission_id, name: r.name, plannedAt: r.planned_at, terrain: parseJson(r.terrain, null), route };
   };
 
@@ -165,9 +171,15 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
       const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM drones WHERE ${where}`, ...args)!.n;
       const drones = db.all<{ id: string; name: string }>(`SELECT id, name FROM drones WHERE ${where} ORDER BY name, id LIMIT ? OFFSET ?`, ...args, limit, offset);
       const out: FleetTracksDto['drones'] = [];
+      // A few drones a turn (see pacer): hundreds of them, with their flights' tracks and their next
+      // missions' routes, never hold up the server; a mission many fly next is read once.
+      const routes = new Map<string, [number, number][]>();
+      const pace = pacer();
       for (const d of drones) {
-        const rows = db.all<any>(
-          `${FLIGHT_SELECT} WHERE f.drone_id = ? AND f.started_at >= ? AND f.start_lat IS NOT NULL AND f.status != 'processing' ORDER BY f.started_at DESC LIMIT ?`,
+        await pace();
+        const rows = db.all<{ id: string; started_at: string; status: string; track_preview: string | null }>(
+          `SELECT f.id, f.started_at, f.status, f.track_preview FROM flights f
+            WHERE f.drone_id = ? AND f.started_at >= ? AND f.start_lat IS NOT NULL AND f.status != 'processing' ORDER BY f.started_at DESC LIMIT ?`,
           d.id,
           since,
           perDrone,
@@ -175,7 +187,7 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
         const flights: FleetTracksDto['drones'][number]['flights'] = [];
         // Stored with each finished flight (read from its samples, a page at a time, the first time).
         for (const r of rows) flights.push({ flightId: r.id, startedAt: r.started_at, track: await trackPreviewAsync(db, r) });
-        out.push({ droneId: d.id, droneName: d.name, flights, nextMission: nextMission(d.id) });
+        out.push({ droneId: d.id, droneName: d.name, flights, nextMission: nextMission(d.id, routes) });
       }
       return { days, total, offset, drones: out };
     },

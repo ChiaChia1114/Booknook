@@ -17,6 +17,7 @@ import type { NotificationService } from '../realtime/notifications';
 import { ZONE_LABEL, ZONE_SEVERITY, authShape } from './geometry';
 import { boxesOverlap, grow, shapeBox, zoneActiveIn, zoneDistance, zoneInfo } from './zone-index';
 import type { AirspaceService } from './providers';
+import { inEffectRow, inEffectSteps } from './in-effect';
 
 /** Distance at which an approach to a prohibited / restricted / temporary zone is reported. */
 export const APPROACH_WARNING_M = 150;
@@ -60,8 +61,6 @@ interface OrgData {
 
 /** Authorisations and reservations are read again this often (ms) – a slice at a time, the last copy used meanwhile. */
 const REFRESH_MS = 10_000;
-/** Authorisations read per query. */
-const AUTH_PAGE = 50;
 
 /** Whether a point lies in a box (near the antimeridian: yes). */
 const inBox = (b: BBox, p: { lat: number; lon: number }) => boxesOverlap(b, { minLat: p.lat, maxLat: p.lat, minLon: p.lon, maxLon: p.lon });
@@ -184,25 +183,13 @@ export class UtmMonitor {
     const from = new Date(now).toISOString();
     const to = new Date(now + 3_600_000).toISOString();
     const auths: OwnAuth[] = [];
-    // In the order of the organisation's window index (only the rows in effect then are read).
-    let after: [string, string, number] = ['', '', -1];
-    for (;;) {
-      const rows = this.deps.db.all<{ rid: number; drone_id: string | null; geometry: string; max_alt_m: number; start_at: string; end_at: string }>(
-        `SELECT rowid AS rid, drone_id, geometry, max_alt_m, start_at, end_at FROM authorizations INDEXED BY authorizations_org_window
-          WHERE org_id = ? AND status = 'approved' AND start_at <= ? AND end_at >= ? AND (start_at, end_at, rowid) > (?, ?, ?) ORDER BY start_at, end_at, rowid LIMIT ?`,
-        orgId,
-        to,
-        from,
-        ...after,
-        AUTH_PAGE,
-      );
-      for (const r of rows) {
-        after = [r.start_at, r.end_at, r.rid];
-        const shape = authShape(parseJson<AuthGeometry>(r.geometry, { kind: 'cylinder', center: { lat: 0, lon: 0 }, radiusM: 0 }));
-        auths.push({ droneId: r.drone_id, shape, box: shapeBox(shape), maxAltM: r.max_alt_m, startAt: Date.parse(r.start_at), endAt: Date.parse(r.end_at) });
-        yield;
-      }
-      if (rows.length < AUTH_PAGE) break;
+    // Found by their end (those ended before never read: see in-effect.ts), read one by one.
+    for (const key of yield* inEffectSteps(this.deps.db, { status: 'approved', from, to, orgId })) {
+      const r = inEffectRow<{ drone_id: string | null; geometry: string; max_alt_m: number; start_at: string; end_at: string }>(this.deps.db, key, 'approved', 'a.drone_id, a.geometry, a.max_alt_m, a.start_at, a.end_at');
+      yield;
+      if (!r) continue;
+      const shape = authShape(parseJson<AuthGeometry>(r.geometry, { kind: 'cylinder', center: { lat: 0, lon: 0 }, radiusM: 0 }));
+      auths.push({ droneId: r.drone_id, shape, box: shapeBox(shape), maxAltM: r.max_alt_m, startAt: Date.parse(r.start_at), endAt: Date.parse(r.end_at) });
     }
     return { at: now, maxAltM: getOrgSettings(this.deps.db, orgId).maxAltitudeM, auths };
   }
@@ -247,36 +234,31 @@ export class UtmMonitor {
     const from = new Date(now).toISOString();
     const to = new Date(now + 3_600_000).toISOString();
     const list: Reservation[] = [];
-    // In the order of the window index (only the rows in effect then are read).
-    let after: [string, string, number] = ['', '', -1];
-    for (;;) {
-      const rows = this.deps.db.all<{ rid: number; id: string; org_id: string; reference: string; geometry: string; max_alt_m: number; start_at: string; end_at: string; is_public: number; org_name: string }>(
-        `SELECT a.rowid AS rid, a.id, a.org_id, a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.is_public, o.name AS org_name
-           FROM authorizations a JOIN organisations o ON o.id = a.org_id
-          WHERE a.status = 'approved' AND a.start_at <= ? AND a.end_at >= ? AND (a.start_at, a.end_at, a.rowid) > (?, ?, ?) ORDER BY a.start_at, a.end_at, a.rowid LIMIT ?`,
-        to,
-        from,
-        ...after,
-        AUTH_PAGE,
+    // Found by their end (those ended before never read: see in-effect.ts), read one by one.
+    for (const key of yield* inEffectSteps(this.deps.db, { status: 'approved', from, to })) {
+      const r = inEffectRow<{ id: string; org_id: string; reference: string; geometry: string; max_alt_m: number; start_at: string; end_at: string; is_public: number; org_name: string }>(
+        this.deps.db,
+        key,
+        'approved',
+        'a.id, a.org_id, a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.is_public, o.name AS org_name',
+        ' JOIN organisations o ON o.id = a.org_id',
       );
-      for (const r of rows) {
-        after = [r.start_at, r.end_at, r.rid];
-        const shape = authShape(parseJson<AuthGeometry>(r.geometry, { kind: 'cylinder', center: { lat: 0, lon: 0 }, radiusM: 0 }));
-        list.push({
-          id: r.id,
-          orgId: r.org_id,
-          reference: r.reference,
-          operator: r.is_public === 1 ? r.org_name : null,
-          shape,
-          box: shapeBox(shape),
-          maxAltM: r.max_alt_m,
-          startAt: Date.parse(r.start_at),
-          endAt: Date.parse(r.end_at),
-        });
-        yield;
-      }
-      if (rows.length < AUTH_PAGE) return list;
+      yield;
+      if (!r) continue;
+      const shape = authShape(parseJson<AuthGeometry>(r.geometry, { kind: 'cylinder', center: { lat: 0, lon: 0 }, radiusM: 0 }));
+      list.push({
+        id: r.id,
+        orgId: r.org_id,
+        reference: r.reference,
+        operator: r.is_public === 1 ? r.org_name : null,
+        shape,
+        box: shapeBox(shape),
+        maxAltM: r.max_alt_m,
+        startAt: Date.parse(r.start_at),
+        endAt: Date.parse(r.end_at),
+      });
     }
+    return list;
   }
 
   /** `detect` once what it checks against has been read (tests, tools): waits at most `timeoutMs`. */

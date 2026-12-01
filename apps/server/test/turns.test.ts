@@ -1,7 +1,8 @@
 /**
  * The cloud's work in turns of the event loop (lib/turns.ts): one turn at a time, the loop's other
  * work (the live connections) between any two; members in turn; the loop busy half the time at
- * most while work waits; at most two long computations of one member at once.
+ * most while work waits (what it was busy beyond that owed for a second at most); at most two long
+ * computations of one member at once.
  */
 import { describe, expect, it } from 'vitest';
 import { FairLock, JOBS_PER_OWNER, JOBS_WAITING_PER_MEMBER, JobSlots, Turns, jobSlots, workOwner } from '../src/lib/turns';
@@ -58,6 +59,20 @@ describe('turns of the event loop', () => {
     expect(worked).toBeGreaterThanOrEqual(110);
     // Rests between the turns (the live connections have the loop meanwhile).
     expect(took).toBeGreaterThan(1.7 * worked);
+  });
+
+  it('a long stretch the loop was kept busy outside the turns holds the work up about a second at most – then work goes on at its share', async () => {
+    const turns = new Turns();
+    await turns.next('member');
+    // Four seconds busy outside any turn (a burst of the live connections' messages, say): owed
+    // without a limit, it would hold the next 40 turns up two seconds (50 ms rests).
+    busy(4000);
+    const start = performance.now();
+    for (let i = 0; i < 40; i++) await turns.next('member');
+    const took = performance.now() - start;
+    // About ten rests of 50 ms (each paying 100 ms of the second owed: itself and the idle time).
+    expect(took).toBeGreaterThan(400);
+    expect(took).toBeLessThan(1400);
   });
 
   it('a long computation runs in slices, each a turn of its own; at most two of one member at once', async () => {

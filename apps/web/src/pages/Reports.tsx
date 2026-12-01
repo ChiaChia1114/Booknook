@@ -5,7 +5,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BrainCircuit, CheckCircle2, Clock, FileDown, Gauge, Plane, Printer, Route, ShieldCheck, Users, Wrench } from 'lucide-react';
-import type { DroneDto, MemberDto, ReportDto, ReportPerformanceRow, ReportSection } from '@athena-sky/shared';
+import type { DroneDto, MemberDto, ReportDto, ReportFlightCountDto, ReportPerformanceRow, ReportSection } from '@athena-sky/shared';
 import { REPORT_SECTIONS } from '@athena-sky/shared';
 import { download } from '../api/client';
 import { useApi, useDateRange } from '../hooks';
@@ -78,12 +78,19 @@ export function ReportsPage() {
   const [sections, setSections] = useState<ReportSection[]>([...REPORT_SECTIONS]);
   const drones = useApi<DroneDto[]>(`/api/v2/organisations/${orgId}/drones`);
   const members = useApi<MemberDto[]>(`/api/v2/organisations/${orgId}/members`);
-  const params = new URLSearchParams({ from: r.range.from, to: r.range.to, sections: (sections.length ? sections : ['summary']).join(',') });
-  if (fleetId) params.set('fleetId', fleetId);
-  if (droneId) params.set('droneId', droneId);
-  if (pilotId) params.set('pilotId', pilotId);
+  const filters = new URLSearchParams({ from: r.range.from, to: r.range.to });
+  if (fleetId) filters.set('fleetId', fleetId);
+  if (droneId) filters.set('droneId', droneId);
+  if (pilotId) filters.set('pilotId', pilotId);
+  const params = new URLSearchParams(filters);
+  params.set('sections', (sections.length ? sections : ['summary']).join(','));
   const base = `/api/v2/organisations/${orgId}/reports/flights`;
-  const rep = useApi<ReportDto>(`${base}?${params}`);
+  // How many flights the report would cover, asked first: a period of more than a report holds is
+  // said so on the page – the report is not asked for (it would be refused).
+  const count = useApi<ReportFlightCountDto>(`${base}/count?${filters}`);
+  const counted = count.data && !count.loading ? count.data : null;
+  const tooMany = counted && counted.flights > counted.max ? counted : null;
+  const rep = useApi<ReportDto>(counted && !tooMany ? `${base}?${params}` : null);
   const d = rep.data;
   const toggle = (s: ReportSection) => setSections((cur) => (cur.includes(s) ? cur.filter((x) => x !== s) : REPORT_SECTIONS.filter((x) => x === s || cur.includes(x))));
 
@@ -94,10 +101,15 @@ export function ReportsPage() {
         subtitle="Compliance and performance reports for any period, fleet, drone or pilot – preview them here, export the flights as CSV or open a printable report."
         actions={
           <>
-            <button className="btn" onClick={() => download(`${base}?${params}&format=csv`)}>
+            <button className="btn" disabled={!!tooMany} title={tooMany ? 'Too many flights for one report – choose a shorter period, or a fleet, drone or pilot' : undefined} onClick={() => download(`${base}?${params}&format=csv`)}>
               <FileDown /> Export CSV
             </button>
-            <button className="btn primary" onClick={() => window.open(`${base}?${params}&format=html`, '_blank', 'noopener')}>
+            <button
+              className="btn primary"
+              disabled={!!tooMany}
+              title={tooMany ? 'Too many flights for one report – choose a shorter period, or a fleet, drone or pilot' : undefined}
+              onClick={() => window.open(`${base}?${params}&format=html`, '_blank', 'noopener')}
+            >
               <Printer /> Printable report
             </button>
           </>
@@ -140,9 +152,14 @@ export function ReportsPage() {
         </div>
       </section>
 
-      <ErrorBox error={loadError('The report', rep.error)} />
-      {!d ? (
-        rep.error ? null : <Loading />
+      <ErrorBox error={loadError('How many flights the report would cover', count.error)} />
+      <ErrorBox error={tooMany ? null : loadError('The report', rep.error)} />
+      {tooMany ? (
+        <div className="notice" role="status" data-testid="report-too-many">
+          {tooMany.flights.toLocaleString('en-US')} flights in this period – a report covers at most {tooMany.max.toLocaleString('en-US')}: choose a shorter period, or a fleet, drone or pilot.
+        </div>
+      ) : !d || !counted ? (
+        rep.error || count.error ? null : <Loading />
       ) : (
         <div className="col report-preview" style={{ gap: 16 }} data-testid="report-preview">
           <div className="small muted">

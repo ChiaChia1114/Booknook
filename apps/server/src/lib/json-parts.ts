@@ -102,7 +102,8 @@ export async function sendJsonInParts(reply: FastifyReply, value: unknown): Prom
  * the row's JSON (null: gone meanwhile). Written as it goes, each part in a turn of the owner's
  * own (see turns.ts) and only as fast as the answer is taken: many large rows never hold up the
  * server. A turn begins no row it would likely end beyond `SLICE_MS` (by what the latest rows
- * took): a long row (a mission's plan) is a turn of its own, not one more at the end of a turn.
+ * took), nor one more once it wrote `PART_CHARS`: a long row (a mission's plan) is a turn of its
+ * own, not one more at the end of a turn.
  * `before` / `after` wrap the array (an object around it).
  */
 export function rowsInParts<K>(owner: string, keys: (after: K | null) => K[], row: (key: K) => string | null, pageSize: number, wrap: { before: string; after: string } = { before: '[', after: ']' }): Readable {
@@ -119,7 +120,9 @@ export function rowsInParts<K>(owner: string, keys: (after: K | null) => K[], ro
       let rows = 0;
       let text = '';
       for (const key of page) {
-        if (rows > 0 && performance.now() - start + rowMs >= SLICE_MS) {
+        // A turn's part ends once it would likely last beyond SLICE_MS – or is long already (large
+        // rows, a mission's plan, are written one or a few at a time, not megabytes at once).
+        if (rows > 0 && (performance.now() - start + rowMs >= SLICE_MS || text.length >= PART_CHARS)) {
           if (text) yield text;
           text = '';
           await turns.next(owner);

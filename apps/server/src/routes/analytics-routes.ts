@@ -13,10 +13,10 @@ import type { AppContext } from '../context';
 import { orgAccess } from '../auth/auth';
 import { parseJson } from '../db/database';
 import { resolveRange, zonedDay } from '../lib/util';
-import { FLIGHT_SELECT, flightDto, recentAlertsSteps, trackPreviewAsync } from '../flights/flight-service';
+import { flightDto, recentAlertsSteps, trackPreviewAsync } from '../flights/flight-service';
 import { activitySteps, droneStatsOf, operatorStatsOf } from '../flights/activity';
 import { pacer, runSliced } from '../lib/slice';
-import { flightsByRowid, periodPageSteps } from '../flights/windows';
+import { flightsByRowid, flightsInWindows, periodPageSteps } from '../flights/windows';
 import { turns } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
@@ -74,10 +74,31 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
       for (const [k, v] of activity.perDay) perDay.set(k, v);
       // Each part in a turn of its own (see runSliced): a large organisation's never holds up the server.
       const alerts = await runSliced(recentAlertsSteps(db, a.orgId, f, t, fleetId));
-      await turns.next();
-      const recent = db
-        .all(`${FLIGHT_SELECT} WHERE f.org_id = ? AND f.started_at BETWEEN ? AND ? AND (? IS NULL OR d.fleet_id = ?) ORDER BY f.started_at DESC LIMIT 10`, a.orgId, f, t, fleetId, fleetId)
-        .map(flightDto);
+      // The latest ten (of the fleet), looked for a window of their start at a time (see
+      // flights/windows.ts): an idle fleet's never through every flight of the period at once.
+      const recent = await runSliced(
+        (function* () {
+          const rids: number[] = [];
+          for (const r of flightsInWindows<{ rid: number }>(db, {
+            orgId: a.orgId,
+            from: f,
+            to: t,
+            dir: 'desc',
+            select: 'f.rowid AS rid',
+            where: fleetId ? ' AND f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)' : '',
+            args: fleetId ? [fleetId] : [],
+            order: 'f.started_at DESC, f.rowid DESC',
+          })) {
+            if (r !== null) {
+              if (rids.length < 10) rids.push(r.rid);
+              continue;
+            }
+            if (rids.length >= 10) break;
+            yield;
+          }
+          return yield* flightsByRowid(db, a.orgId, rids, flightDto);
+        })(),
+      );
       const topDrones = droneStatsOf(db, a.orgId, fleetId, activity).slice(0, 5);
       await turns.next();
       const topPilots = operatorStatsOf(db, a.orgId, activity).slice(0, 5);
@@ -187,7 +208,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
         }),
       );
       const total = kept(sum);
-      const rows = await runSliced(flightsByRowid(db, rowids, (r) => r));
+      const rows = await runSliced(flightsByRowid(db, a.orgId, rowids, (r) => r));
       const points: LocationPointDto[] = [];
       // A turn at a time (each flight's track is made the first time it is shown).
       const pace = pacer();

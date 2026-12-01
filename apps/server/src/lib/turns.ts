@@ -41,6 +41,13 @@ export const WORK_SHARE = 0.5;
 const MAX_REST_MS = 50;
 /** Rest an idle loop saves up (ms): a few short turns after a quiet time run without rests. */
 const MAX_CREDIT_MS = 10;
+/**
+ * Rest owed at most (ms): a long stretch the loop was kept busy outside the turns (a burst of the
+ * live connections' messages, say) holds the work up about a second at most – after it, work goes
+ * on at its share. (While the live connections keep the loop busier than the share, every turn
+ * still rests the longest.)
+ */
+const MAX_DEBT_MS = 1000;
 
 export class Turns {
   /** Who waits for a turn: each owner's waiters in order; owners in turn. */
@@ -48,7 +55,7 @@ export class Turns {
   private readonly order: string[] = [];
   private scheduled = false;
   private since = performance.eventLoopUtilization();
-  /** Rest owed (ms): what the loop was busy beyond the share since the turns began. */
+  /** Rest owed (ms): what the loop was busy beyond the share since the turns began (`MAX_DEBT_MS` at most). */
   private debt = 0;
   /** Turns given (tests). */
   given = 0;
@@ -85,7 +92,7 @@ export class Turns {
     // How busy the loop was since the last turn began (that turn and all that came between):
     // beyond the share, it rests first – the live connections have it meanwhile.
     const d = performance.eventLoopUtilization(this.since);
-    this.debt = Math.max(-MAX_CREDIT_MS, this.debt + d.active / WORK_SHARE - (d.active + d.idle));
+    this.debt = Math.min(MAX_DEBT_MS, Math.max(-MAX_CREDIT_MS, this.debt + d.active / WORK_SHARE - (d.active + d.idle)));
     if (this.debt >= 1) {
       const rest = Math.min(this.debt, MAX_REST_MS);
       this.debt -= rest;

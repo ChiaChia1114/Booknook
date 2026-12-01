@@ -65,6 +65,33 @@ export function* isSortedSteps<T>(items: readonly T[], key: (x: T) => number): S
   return true;
 }
 
+/** Sorts by `cmp`, stable, in slices (bottom-up merge sort); returns the items in a new array. */
+export function* sortByCmpSteps<T>(items: readonly T[], cmp: (a: T, b: T) => number): Steps<T[]> {
+  let src = items.slice();
+  let dst = new Array<T>(src.length);
+  let moved = 0;
+  for (let width = 1; width < src.length; width *= 2) {
+    for (let lo = 0; lo < src.length; lo += 2 * width) {
+      const mid = Math.min(lo + width, src.length);
+      const hi = Math.min(lo + 2 * width, src.length);
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      while (i < mid && j < hi) {
+        dst[k++] = cmp(src[j]!, src[i]!) < 0 ? src[j++]! : src[i++]!;
+        if (++moved >= 8192) {
+          moved = 0;
+          yield;
+        }
+      }
+      while (i < mid) dst[k++] = src[i++]!;
+      while (j < hi) dst[k++] = src[j++]!;
+    }
+    [src, dst] = [dst, src];
+  }
+  return src;
+}
+
 /** Sorts by a number, stable, in slices (bottom-up merge sort); returns the items in a new array. */
 export function* sortSteps<T>(items: readonly T[], key: (x: T) => number): Steps<T[]> {
   let src = items.slice();

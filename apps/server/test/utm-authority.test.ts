@@ -810,9 +810,11 @@ describe('upgrades and address changes', () => {
       first.ctx.db.run("UPDATE authorizations SET status = 'cancelled', authority_state = 'closed', authority_error = 'unreachable (fetch failed)' WHERE id = ?", stale.id);
       first.ctx.db.run("UPDATE authorizations SET status = 'cancelled', authority_state = 'closed', authority_error = 'Could not withdraw the flight plan: unreachable (fetch failed)' WHERE id = ?", givenUp.id);
       first.ctx.db.run("UPDATE authorizations SET authority_error = 'unreachable (fetch failed)' WHERE id = ?", open.id);
-      // Migrations 21 to 23 run again too: as before them, without their indexes, triggers and columns.
-      for (const index of ['missions_org_updated', 'authorizations_org_window', 'authorizations_org_list', 'authorizations_public', 'authorizations_org_open', 'flights_org_list', 'flights_drone_usage', 'drones_fleet']) first.ctx.db.run(`DROP INDEX ${index}`);
-      for (const trigger of ['flights_compliant_inserted', 'flights_compliant_checked']) first.ctx.db.run(`DROP TRIGGER ${trigger}`);
+      // Migrations 21 to 24 run again too: as before them, without their indexes, triggers and columns
+      // (migration 24 dropped two of migration 21's).
+      for (const index of ['missions_org_updated', 'authorizations_org_list', 'authorizations_org_open', 'flights_org_list', 'flights_drone_usage', 'drones_fleet', 'authorizations_ending']) first.ctx.db.run(`DROP INDEX ${index}`);
+      for (const trigger of ['flights_compliant_inserted', 'flights_compliant_checked', 'missions_stats_stale']) first.ctx.db.run(`DROP TRIGGER ${trigger}`);
+      first.ctx.db.run('DROP TABLE mission_stats');
       first.ctx.db.run('ALTER TABLE authorizations DROP COLUMN points');
       first.ctx.db.run('ALTER TABLE flights DROP COLUMN compliant');
       first.ctx.db.run('CREATE INDEX flights_drone ON flights(drone_id, started_at)');

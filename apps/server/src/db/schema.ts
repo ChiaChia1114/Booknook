@@ -693,4 +693,25 @@ CREATE INDEX flights_org_list ON flights(org_id, started_at, drone_id, pilot_id,
 CREATE INDEX flights_drone_usage ON flights(drone_id, started_at, duration_s, distance_m, health_score, battery_start, battery_end, status);
 CREATE INDEX drones_fleet ON drones(fleet_id);
 `,
+  // 24: authorisations in effect at some time of a period are found by their end (an authorisation
+  // spans at most 7 days) – the ended ones never read, however many there are (see
+  // airspace/in-effect.ts); the indexes by their start are no longer used.
+  `
+CREATE INDEX authorizations_ending ON authorizations(status, end_at, start_at, is_public);
+DROP INDEX IF EXISTS authorizations_window;
+DROP INDEX IF EXISTS authorizations_org_window;
+DROP INDEX IF EXISTS authorizations_public;
+`,
+  // 25: a mission's statistics kept by themselves (worked out from its plan the first time it is
+  // listed, again after the plan changes – a small row: the mission's, with its plan, not written
+  // again): the list writes each mission's stored plan as it is, not read and written again.
+  `
+CREATE TABLE mission_stats (
+  mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,
+  stats TEXT NOT NULL
+);
+CREATE TRIGGER missions_stats_stale AFTER UPDATE OF plan ON missions BEGIN
+  DELETE FROM mission_stats WHERE mission_id = NEW.id;
+END;
+`,
 ];

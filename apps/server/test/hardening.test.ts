@@ -160,8 +160,13 @@ describe('names', () => {
       a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN cancelled_at');
       a.ctx.db.run('ALTER TABLE flights DROP COLUMN track_preview');
       a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN cancelled_by');
+      // Migration 25: missions' statistics kept by themselves.
+      a.ctx.db.run('DROP TRIGGER missions_stats_stale');
+      a.ctx.db.run('DROP TABLE mission_stats');
+      // Migration 24: authorisations found by their end (it dropped migration 21's indexes by their start).
+      a.ctx.db.run('DROP INDEX authorizations_ending');
       // Migration 21: indexes of what lists and checks order and filter by.
-      for (const index of ['missions_org_updated', 'authorizations_org_window', 'authorizations_org_list', 'authorizations_public']) a.ctx.db.run(`DROP INDEX ${index}`);
+      for (const index of ['missions_org_updated', 'authorizations_org_list']) a.ctx.db.run(`DROP INDEX ${index}`);
       // Migration 22: the points of authorisations' volumes.
       a.ctx.db.run('DROP INDEX authorizations_org_open');
       a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN points');
@@ -996,6 +1001,40 @@ describe('what an organisation keeps', () => {
     expect(list.slice(0, 3).map((m: { name: string }) => m.name)).toEqual(['The thousandth', 'M998', 'M997']);
     expect(list.at(-1).name).toBe('M0');
     expect(list[1].stats.waypointCount).toBe(0);
+  });
+
+  it('each mission listed as it reads by itself – its plan written as stored, its statistics kept (and worked out again once the plan changes)', async () => {
+    const other = await signup(s.app, { name: 'Lia List' });
+    const call = api(s.app, other);
+    const org = `/api/v2/organisations/${other.orgId}`;
+    const plan = (n: number) => ({
+      home: { ...HOME, alt: 0 },
+      items: [{ id: 't', type: 'takeoff', alt: 40 }, ...Array.from({ length: n }, (_, i) => ({ id: `w${i}`, type: 'waypoint', ...destinationPoint(HOME, 90, 100 * (i + 1)), alt: 50 }))],
+      rallyPoints: [],
+      geofence: null,
+      defaultSpeed: 8,
+      defaultAlt: 40,
+    });
+    const a = (await call('POST', `${org}/missions`, { name: 'Ünïcode ✈ \u{1F681} one', description: 'With "quotes"\nand lines', plan: plan(3) })).json();
+    const b = (await call('POST', `${org}/missions`, { name: 'Plain', plan: plan(50) })).json();
+    const c = (await call('POST', `${org}/missions`, { name: 'Broken', plan: plan(1) })).json();
+    // Terrain stored with one; a stored plan that is not JSON (as a damaged row would be) with another.
+    s.ctx.db.run('UPDATE missions SET terrain = ? WHERE id = ?', JSON.stringify({ minM: 1.5, maxM: 2 }), a.id);
+    s.ctx.db.run('UPDATE missions SET plan = ? WHERE id = ?', '{not json', c.id);
+    const statsOf = (id: string) => s.ctx.db.get<{ stats: string }>('SELECT stats FROM mission_stats WHERE mission_id = ?', id)?.stats ?? null;
+    // Listed twice: the statistics worked out the first time, kept the second.
+    for (let k = 0; k < 2; k++) {
+      const list = (await call('GET', `${org}/missions`)).json();
+      expect(list.map((m: { name: string }) => m.name)).toEqual(['Broken', 'Plain', 'Ünïcode ✈ \u{1F681} one']);
+      for (const m of list) expect(m, m.name).toEqual((await call('GET', `${org}/missions/${m.id}`)).json());
+      expect(statsOf(b.id)).not.toBeNull();
+    }
+    // The plan changed: its statistics are worked out again.
+    expect((await call('PUT', `${org}/missions/${b.id}`, { plan: plan(7) })).statusCode).toBe(200);
+    expect(statsOf(b.id)).toBeNull();
+    const listed = (await call('GET', `${org}/missions`)).json().find((m: { id: string }) => m.id === b.id);
+    expect(listed).toEqual((await call('GET', `${org}/missions/${b.id}`)).json());
+    expect(listed.stats.waypointCount).toBe(7);
   });
 
   it('at most 2000 airspace zones – a zone or an import beyond is refused, saying how many there are', async () => {
