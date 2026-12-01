@@ -82,7 +82,16 @@ export class OrgZoneProvider implements AirspaceProvider {
   /** Most recently used last. */
   private readonly cache = new Map<string, OrgZones>();
   private cachedPoints = 0;
-  private readonly loading = new Map<string, { promise: Promise<void>; changed: Set<string> }>();
+  /** Readings under way (one for all who wait for it). */
+  private readonly loading = new Map<string, Promise<void>>();
+  /**
+   * Per organisation, what reads or changes its zones at hand – one after another: a change waits
+   * for a reading under way and is put in place after it (never lost in between), two changes of
+   * the same zone in the order they were made.
+   */
+  private readonly locks = new Map<string, Promise<unknown>>();
+  /** Per organisation, how often its zones were forgotten (see `invalidate`). */
+  private readonly forgotten = new Map<string, number>();
   constructor(
     private readonly db: Db,
     private readonly cachePoints = ZONE_CACHE_POINTS,
@@ -128,32 +137,48 @@ export class OrgZoneProvider implements AirspaceProvider {
     return null;
   }
 
-  /** Points of the organisation's zones (see `zonePoints`). */
-  points(orgId: string): number {
-    this.zones(orgId);
-    return this.cache.get(orgId)!.points;
+  /** Points of the organisation's zones (see `zonePoints`), read a slice at a time first if they are not at hand. */
+  async pointsReady(orgId: string): Promise<number> {
+    for (;;) {
+      const hit = this.hit(orgId);
+      if (hit) return hit.points;
+      await this.ready(orgId);
+    }
+  }
+
+  /** Runs `work` once what reads or changes the organisation's zones before it is done. */
+  private exclusive<T>(orgId: string, work: () => Promise<T>): Promise<T> {
+    const before = this.locks.get(orgId) ?? Promise.resolve();
+    const run = before.then(work, work);
+    const after = run.catch(() => undefined);
+    this.locks.set(orgId, after);
+    void after.then(() => {
+      if (this.locks.get(orgId) === after) this.locks.delete(orgId);
+    });
+    return run;
   }
 
   ready(orgId: string): Promise<void> {
     if (this.cache.has(orgId)) return Promise.resolve();
     const loading = this.loading.get(orgId);
-    if (loading) return loading.promise;
-    const changed = new Set<string>();
+    if (loading) return loading;
     // The cloud's airspace work (whoever asks first): read once for all who wait for it.
-    const promise = workOwner.run(AIRSPACE_WORK, async () => {
-      try {
-        let zones = await runSliced(this.readSteps(orgId));
-        // Forgotten while they were read (see `invalidate`): read once more.
-        if (changed.delete('*')) zones = await runSliced(this.readSteps(orgId));
-        // Zones changed while they were read: those are read again.
-        const ids = [...changed].filter((id) => id !== '*');
-        const again = await runSliced(this.rowsSteps(orgId, ids));
-        if (!this.cache.has(orgId)) this.store(orgId, applied(zones, ids, again));
-      } finally {
-        this.loading.delete(orgId);
-      }
-    });
-    this.loading.set(orgId, { promise, changed });
+    const promise = this.exclusive(orgId, () =>
+      workOwner.run(AIRSPACE_WORK, async () => {
+        for (let tries = 0; !this.cache.has(orgId); tries++) {
+          const forgotten = this.forgotten.get(orgId) ?? 0;
+          const zones = await runSliced(this.readSteps(orgId));
+          // Forgotten while they were read (see `invalidate`): read again – or, after a few
+          // tries, when next needed.
+          if ((this.forgotten.get(orgId) ?? 0) !== forgotten) {
+            if (tries < 2) continue;
+            return;
+          }
+          if (!this.cache.has(orgId)) this.store(orgId, zones);
+        }
+      }),
+    ).finally(() => this.loading.delete(orgId));
+    this.loading.set(orgId, promise);
     return promise;
   }
 
@@ -193,24 +218,27 @@ export class OrgZoneProvider implements AirspaceProvider {
    * Zones of the organisation were created, changed or deleted: they are read again (a slice at a
    * time) and put in place in the zones at hand – the others are not read again.
    */
-  async changed(orgId: string, ids: string[]): Promise<void> {
-    const loading = this.loading.get(orgId);
-    if (loading) for (const id of ids) loading.changed.add(id);
-    if (!this.cache.has(orgId)) return;
-    const rows = await runSliced(this.rowsSteps(orgId, ids));
-    // The zones at hand now (others may have been put in place meanwhile).
-    const now = this.cache.get(orgId);
-    if (now) this.store(orgId, applied(now.zones, ids, rows));
+  changed(orgId: string, ids: string[]): Promise<void> {
+    // After a reading under way (it may have read them before the change), and the cloud's airspace
+    // work: never refused however many of the member's requests wait.
+    return this.exclusive(orgId, () =>
+      workOwner.run(AIRSPACE_WORK, async () => {
+        // Not at hand: read as they are when next needed.
+        if (!this.cache.has(orgId)) return;
+        const rows = await runSliced(this.rowsSteps(orgId, ids));
+        // The zones at hand now (let go and read again meanwhile: those read include the change).
+        const now = this.cache.get(orgId);
+        if (now) this.store(orgId, applied(now.zones, ids, rows));
+      }),
+    );
   }
 
-  /** Forgets the organisation's zones (read again when needed). */
+  /** Forgets the organisation's zones (read again when needed; a reading under way reads them again). */
   invalidate(orgId: string): void {
+    this.forgotten.set(orgId, (this.forgotten.get(orgId) ?? 0) + 1);
     const old = this.cache.get(orgId);
     if (old) this.cachedPoints -= old.points;
     this.cache.delete(orgId);
-    const loading = this.loading.get(orgId);
-    // A reading under way may have read some before: what it read is read again.
-    if (loading) loading.changed.add('*');
   }
 
   status(): AirspaceProviderDto {
@@ -468,6 +496,19 @@ export class AirspaceService {
     for (const p of this.providers) await p.ready?.(orgId);
   }
 
+  /**
+   * The organisation's zones, those not at hand read a slice at a time first – never at once. For
+   * whoever then holds on to them (a check waiting for its turn): an organisation let go meanwhile
+   * (see `OrgZoneProvider`) is not read again for it.
+   */
+  async zonesReady(orgId: string): Promise<AirspaceZoneDto[]> {
+    for (;;) {
+      const zones = this.zonesIfReady(orgId);
+      if (zones) return zones;
+      await this.ready(orgId);
+    }
+  }
+
   private get org(): OrgZoneProvider | undefined {
     return this.providers.find((p): p is OrgZoneProvider => p instanceof OrgZoneProvider);
   }
@@ -476,8 +517,7 @@ export class AirspaceService {
   async orgZonePoints(orgId: string): Promise<number> {
     const org = this.org;
     if (!org) return 0;
-    await org.ready(orgId);
-    return org.points(orgId);
+    return org.pointsReady(orgId);
   }
 
   /** Zones of an organisation were created, edited, deleted or imported: put in place (see `OrgZoneProvider.changed`). */

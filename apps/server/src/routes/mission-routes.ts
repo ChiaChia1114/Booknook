@@ -22,9 +22,8 @@ import { scheduleWindow } from '../lib/schedule-window';
 import { assertPilot, getOrgSettings } from '../orgs/org-service';
 import { checkMissionAirspaceAsync, enforceMissionAirspace } from '../airspace/mission-check';
 import { chargeTiles } from '../geo/tile-store';
-import { Readable } from 'node:stream';
-import { ownerOfWork, turns } from '../lib/turns';
-import { SLICE_MS } from '../lib/slice';
+import { rowsInParts } from '../lib/json-parts';
+import { ownerOfWork } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
 const MissionParams = Type.Object({ orgId: Type.String({ format: 'uuid' }), missionId: Type.String({ format: 'uuid' }) });
@@ -134,49 +133,30 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
     async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId);
       const swarm = req.query.swarm ? 1 : 0;
-      const owner = ownerOfWork();
-      // Read and written a few missions at a time, each part in a turn of its own (see lib/turns.ts)
-      // and only as fast as the answer is taken: many long missions never hold up the server.
-      async function* body(): AsyncGenerator<string> {
-        yield '[';
-        let first = true;
-        let after: { at: string; id: string } | null = null;
-        for (;;) {
-          await turns.next(owner);
-          // The order first (no plan read for it: sorting whole rows would read every plan), then
-          // each mission by itself.
-          const page: { id: string; updated_at: string }[] = db.all<{ id: string; updated_at: string }>(
+      // Read and written a few missions at a time – a long one by itself – each part in a turn of
+      // its own (see lib/turns.ts) and only as fast as the answer is taken: many long missions never
+      // hold up the server. The order first (no plan read for it: sorting whole rows would read
+      // every plan), then each mission by itself.
+      const body = rowsInParts<{ id: string; updated_at: string }>(
+        ownerOfWork(),
+        (after) =>
+          db.all<{ id: string; updated_at: string }>(
             `SELECT m.id, m.updated_at FROM missions m WHERE m.org_id = ? AND (? = 1 OR m.swarm_id IS NULL) AND (? IS NULL OR m.updated_at < ? OR (m.updated_at = ? AND m.id < ?))
               ORDER BY m.updated_at DESC, m.id DESC LIMIT ${LIST_PAGE}`,
             a.orgId,
             swarm,
-            after?.at ?? null,
-            after?.at ?? null,
-            after?.at ?? null,
+            after?.updated_at ?? null,
+            after?.updated_at ?? null,
+            after?.updated_at ?? null,
             after?.id ?? null,
-          );
-          let start = performance.now();
-          let text = '';
-          for (const { id } of page) {
-            if (performance.now() - start >= SLICE_MS) {
-              yield text;
-              text = '';
-              await turns.next(owner);
-              start = performance.now();
-            }
-            const r = db.get<any>(`${SELECT} WHERE m.id = ?`, id);
-            if (!r) continue;
-            text += (first ? '' : ',') + JSON.stringify(missionDto(r));
-            first = false;
-          }
-          if (text) yield text;
-          if (page.length < LIST_PAGE) break;
-          const last: { id: string; updated_at: string } = page[page.length - 1]!;
-          after = { at: last.updated_at, id: last.id };
-        }
-        yield ']';
-      }
-      return reply.type('application/json; charset=utf-8').send(Readable.from(body()));
+          ),
+        ({ id }) => {
+          const r = db.get<any>(`${SELECT} WHERE m.id = ?`, id);
+          return r ? JSON.stringify(missionDto(r)) : null;
+        },
+        LIST_PAGE,
+      );
+      return reply.type('application/json; charset=utf-8').send(body);
     },
   );
 

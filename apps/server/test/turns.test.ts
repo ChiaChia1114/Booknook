@@ -4,7 +4,7 @@
  * most while work waits; at most two long computations of one member at once.
  */
 import { describe, expect, it } from 'vitest';
-import { FairLock, JOBS_PER_OWNER, Turns, jobSlots, workOwner } from '../src/lib/turns';
+import { FairLock, JOBS_PER_OWNER, JOBS_WAITING_PER_MEMBER, JobSlots, Turns, jobSlots, workOwner } from '../src/lib/turns';
 import { runAtOnce, runSliced, type Steps } from '../src/lib/slice';
 import { hasLongList, jsonPartsSteps, partsBody } from '../src/lib/json-parts';
 
@@ -159,5 +159,51 @@ describe('decisions one at a time (FairLock)', () => {
     await Promise.all([job('a', 'a1'), job('a', 'a2'), job('a', 'a3'), job('a', 'a4'), job('b', 'b1'), job('b', 'b2')]);
     expect(most).toBe(1);
     expect(order).toEqual(['a1', 'a2', 'b1', 'a3', 'b2', 'a4']);
+  });
+});
+
+describe('what may wait (JobSlots, FairLock)', () => {
+  const settle = () => new Promise((r) => setImmediate(r));
+  it("a member's computations: two at a time, eight more waiting – more are refused at once (429); everyone's together, 503 beyond; the cloud's own always wait", async () => {
+    expect(JOBS_WAITING_PER_MEMBER).toBe(8);
+    const slots = new JobSlots(8, 12);
+    const running = [await slots.take('user:a'), await slots.take('user:a')];
+    const waiting = Array.from({ length: 8 }, () => slots.take('user:a'));
+    await settle();
+    expect(slots.waitingOf('user:a')).toBe(8);
+    await expect(slots.take('user:a')).rejects.toMatchObject({ status: 429, message: 'Your earlier requests are still being worked on – try again once they are done' });
+    // Another member: two running, four waiting – then everyone's waiting are twelve: 503.
+    const others = [await slots.take('ip:10.0.0.9'), await slots.take('ip:10.0.0.9')];
+    const theirs = Array.from({ length: 4 }, () => slots.take('ip:10.0.0.9'));
+    await settle();
+    await expect(slots.take('user:b').then(() => slots.take('user:b')).then(() => slots.take('user:b'))).rejects.toMatchObject({ status: 503 });
+    // The cloud's own work is never refused.
+    const cloud = [await slots.take('cloud'), await slots.take('cloud')];
+    const cloudWaiting = Array.from({ length: 20 }, () => slots.take('cloud'));
+    await settle();
+    expect(slots.waitingOf('cloud')).toBe(20);
+    // As slots are given back, those waiting go on (and room is made for more).
+    running.forEach((r) => r());
+    await settle();
+    expect(slots.waitingOf('user:a')).toBe(6);
+    const more = slots.take('user:a');
+    await settle();
+    expect(slots.waitingOf('user:a')).toBe(7);
+    const done = (list: Promise<() => void>[]) => Promise.all(list.map((p) => p.then((release) => release())));
+    others.forEach((r) => r());
+    cloud.forEach((r) => r());
+    await Promise.all([done([...waiting, more]), done(theirs), done(cloudWaiting)]);
+    expect(slots.waitingOf('user:a') + slots.waitingOf('ip:10.0.0.9') + slots.waitingOf('cloud')).toBe(0);
+  });
+
+  it('decisions waiting for the lock: eight of a member at most (429); the cloud\'s always wait', async () => {
+    const lock = new FairLock(8, 100);
+    const held = await lock.acquire('user:a');
+    const waiting = Array.from({ length: 8 }, () => lock.acquire('user:a'));
+    await expect(lock.acquire('user:a')).rejects.toMatchObject({ status: 429 });
+    const cloud = Array.from({ length: 12 }, () => lock.acquire('cloud'));
+    held();
+    // Each given back as soon as it is held: every one of them gets it.
+    await Promise.all([...waiting, ...cloud].map((p) => p.then((release) => release())));
   });
 });

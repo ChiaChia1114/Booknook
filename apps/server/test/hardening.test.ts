@@ -162,6 +162,9 @@ describe('names', () => {
       a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN cancelled_by');
       // Migration 21: indexes of what lists and checks order and filter by.
       for (const index of ['missions_org_updated', 'authorizations_org_window', 'authorizations_org_list', 'authorizations_public']) a.ctx.db.run(`DROP INDEX ${index}`);
+      // Migration 22: the points of authorisations' volumes.
+      a.ctx.db.run('DROP INDEX authorizations_org_open');
+      a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN points');
       // Migrations 17 and 18: requests decided by an external flight authority.
       a.ctx.db.run('DROP INDEX authorizations_authority');
       a.ctx.db.run('DROP INDEX authorizations_authority_open');
@@ -194,6 +197,12 @@ describe('names', () => {
           reason,
         );
       }
+      // A corridor of three points (migration 22 counts them).
+      a.ctx.db.run(
+        `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, decision_reason, is_public, created_at)
+         VALUES ('00000000-0000-4000-8000-0000000000c5', ?, 'ATH-C5', '{"kind":"corridor","line":[{"lat":25,"lon":121},{"lat":25.01,"lon":121},{"lat":25.01,"lon":121.01}],"widthM":50}', 60, '2026-01-01T10:00:00.000Z', '2026-01-01T11:00:00.000Z', 'rejected', '[]', NULL, 0, '2026-01-01T09:00:00.000Z')`,
+        v.orgId,
+      );
       a.ctx.db.run('UPDATE schema_version SET version = 10');
       await a.close();
       const b = await startServer({ dataDir });
@@ -216,6 +225,9 @@ describe('names', () => {
         expect(reasonOf('ATH-C2')).toBeNull();
         expect(reasonOf('ATH-C3')).toBe("Awaiting the flight authority's decision (Queued for review)");
         expect(reasonOf('ATH-C4')).toBeNull();
+        // The points of their volumes (migration 22): a corridor's line, a cylinder 1.
+        const points = (ref: string) => b.ctx.db.get<{ points: number }>('SELECT points FROM authorizations WHERE reference = ?', ref)!.points;
+        expect([points('ATH-C5'), points('ATH-OLD')]).toEqual([3, 1]);
       } finally {
         await b.close();
       }

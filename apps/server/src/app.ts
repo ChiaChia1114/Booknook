@@ -28,7 +28,7 @@ import { TerrainService } from './geo/terrain';
 import { ImageryService } from './geo/imagery';
 import { TileBudget } from './geo/tile-store';
 import { RequestBudgets, refuseTooMany } from './auth/request-budget';
-import { turns, userWork, workOwner } from './lib/turns';
+import { commandWork, turns, workOwner } from './lib/turns';
 import { hasLongList, jsonPartsSteps, partsBody } from './lib/json-parts';
 import { runSliced } from './lib/slice';
 import { Planner } from './planning/planner';
@@ -214,10 +214,11 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     firmwareDownloadUrl: (updateId) => createFirmwareDownloadUrl(ctx, updateId),
   });
   // A mission is checked again from where the drone starts it (see Hub.sendCommand).
-  // The member's work (also when a swarm operation or follow-me sends it): it never waits behind the
-  // cloud's background work, such as the processing of flights just ended.
+  // The commanding member's (also when a swarm operation or follow-me sends it), kept apart from
+  // their requests: it never waits behind the cloud's background work (such as the processing of
+  // flights just ended), nor is it refused when many of their requests wait.
   ctx.hub.missionStartCheck = (orgId, droneId, plan, userId) =>
-    workOwner.run(userWork(userId), async () => {
+    workOwner.run(commandWork(userId), async () => {
       const check = await checkMissionAirspaceAsync(db, ctx.airspace, orgId, plan, { droneId });
       return check?.verdict === 'blocked' ? blockingMessages(check.conflicts).join('; ') : null;
     });

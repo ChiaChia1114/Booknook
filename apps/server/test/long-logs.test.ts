@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { destinationPoint, newItemId, type FlightSampleDto, type MissionPlan } from '@athena-sky/shared';
 import { ULogWriter, simulateMission } from '@athena-sky/simulator';
-import { insertLogSteps } from '../src/flights/flight-service';
+import { insertLogSteps, loadTrackAsync, runCompliance, runComplianceAsync } from '../src/flights/flight-service';
 import { checkComplianceAsync } from '../src/flights/compliance';
 import { LogFormatError, MAX_LOG_EVENTS, normalizeCsv, normalizeJson, normalizeLog } from '../src/flights/ingest';
 import { runAtOnce } from '../src/lib/slice';
@@ -278,6 +278,77 @@ describe('long logs and long flights', () => {
     expect(listed.took).toBeLessThan(topics.took / 4);
   }, 180_000);
 
+  it('checks a flight among thousands of authorisations and reservations with long corridors, reading them a little at a time', async () => {
+    const droneId = await drone('Among many');
+    // A two-minute flight around a point far from the others' (a log uploaded).
+    const centre = destinationPoint(HOME, 135, 30_000);
+    const flownAt = Date.now() - 3_600_000;
+    const rows = ['time,latitude,longitude,altitude_rel,battery,voltage,current,ground_speed,heading,mode,armed'];
+    for (let i = 0; i < 600; i++) {
+      const p = destinationPoint(centre, i * 0.6, 150);
+      rows.push(`${new Date(flownAt + i * 200).toISOString()},${p.lat.toFixed(7)},${p.lon.toFixed(7)},50,90,15.2,12.1,8.2,90,MISSION,1`);
+    }
+    const mp = multipart({ droneId }, [{ field: 'file', filename: 'among.csv', content: Buffer.from(rows.join('\n')) }]);
+    const up = await s.app.inject({ method: 'POST', url: `${org}/flights/upload`, headers: { cookie: u.cookie, 'x-csrf-token': u.csrf, 'content-type': mp.contentType }, payload: mp.body });
+    expect(up.statusCode, up.body).toBe(201);
+    const flightId = up.json().id as string;
+    // In effect during the flight: two thousand of the organisation's own with corridors of 500
+    // points elsewhere (and one the flight took off in), two thousand of another operator's (one
+    // across the flight) – a million and a half points.
+    const other = await signup(s.app, { name: 'Rhea Reserved' });
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const corridor = (from: { lat: number; lon: number }, n: number) => ({ kind: 'corridor', line: Array.from({ length: n }, (_, k) => destinationPoint(from, 90, k * 20)), widthM: 40 });
+    const store = (orgId: string, reference: string, geometry: unknown) =>
+      s.ctx.db.run(
+        `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, drone_id, conflicts, is_public, created_at, approved_at) VALUES (?, ?, ?, ?, 120, ?, ?, 'approved', NULL, '[]', 1, ?, ?)`,
+        crypto.randomUUID(),
+        orgId,
+        reference,
+        JSON.stringify(geometry),
+        iso(flownAt - 3_600_000),
+        iso(flownAt + 3_600_000),
+        iso(flownAt - 3_600_000),
+        iso(flownAt - 3_600_000),
+      );
+    s.ctx.db.tx(() => {
+      for (let k = 0; k < 2000; k++) store(u.orgId, `ATH-OWN-${k}`, corridor(destinationPoint(centre, k % 360, 20_000 + k * 5), 500));
+      store(u.orgId, 'ATH-HERE', { kind: 'cylinder', center: centre, radiusM: 400 });
+      for (let k = 0; k < 2000; k++) store(other.orgId, `ATH-THEIRS-${k}`, corridor(destinationPoint(centre, k % 360, 20_000 + k * 5), 250));
+      store(other.orgId, 'ATH-ACROSS', { kind: 'cylinder', center: destinationPoint(centre, 0, 150), radiusM: 60 });
+    });
+    const track = await loadTrackAsync(s.ctx.db, flightId);
+    collectGarbage();
+    // The longest gap between two turns of the event loop while the check runs (as above).
+    let worst = 0;
+    let blocked = 0;
+    let last = performance.now();
+    let lastCpu = threadCpuMs();
+    const gapEnds = () => {
+      const now = performance.now();
+      const cpu = threadCpuMs();
+      worst = Math.max(worst, now - last);
+      blocked = Math.max(blocked, Math.min(now - last, cpu - lastCpu));
+      last = now;
+      lastCpu = cpu;
+    };
+    let on = true;
+    const tick = () => {
+      gapEnds();
+      if (on) setImmediate(tick);
+    };
+    setImmediate(tick);
+    const started = performance.now();
+    const sliced = await runComplianceAsync(s.ctx.db, flightId, () => [], track);
+    const took = performance.now() - started;
+    gapEnds();
+    on = false;
+    // The same answer as read at once: the reservation across the flight entered, nothing else.
+    expect(sliced).toEqual(runCompliance(s.ctx.db, flightId, () => []));
+    const operator = s.ctx.db.get<{ name: string }>('SELECT name FROM organisations WHERE id = ?', other.orgId)!.name;
+    expect(sliced!.violations).toEqual([{ type: 'reservation', message: `Entered airspace reserved by ${operator} (ATH-ACROSS)` }]);
+    expectNoStall('compliance among many authorisations', { worst, blocked, took });
+  }, 120_000);
+
   it('removes an import that the server did not finish (it stopped meanwhile), so the log can be uploaded again', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'athena-import-'));
     try {
@@ -427,17 +498,19 @@ describe('checking flights', () => {
 
 
   it('checks a flight in slices bounded by time, however much each point costs', async () => {
-    // Controlled airspace over the whole flight and twenty thousand authorisations near it, only
-    // the last of which covers it: every point of the flight is held against all of them.
+    // Controlled airspace over the whole flight; ten thousand authorisations over it but below it,
+    // ten thousand requested for its mission elsewhere (the flight is held to them all) and – last –
+    // the one it flew in: every point of the flight is held against twenty thousand of them, twice.
     const centre = destinationPoint(HOME, 90, 40_000);
     const t0 = Date.UTC(2026, 3, 1, 8);
     const ring = Array.from({ length: 8 }, (_, i) => destinationPoint(centre, i * 45, 1000));
     const zone = { id: 'z', name: 'Control zone', type: 'controlled', geometry: { kind: 'polygon', polygon: ring }, floorM: 0, ceilingM: 500, activeFrom: null, activeTo: null, source: 'org', notes: '', createdAt: '', readOnly: false };
     const authorizations = [
-      ...Array.from({ length: 20_000 }, (_, k) => ({ reference: `ATH-${k}`, geometry: { kind: 'cylinder' as const, center: destinationPoint(centre, k % 360, 3000 + k), radiusM: 50 }, maxAltM: 120 })),
+      ...Array.from({ length: 10_000 }, (_, k) => ({ reference: `LOW-${k}`, geometry: { kind: 'cylinder' as const, center: centre, radiusM: 900 }, maxAltM: 20 })),
+      ...Array.from({ length: 10_000 }, (_, k) => ({ reference: `M-${k}`, geometry: { kind: 'cylinder' as const, center: destinationPoint(centre, k % 360, 3000 + k), radiusM: 50 }, maxAltM: 120, missionId: 'm1' })),
       { reference: 'ATH-ALL', geometry: { kind: 'cylinder' as const, center: centre, radiusM: 900 }, maxAltM: 120 },
     ];
-    const samples = Array.from({ length: 2000 }, (_, i) => {
+    const samples = Array.from({ length: 1000 }, (_, i) => {
       const p = destinationPoint(centre, ((i * 2) / (2 * Math.PI * 150)) * 360, 150);
       return { t: t0 + i * 200, lat: p.lat, lon: p.lon, altRel: 50, armed: true };
     });
@@ -464,7 +537,7 @@ describe('checking flights', () => {
     };
     setImmediate(tick);
     const started = performance.now();
-    const result = await checkComplianceAsync({ samples, maxAltitudeM: 120, zones: [zone as never], authorizations, geofence: null });
+    const result = await checkComplianceAsync({ samples, maxAltitudeM: 120, zones: [zone as never], authorizations, missionId: 'm1', geofence: null });
     const took = performance.now() - started;
     gapEnds();
     on = false;

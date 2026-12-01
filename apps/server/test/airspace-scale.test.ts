@@ -6,13 +6,16 @@
  * organisations' are; the live monitor waiting for what it checks against after a change; a start
  * being checked never sent after a later stop.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { destinationPoint, shapeDistanceM, type LatLon, type Shape, type Telemetry } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
 import { PreparedVolume } from '../src/airspace/volume';
 import { checkVolumeSteps } from '../src/airspace/geometry';
-import { OrgZoneProvider } from '../src/airspace/providers';
+import { AirspaceService, OrgZoneProvider } from '../src/airspace/providers';
+import { checkMissionAirspaceAsync, checkOrgVolumeAsync } from '../src/airspace/mission-check';
 import { runAtOnce } from '../src/lib/slice';
+import { JOBS_PER_OWNER, JOBS_WAITING_PER_MEMBER, jobSlots, workOwner } from '../src/lib/turns';
+import { START_WAITING_MAX } from '../src/realtime/hub';
 import { api, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
@@ -156,6 +159,23 @@ describe("an organisation's most zones", () => {
     expect(longest).toBeLessThan(30);
   }, 120_000);
 
+  it('a member asking for many large checks at once: two run, eight wait, more are refused at once – what waits stays bounded', async () => {
+    const line = Array.from({ length: 5000 }, (_, i) => destinationPoint(destinationPoint(corner, 0, (i % 500) * 200), 90, Math.floor(i / 500) * 2000));
+    const body = { geometry: { kind: 'corridor', line, widthM: 10_000 }, maxAltM: 100, startAt: new Date(Date.now() + 3_600_000).toISOString(), endAt: new Date(Date.now() + 7_200_000).toISOString() };
+    let most = 0;
+    const watch = setInterval(() => (most = Math.max(most, jobSlots.waitingOf(`user:${owner.userId}`))), 1);
+    const answers = await Promise.all(Array.from({ length: 30 }, () => call('POST', `${org}/airspace/check`, body)));
+    clearInterval(watch);
+    const codes = answers.map((a) => a.statusCode);
+    expect(codes.filter((c) => c === 200).length).toBeGreaterThanOrEqual(JOBS_PER_OWNER + JOBS_WAITING_PER_MEMBER);
+    expect(codes.filter((c) => c === 429).length).toBeGreaterThan(0);
+    expect(codes.every((c) => c === 200 || c === 429)).toBe(true);
+    expect(answers.find((a) => a.statusCode === 429)!.json().message).toBe('Your earlier requests are still being worked on – try again once they are done');
+    expect(most).toBeLessThanOrEqual(JOBS_WAITING_PER_MEMBER);
+    // Done: the member may ask again.
+    expect((await call('POST', `${org}/airspace/check`, body)).statusCode).toBe(200);
+  }, 120_000);
+
   it('at most 200 000 points in all – a zone, an import or an edit beyond is refused, saying so', async () => {
     const other = await signup(s.app, { name: 'Pia Points' });
     const at = `/api/v2/organisations/${other.orgId}`;
@@ -184,6 +204,68 @@ describe("an organisation's most zones", () => {
 });
 
 describe('authorisations and the public safety map', () => {
+  it('at most 1000 requested or in effect, of 200 000 points in all – more are refused, saying so; those ended, cancelled or rejected do not count', async () => {
+    const other = await signup(s.app, { name: 'Otto Open' });
+    const at = `/api/v2/organisations/${other.orgId}`;
+    const theirs = api(s.app, other);
+    const now = Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const far = destinationPoint(HOME, 200, 90_000);
+    // Stored directly (as many as an organisation may have, quickly).
+    const store = (n: number, status: string, endAt: number) =>
+      s.ctx.db.tx(() => {
+        for (let k = 0; k < n; k++) {
+          s.ctx.db.run(
+            `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, ?, ?, 100, ?, ?, ?, '[]', 0, ?)`,
+            crypto.randomUUID(),
+            other.orgId,
+            `ATH-${crypto.randomUUID()}`,
+            JSON.stringify({ kind: 'cylinder', center: destinationPoint(far, 90, k * 200), radiusM: 50 }),
+            iso(now - 3_600_000),
+            iso(endAt),
+            status,
+            iso(now),
+          );
+        }
+      });
+    store(999, 'approved', now + 3_600_000);
+    store(30, 'cancelled', now + 3_600_000);
+    store(30, 'rejected', now + 3_600_000);
+    store(30, 'approved', now - 60_000);
+    const request = (k: number, geometry?: unknown) =>
+      theirs('POST', `${at}/airspace/authorizations`, { geometry: geometry ?? { kind: 'cylinder', center: destinationPoint(far, 0, 2000 + k * 300), radiusM: 50 }, maxAltM: 100, startAt: iso(now + 60_000), endAt: iso(now + 7_200_000) });
+    const last = await request(0);
+    expect(last.statusCode, last.body).toBe(201);
+    const refused = await request(1);
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().message).toBe('An organisation can have at most 1000 authorisations requested or in effect (this one has 1000) – cancel some first, or wait until some end');
+    // One cancelled: room again.
+    expect((await theirs('POST', `${at}/airspace/authorizations/${last.json().id}/cancel`)).statusCode).toBe(200);
+    expect((await request(2)).statusCode).toBe(201);
+    // Points: a corridor's line, a cylinder 1 – 199 999 in all, then.
+    s.ctx.db.run(`UPDATE authorizations SET status = 'cancelled' WHERE id IN (SELECT id FROM authorizations WHERE org_id = ? AND status = 'approved' AND end_at > ? LIMIT 10)`, other.orgId, iso(Date.now()));
+    const open = () => s.ctx.db.get<{ points: number }>(`SELECT SUM(points) AS points FROM authorizations WHERE org_id = ? AND status IN ('pending', 'approved') AND end_at > ?`, other.orgId, iso(Date.now()))!.points;
+    s.ctx.db.run(`UPDATE authorizations SET points = points + ? WHERE id = (SELECT id FROM authorizations WHERE org_id = ? AND status = 'approved' AND end_at > ? LIMIT 1)`, 199_999 - open(), other.orgId, iso(Date.now()));
+    expect(open()).toBe(199_999);
+    const corridor = { kind: 'corridor', line: [destinationPoint(far, 0, 9000), destinationPoint(far, 0, 9500)], widthM: 50 };
+    const tooMany = await request(3, corridor);
+    expect(tooMany.statusCode).toBe(409);
+    expect(tooMany.json().message).toBe(
+      "The volumes of an organisation's authorisations requested or in effect can have at most 200000 points in all (this one's have 199999, 2 more were asked for) – cancel some first, or wait until some end",
+    );
+    const fits = await request(4);
+    expect(fits.statusCode, fits.body).toBe(201);
+    expect(s.ctx.db.get<{ points: number }>('SELECT points FROM authorizations WHERE id = ?', fits.json().id)!.points).toBe(1);
+    expect(open()).toBe(200_000);
+    // Room made for the corridor's two points: it is stored with them.
+    expect((await theirs('POST', `${at}/airspace/authorizations/${fits.json().id}/cancel`)).statusCode).toBe(200);
+    s.ctx.db.run(`UPDATE authorizations SET status = 'cancelled' WHERE id = (SELECT id FROM authorizations WHERE org_id = ? AND status = 'approved' AND points = 1 AND end_at > ? LIMIT 1)`, other.orgId, iso(Date.now()));
+    const along = await request(5, corridor);
+    expect(along.statusCode, along.body).toBe(201);
+    expect(s.ctx.db.get<{ points: number }>('SELECT points FROM authorizations WHERE id = ?', along.json().id)!.points).toBe(2);
+    expect(open()).toBe(200_000);
+  }, 60_000);
+
   it('read and written a page at a time: every one, in order, as asked for', async () => {
     const other = await signup(s.app, { name: 'Lena Lists' });
     const at = `/api/v2/organisations/${other.orgId}`;
@@ -257,6 +339,24 @@ describe('zones at hand', () => {
     expect(s.ctx.airspace.zones(other.orgId)).toHaveLength(50);
   });
 
+  it('a zone changed while the zones are being read is never lost – whatever the moment of the change', async () => {
+    const other = await signup(s.app, { name: 'Rita Race' });
+    storeZones(other.orgId, Array.from({ length: 300 }, (_, k) => ({ name: `R${String(k).padStart(3, '0')}`, polygon: ring(destinationPoint(HOME, 90, 5000 + k * 500), 100, 20) })));
+    const ids = s.ctx.db.all<{ id: string }>('SELECT id FROM airspace_zones WHERE org_id = ? ORDER BY name', other.orgId).map((r) => r.id);
+    const provider = new OrgZoneProvider(s.ctx.db);
+    for (let k = 0; k < 80; k++) {
+      provider.invalidate(other.orgId);
+      const reading = provider.ready(other.orgId);
+      // A turn of the loop later each time: at every moment of the reading (and after it), once.
+      for (let i = 0; i < k; i++) await new Promise((r) => setImmediate(r));
+      const type = k % 2 ? 'prohibited' : 'danger';
+      s.ctx.db.run('UPDATE airspace_zones SET type = ? WHERE id = ?', type, ids[k]);
+      const change = provider.changed(other.orgId, [ids[k]!]);
+      await Promise.all([reading, change]);
+      expect(provider.zones(other.orgId).find((z) => z.id === ids[k])!.type, `changed after ${k} turns`).toBe(type);
+    }
+  });
+
   it('the least recently used organisations’ zones are let go beyond the points kept – and read again when needed', async () => {
     const a = await signup(s.app, { name: 'Ann A' });
     const b = await signup(s.app, { name: 'Ben B' });
@@ -275,6 +375,41 @@ describe('zones at hand', () => {
     expect(provider.zonesIfReady(a.orgId)!.map((z) => z.name)).toEqual(['A1']);
     // One that is not at hand is still answered when asked at once.
     expect(provider.zones(b.orgId).map((z) => z.name)).toEqual(['B1']);
+  });
+
+  it('a check waiting for its turn keeps the zones it waited for – let go meanwhile, they are not read again at once', async () => {
+    const a = await signup(s.app, { name: 'Pia Pinned' });
+    const b = await signup(s.app, { name: 'Quin Queue' });
+    storeZones(a.orgId, [{ name: 'A wall', type: 'prohibited', polygon: ring(HOME, 300, 30) }]);
+    storeZones(b.orgId, [{ name: 'B1', polygon: ring(HOME, 100, 30) }]);
+    // Room for one organisation's zones at a time.
+    const provider = new OrgZoneProvider(s.ctx.db, 40);
+    const service = new AirspaceService([provider]);
+    const atOnce = vi.spyOn(provider, 'zones');
+    const cached = (orgId: string) => (provider as unknown as { cache: Map<string, unknown> }).cache.has(orgId);
+    const member = `user:${a.userId}`;
+    const window = { from: Date.now(), to: Date.now() + 3_600_000 };
+    const plan = { home: HOME, items: [{ id: 't', type: 'takeoff' as const, alt: 40 }, { id: 'w', type: 'waypoint' as const, ...destinationPoint(HOME, 0, 50), alt: 40 }], rallyPoints: [], geofence: null, defaultSpeed: 8, defaultAlt: 40 };
+    for (const which of ['volume', 'mission'] as const) {
+      // The member's computations under way: the check, its zones read, waits for one to end.
+      const held = await Promise.all(Array.from({ length: JOBS_PER_OWNER }, () => jobSlots.take(member)));
+      const check = workOwner.run(member, () =>
+        which === 'volume'
+          ? checkOrgVolumeAsync(s.ctx.db, service, a.orgId, { kind: 'point', point: HOME, radiusM: 50 }, 0, 100, window)
+          : checkMissionAirspaceAsync(s.ctx.db, service, a.orgId, plan as never).then((r) => r!.conflicts),
+      );
+      await waitFor(() => jobSlots.waitingOf(member) === 1);
+      expect(cached(a.orgId)).toBe(true);
+      // Meanwhile another organisation's zones are read: A's are let go.
+      await provider.ready(b.orgId);
+      expect(cached(a.orgId)).toBe(false);
+      for (const release of held) release();
+      const conflicts = await check;
+      expect(conflicts.map((c) => [c.name, c.severity]), which).toEqual([['A wall', 'blocking']]);
+      // Checked against the zones it had: none read at once.
+      expect(atOnce, which).not.toHaveBeenCalled();
+      await provider.ready(a.orgId);
+    }
   });
 
   it('the live monitor checks against what it has read; after a change it waits for it – never a stale answer', async () => {
@@ -335,6 +470,16 @@ describe('a start being checked', () => {
     expect((await again).delivered).toBe(true);
     expect((await speed).delivered).toBe(true);
     expect(received).toEqual(['mission_start', 'set_speed']);
+    await s.ctx.hub.sendCommand(owner.orgId, droneId, me, 'land');
+  }, 30_000);
+
+  it('eight commands at most wait for a start being checked – more are refused at once', async () => {
+    const me = { id: owner.userId, name: 'Zelda', role: 'owner' as const };
+    const start = s.ctx.hub.sendCommand(owner.orgId, droneId, me, 'mission_start');
+    const later = await Promise.all(Array.from({ length: 10 }, () => s.ctx.hub.sendCommand(owner.orgId, droneId, me, 'set_speed', { speed: 5 })));
+    expect(START_WAITING_MAX).toBe(8);
+    expect(later.filter((o) => o.result === 'rejected' && o.message === '8 commands wait for the airspace check of Swift\'s start – try again once it is answered')).toHaveLength(2);
+    await start;
     await s.ctx.hub.sendCommand(owner.orgId, droneId, me, 'land');
   }, 30_000);
 });

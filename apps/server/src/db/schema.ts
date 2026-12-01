@@ -665,4 +665,13 @@ CREATE INDEX authorizations_org_window ON authorizations(org_id, status, start_a
 CREATE INDEX authorizations_org_list ON authorizations(org_id, created_at, status, end_at, id);
 CREATE INDEX authorizations_public ON authorizations(status, is_public, start_at, end_at);
 `,
+  // 22: the points of an authorisation's volume (a corridor's line; a cylinder: 1), for the limit on
+  // what an organisation's open authorisations – requested or in effect – hold in all: counted in an
+  // index of its own, no corridor read.
+  `
+ALTER TABLE authorizations ADD COLUMN points INTEGER NOT NULL DEFAULT 1;
+UPDATE authorizations SET points = COALESCE(json_array_length(geometry, '$.line'), 1)
+ WHERE json_valid(geometry) AND json_extract(geometry, '$.kind') = 'corridor';
+CREATE INDEX authorizations_org_open ON authorizations(org_id, status, end_at, points);
+`,
 ];

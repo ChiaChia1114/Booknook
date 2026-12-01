@@ -14,6 +14,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
+import { HttpError } from './errors';
 
 /** Whose work runs: a member's (`user:…`), an address's (`ip:…`, not signed in) or the cloud's own. */
 export const workOwner = new AsyncLocalStorage<string>();
@@ -25,8 +26,10 @@ export const CLOUD_WORK = 'cloud';
  */
 export const AIRSPACE_WORK = 'airspace';
 export const MONITOR_WORK = 'monitor';
-/** The owner of a member's work. */
-export const userWork = (userId: string): string => `user:${userId}`;
+/** The owner of the checks a member's commands to drones need (kept apart from the member's requests). */
+export const commandWork = (userId: string): string => `cmd:${userId}`;
+/** Whether the owner's work is a request's (a member's, or an address's): what waits of it holds the request. */
+export const isRequestWork = (owner: string): boolean => owner.startsWith('user:') || owner.startsWith('ip:');
 
 export function ownerOfWork(): string {
   return workOwner.getStore() ?? CLOUD_WORK;
@@ -108,23 +111,54 @@ export class Turns {
 /** The turns of this process. */
 export const turns = new Turns();
 
-/** Long computations of one owner going on at once: more wait for one to end (memory stays bounded). */
+/** Long computations of one owner going on at once: more wait for one to end. */
 export const JOBS_PER_OWNER = 2;
+/**
+ * Long computations (or decisions) of one member – or address – waiting to begin, at most: more are
+ * refused (429). What waits holds its request (its content up to 1 MiB): it stays bounded.
+ */
+export const JOBS_WAITING_PER_MEMBER = 8;
+/** … and of all members and addresses together (503 beyond): bounded however many ask. */
+export const JOBS_WAITING_IN_ALL = 256;
 
-class JobSlots {
+const tooManyOfMember = () => new HttpError(429, 'too_many_requests', 'Your earlier requests are still being worked on – try again once they are done');
+const tooManyInAll = () => new HttpError(503, 'busy', 'The server is busy with other requests – try again shortly');
+
+export class JobSlots {
   private readonly busy = new Map<string, number>();
   private readonly waiting = new Map<string, (() => void)[]>();
+  /** Requests' computations waiting, all members together. */
+  private requestsWaiting = 0;
 
-  /** A slot of the owner's; the function returned gives it back (once). */
+  constructor(
+    private readonly perMember = JOBS_WAITING_PER_MEMBER,
+    private readonly inAll = JOBS_WAITING_IN_ALL,
+  ) {}
+
+  /** Computations of the owner waiting to begin. */
+  waitingOf(owner: string): number {
+    return this.waiting.get(owner)?.length ?? 0;
+  }
+
+  /**
+   * A slot of the owner's; the function returned gives it back (once). A member's (or address's)
+   * computation is refused when too many of theirs – or of everyone's – wait already; the cloud's
+   * own work always waits its turn.
+   */
   async take(owner: string): Promise<() => void> {
     const n = this.busy.get(owner) ?? 0;
     if (n < JOBS_PER_OWNER) this.busy.set(owner, n + 1);
-    else
+    else {
+      const request = isRequestWork(owner);
+      if (request && this.waitingOf(owner) >= this.perMember) throw tooManyOfMember();
+      if (request && this.requestsWaiting >= this.inAll) throw tooManyInAll();
+      if (request) this.requestsWaiting++;
       await new Promise<void>((resolve) => {
         const w = this.waiting.get(owner);
         if (w) w.push(resolve);
         else this.waiting.set(owner, [resolve]);
       });
+    }
     let given = false;
     return () => {
       if (given) return;
@@ -133,8 +167,10 @@ class JobSlots {
       const next = w?.shift();
       if (w && w.length === 0) this.waiting.delete(owner);
       // Handed on to the owner's next job, or freed.
-      if (next) next();
-      else {
+      if (next) {
+        if (isRequestWork(owner)) this.requestsWaiting--;
+        next();
+      } else {
         const m = (this.busy.get(owner) ?? 1) - 1;
         if (m > 0) this.busy.set(owner, m);
         else this.busy.delete(owner);
@@ -154,9 +190,24 @@ export class FairLock {
   private held = false;
   /** Owners in the order of their turns (the next first). */
   private readonly queues = new Map<string, (() => void)[]>();
+  /** Requests waiting, all members together. */
+  private requestsWaiting = 0;
 
-  /** Resolves with the function that gives the lock back (once) – the lock is held until then. */
+  constructor(
+    private readonly perMember = JOBS_WAITING_PER_MEMBER,
+    private readonly inAll = JOBS_WAITING_IN_ALL,
+  ) {}
+
+  /**
+   * Resolves with the function that gives the lock back (once) – the lock is held until then. A
+   * member's (or address's) request is refused when too many of theirs – or of everyone's – wait
+   * already (what waits holds its request); the cloud's own decisions always wait their turn.
+   */
   acquire(owner: string = ownerOfWork()): Promise<() => void> {
+    const request = isRequestWork(owner);
+    const free = !this.held && this.queues.size === 0;
+    if (!free && request && (this.queues.get(owner)?.length ?? 0) >= this.perMember) return Promise.reject(tooManyOfMember());
+    if (!free && request && this.requestsWaiting >= this.inAll) return Promise.reject(tooManyInAll());
     return new Promise((resolve) => {
       const grant = () => {
         this.held = true;
@@ -168,11 +219,16 @@ export class FairLock {
           this.next();
         });
       };
-      if (!this.held && this.queues.size === 0) grant();
+      if (free) grant();
       else {
+        if (request) this.requestsWaiting++;
+        const waiter = () => {
+          if (request) this.requestsWaiting--;
+          grant();
+        };
         const q = this.queues.get(owner);
-        if (q) q.push(grant);
-        else this.queues.set(owner, [grant]);
+        if (q) q.push(waiter);
+        else this.queues.set(owner, [waiter]);
       }
     });
   }

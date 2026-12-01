@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { randomBytes } from 'node:crypto';
 import { Type, type Static } from '@sinclair/typebox';
 import { Nullable } from '../lib/schema';
-import type { AirspaceCheckDto, AuthorizationDto, ZoneType } from '@athena-sky/shared';
+import type { AirspaceCheckDto, AuthGeometry, AuthorizationDto, ZoneType } from '@athena-sky/shared';
 import { ZONE_TYPES, isValidLatLon } from '@athena-sky/shared';
 import type { AppContext } from '../context';
 import { orgAccess, requireAuth } from '../auth/auth';
@@ -80,6 +80,16 @@ const reference = () => `ATH-${randomBytes(4).toString('hex').toUpperCase()}`;
 /** How far in the past an authorisation request may start (a form filled in a few minutes ago). */
 const AUTH_START_TOLERANCE_MS = 5 * 60_000;
 
+/**
+ * An organisation's open authorisations – requested or in effect, not yet ended – at most, and the
+ * points of their volumes in all (a corridor's line; a cylinder: 1): every check, the live monitor
+ * and the flights' compliance go through them.
+ */
+export const MAX_ORG_OPEN_AUTHORIZATIONS = 1000;
+export const MAX_ORG_AUTHORIZATION_POINTS = 200_000;
+/** Points of an authorisation's volume (see `MAX_ORG_AUTHORIZATION_POINTS`). */
+export const authPoints = (g: AuthGeometry): number => (g.kind === 'corridor' ? g.line.length : 1);
+
 /** A zone's active window must start before it ends (a zone that is never active is a mistake). */
 function checkWindow(from: string | null, to: string | null): void {
   if (from && to && Date.parse(from) >= Date.parse(to)) throw badRequest('activeTo must be after activeFrom');
@@ -111,8 +121,7 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
   app.get<{ Params: Static<typeof OrgParams> }>('/api/v2/organisations/:orgId/airspace/zones', { schema: { ...tag, summary: 'Airspace zones and ground hazards', params: OrgParams } }, async (req) => {
     const a = orgAccess(db, req, req.params.orgId);
     // Read a slice at a time if they are not at hand (and written in parts: see json-parts.ts).
-    await ctx.airspace.ready(a.orgId);
-    return ctx.airspace.zones(a.orgId);
+    return ctx.airspace.zonesReady(a.orgId);
   });
 
   app.get('/api/v2/airspace/providers', { schema: { ...tag, summary: 'Airspace data providers (built-in zones and external feeds) and their status' } }, async (req) => {
@@ -345,6 +354,21 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       const release = await decisions.acquire();
       let dto: AuthorizationDto;
       try {
+        // Room for it among the organisation's open authorisations (counted in their index).
+        const open = db.get<{ n: number; points: number }>(
+          `SELECT COUNT(*) AS n, COALESCE(SUM(points), 0) AS points FROM authorizations WHERE org_id = ? AND status IN ('pending', 'approved') AND end_at > ?`,
+          a.orgId,
+          nowIso(),
+        )!;
+        if (open.n >= MAX_ORG_OPEN_AUTHORIZATIONS) {
+          throw conflict(`An organisation can have at most ${MAX_ORG_OPEN_AUTHORIZATIONS} authorisations requested or in effect (this one has ${open.n}) – cancel some first, or wait until some end`);
+        }
+        const points = authPoints(geometry);
+        if (open.points + points > MAX_ORG_AUTHORIZATION_POINTS) {
+          throw conflict(
+            `The volumes of an organisation's authorisations requested or in effect can have at most ${MAX_ORG_AUTHORIZATION_POINTS} points in all (this one's have ${open.points}, ${points} more were asked for) – cancel some first, or wait until some end`,
+          );
+        }
         const conflicts = await checkOrgVolumeAsync(db, ctx.airspace, a.orgId, authShape(geometry), 0, b.maxAltM, { from: start.getTime(), to: end.getTime() }, { droneId: b.droneId ?? null });
         dto = db.tx(() => {
           const verdict = verdictOf(conflicts);
@@ -360,8 +384,8 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
           const toAuthority = authority !== null && status === 'pending';
           db.run(
             `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, drone_id, mission_id, requested_by,
-                                         conflicts, decision_reason, decided_at, is_public, created_at, approved_at, authority, authority_id, authority_state)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                         conflicts, decision_reason, decided_at, is_public, created_at, approved_at, authority, authority_id, authority_state, points)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             id,
             a.orgId,
             ref,
@@ -382,6 +406,7 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
             toAuthority ? authority : null,
             toAuthority ? authorityId : null,
             toAuthority ? 'submitting' : null,
+            points,
           );
           const row = db.get<any>(`${AUTH_SELECT} WHERE a.id = ?`, id);
           return authorizationDto(row, ctx.authority.decides(row));

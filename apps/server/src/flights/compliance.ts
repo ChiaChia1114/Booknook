@@ -6,7 +6,7 @@
 import type { AirspaceZoneDto, AuthGeometry, ComplianceDto, ComplianceViolation, FlightSampleDto, Geofence } from '@athena-sky/shared';
 import { bboxOf, haversineDistance, pointShapeDistance, shapeNearBox } from '@athena-sky/shared';
 import { authShape } from '../airspace/geometry';
-import { boxesOverlap, grow, zoneActiveIn, zoneDistance, zoneInfo } from '../airspace/zone-index';
+import { boxesOverlap, grow, shapeBox, zoneActiveIn, zoneDistance, zoneInfo } from '../airspace/zone-index';
 import { runAtOnce, runSliced, SLICE_MS, type Steps } from '../lib/slice';
 
 export interface ComplianceInput {
@@ -50,6 +50,12 @@ const BRIDGED_SPEED_MAX_MS = 100;
 type TrackPoint = { t: number; lat: number; lon: number; altRel: number };
 
 /**
+ * A test of a point of the track: its answer, or the steps that work it out (a point held against
+ * many authorisations is, in turns – see `WORK_PER_STEP`).
+ */
+type PointTest = (p: TrackPoint) => boolean | Steps<boolean>;
+
+/**
  * The first point of the checked track that passes `test`, yielding now and then (every `STEP`
  * points tested). The checked track is every point flown and, between samples recorded close
  * together (at most a second apart, and no further than a drone flies in that time), points every
@@ -57,8 +63,14 @@ type TrackPoint = { t: number; lat: number; lon: number; altRel: number };
  * is caught too. Longer gaps (link loss, a landing) and jumps are not bridged. The points between
  * samples are made as they are tested, never kept: a long log is checked in little memory.
  */
-function* findOnTrack(flown: readonly TrackPoint[], test: (p: TrackPoint) => boolean): Steps<TrackPoint | undefined> {
+function* findOnTrack(flown: readonly TrackPoint[], test: PointTest, work?: Work): Steps<TrackPoint | undefined> {
   let tested = 0;
+  // A look at the time every few points – sooner when they cost much (see `Work`).
+  const pause = () => {
+    if (++tested % STEP !== 0 && !(work && work.done >= WORK_PER_STEP)) return false;
+    if (work) work.done = 0;
+    return true;
+  };
   for (let i = 0; i < flown.length; i++) {
     const s = flown[i]!;
     const p = i > 0 ? flown[i - 1]! : null;
@@ -68,15 +80,17 @@ function* findOnTrack(flown: readonly TrackPoint[], test: (p: TrackPoint) => boo
       if (d <= (BRIDGED_SPEED_MAX_MS * dt) / 1000) {
         const n = Math.min(100, Math.floor(d / CHECK_STEP_M));
         for (let k = 1; k < n; k++) {
-          if (++tested % STEP === 0) yield;
+          if (pause()) yield;
           const f = k / n;
           const q = { t: p.t + dt * f, lat: p.lat + (s.lat - p.lat) * f, lon: p.lon + (s.lon - p.lon) * f, altRel: p.altRel + (s.altRel - p.altRel) * f };
-          if (test(q)) return q;
+          const r = test(q);
+          if (r === true || (r !== false && (yield* r))) return q;
         }
       }
     }
-    if (++tested % STEP === 0) yield;
-    if (test(s)) return s;
+    if (pause()) yield;
+    const r = test(s);
+    if (r === true || (r !== false && (yield* r))) return s;
   }
   return undefined;
 }
@@ -86,6 +100,29 @@ function* findOnTrack(flown: readonly TrackPoint[], test: (p: TrackPoint) => boo
  * `runSliced`), whatever a point costs (many large authorised corridors near the track).
  */
 const STEP = 16;
+/**
+ * Authorisations held against points between two looks at the time used, at most: a point held
+ * against more than `MANY_AT_ONCE` is, in turns of this many; against fewer, at once (the next look
+ * then comes as soon as the budget is used up – so a step holds at most `WORK_PER_STEP +
+ * MANY_AT_ONCE`, however many authorisations an organisation has).
+ */
+export const WORK_PER_STEP = 2048;
+export const MANY_AT_ONCE = 256;
+/** Work done since the last look at the time (authorisations held against points). */
+interface Work {
+  done: number;
+}
+/** The answer of a test made in turns, negated. */
+const not = (r: boolean | Steps<boolean>): boolean | Steps<boolean> => (typeof r === 'boolean' ? !r : negated(r));
+function* negated(steps: Steps<boolean>): Steps<boolean> {
+  return !(yield* steps);
+}
+/** At most this many references are named in a message (and how many more there are). */
+const REFS_NAMED = 5;
+/** Cells of the index of authorisations (degrees); one covering more cells than this is held against every point. */
+const AUTH_CELL_DEG = 0.01;
+const AUTH_CELLS_MAX = 64;
+const cellOf = (lat: number, lon: number) => Math.floor(lat / AUTH_CELL_DEG) * 40_000 + Math.floor(lon / AUTH_CELL_DEG);
 
 /** Runs the compliance check at once (tests, small inputs). */
 export function checkCompliance(input: ComplianceInput): ComplianceDto {
@@ -101,8 +138,8 @@ export function checkComplianceAsync(input: ComplianceInput, sliceMs = SLICE_MS)
   return runSliced(complianceSteps(input), sliceMs);
 }
 
-/** The compliance check; yields now and then (every `STEP` points tested). */
-function* complianceSteps(input: ComplianceInput): Steps<ComplianceDto> {
+/** The compliance check; yields now and then (every `STEP` points tested, sooner when they cost much). */
+export function* complianceSteps(input: ComplianceInput): Steps<ComplianceDto> {
   const violations: ComplianceViolation[] = [];
   const flown: TrackPoint[] = [];
   let maxAlt = -Infinity;
@@ -137,28 +174,82 @@ function* complianceSteps(input: ComplianceInput): Steps<ComplianceDto> {
     violations.push({ type: 'altitude', message: `Maximum altitude ${maxAlt.toFixed(0)} m above take-off exceeded the ${input.maxAltitudeM} m limit` });
   }
 
+  const work: Work = { done: 0 };
   const auths: { a: ComplianceInput['authorizations'][number]; distance: (p: TrackPoint) => number }[] = [];
+  // Indexed by the cells of their boxes: a point is held against the authorisations whose box
+  // reaches its cell (and the few very large ones), not against all of them.
+  const cells = new Map<number, (typeof auths)[number][]>();
+  const wide: (typeof auths)[number][] = [];
   for (const a of input.authorizations) {
-    auths.push({ a, distance: pointShapeDistance(authShape(a.geometry), AUTH_TOLERANCE_M) });
+    const shape = authShape(a.geometry);
+    const x = { a, distance: pointShapeDistance(shape, AUTH_TOLERANCE_M) };
+    auths.push(x);
+    const b = grow(shapeBox(shape), AUTH_TOLERANCE_M + 1);
+    const lat0 = Math.floor(b.minLat / AUTH_CELL_DEG);
+    const lat1 = Math.floor(b.maxLat / AUTH_CELL_DEG);
+    const lon0 = Math.floor(b.minLon / AUTH_CELL_DEG);
+    const lon1 = Math.floor(b.maxLon / AUTH_CELL_DEG);
+    if (Math.max(Math.abs(b.minLon), Math.abs(b.maxLon)) > 179 || (lat1 - lat0 + 1) * (lon1 - lon0 + 1) > AUTH_CELLS_MAX) wide.push(x);
+    else {
+      for (let i = lat0; i <= lat1; i++) {
+        for (let j = lon0; j <= lon1; j++) {
+          const key = i * 40_000 + j;
+          const list = cells.get(key);
+          if (list) list.push(x);
+          else cells.set(key, [x]);
+        }
+      }
+    }
     yield;
   }
   type Auth = (typeof auths)[number];
+  const none: Auth[] = [];
   const valid = ({ a }: Auth, t: number) => (a.startAt === undefined || t >= a.startAt) && (a.endAt === undefined || t <= a.endAt);
   const inside = ({ a, distance }: Auth, s: TrackPoint) => s.altRel <= a.maxAltM + 5 && distance(s) <= AUTH_TOLERANCE_M;
+  const covers = (list: readonly Auth[], s: TrackPoint) => {
+    for (const x of list) if (valid(x, s.t) && inside(x, s)) return true;
+    return false;
+  };
+  function* coversSteps(lists: readonly (readonly Auth[])[], s: TrackPoint): Steps<boolean> {
+    for (const list of lists) {
+      for (const x of list) {
+        if (++work.done >= WORK_PER_STEP) {
+          work.done = 0;
+          yield;
+        }
+        if (valid(x, s.t) && inside(x, s)) return true;
+      }
+    }
+    return false;
+  }
   /** An authorisation valid at the time covers the point (controlled airspace and danger areas are then allowed). */
-  const authorized = (s: TrackPoint) => auths.some((x) => valid(x, s.t) && inside(x, s));
+  const authorized = (s: TrackPoint): boolean | Steps<boolean> => {
+    const here = cells.get(cellOf(s.lat, s.lon)) ?? none;
+    if (here.length + wide.length > MANY_AT_ONCE) return coversSteps([here, wide], s);
+    work.done += here.length + wide.length;
+    return covers(here, s) || covers(wide, s);
+  };
   // The volumes the flight was operated under: the authorisations requested for its mission and
   // those it took off in – of its drone or organisation-wide alike – while they were in effect.
   // An authorisation elsewhere, or not yet (or no longer) in effect, says nothing about this
   // flight: where else it may fly is up to the airspace zones.
-  const bound = auths.filter(
-    (x) => (x.a.missionId && x.a.missionId === input.missionId && (x.a.startAt ?? -Infinity) <= to && (x.a.endAt ?? Infinity) >= from) || (valid(x, flown[0]!.t) && inside(x, flown[0]!)),
-  );
+  const bound: Auth[] = [];
+  for (const x of auths) {
+    if (work.done >= WORK_PER_STEP) {
+      work.done = 0;
+      yield;
+    }
+    // Its time held against the flight's, and it against the first point: two at most.
+    work.done += 2;
+    if ((x.a.missionId && x.a.missionId === input.missionId && (x.a.startAt ?? -Infinity) <= to && (x.a.endAt ?? Infinity) >= from) || (valid(x, flown[0]!.t) && inside(x, flown[0]!))) bound.push(x);
+  }
 
   // The live monitor's rules, for every point flown: prohibited / restricted / temporary areas
   // are never to be entered; controlled airspace and danger areas only where an approved
   // authorisation covers the drone at that moment.
+  let passed = 0;
   for (const z of input.zones) {
+    if (++passed % 64 === 0) yield;
     if (z.type.startsWith('hazard_')) continue;
     // Prepared once per zone (box, shape index), kept while the zone list is cached.
     const info = zoneInfo(z);
@@ -167,7 +258,14 @@ function* complianceSteps(input: ComplianceInput): Steps<ComplianceDto> {
     const activeTo = info.to;
     const distance = zoneDistance(z, 0);
     const needsAuthorisation = z.type === 'controlled' || z.type === 'danger';
-    const offending = yield* findOnTrack(flown, (s) => s.t >= activeFrom && s.t <= activeTo && s.altRel >= z.floorM && s.altRel <= z.ceilingM && distance(s) <= 0 && !(needsAuthorisation && authorized(s)));
+    const offending = yield* findOnTrack(
+      flown,
+      (s) => {
+        if (!(s.t >= activeFrom && s.t <= activeTo && s.altRel >= z.floorM && s.altRel <= z.ceilingM && distance(s) <= 0)) return false;
+        return needsAuthorisation ? not(authorized(s)) : true;
+      },
+      work,
+    );
     if (!offending) continue;
     violations.push({
       type: 'zone',
@@ -179,25 +277,55 @@ function* complianceSteps(input: ComplianceInput): Steps<ComplianceDto> {
   }
 
   if (bound.length > 0) {
-    const refs = bound.map((x) => x.a.reference).join(', ');
-    // A point is held to the volumes in effect at its time.
-    const out = (s: TrackPoint) => {
-      const current = bound.filter((x) => valid(x, s.t));
-      return current.length > 0 && !current.some((x) => inside(x, s));
+    const refs =
+      bound
+        .slice(0, REFS_NAMED)
+        .map((x) => x.a.reference)
+        .join(', ') + (bound.length > REFS_NAMED ? ` and ${bound.length - REFS_NAMED} more` : '');
+    // A point is held to the volumes in effect at its time: outside if some are and it is in none of them.
+    const outOf = (s: TrackPoint, x: Auth, seen: boolean): boolean | undefined => (valid(x, s.t) ? (inside(x, s) ? undefined : true) : seen);
+    function* outSteps(s: TrackPoint): Steps<boolean> {
+      let seen = false;
+      for (const x of bound) {
+        if (++work.done >= WORK_PER_STEP) {
+          work.done = 0;
+          yield;
+        }
+        const r = outOf(s, x, seen);
+        if (r === undefined) return false;
+        seen = r;
+      }
+      return seen;
+    }
+    const out = (s: TrackPoint): boolean | Steps<boolean> => {
+      if (bound.length > MANY_AT_ONCE) return outSteps(s);
+      work.done += bound.length;
+      let seen = false;
+      for (const x of bound) {
+        const r = outOf(s, x, seen);
+        if (r === undefined) return false;
+        seen = r;
+      }
+      return seen;
     };
     let outside = 0;
     for (let i = 0; i < flown.length; i++) {
-      if (i % STEP === STEP - 1) yield;
-      if (out(flown[i]!)) outside++;
+      if (i % STEP === STEP - 1 || work.done >= WORK_PER_STEP) {
+        work.done = 0;
+        yield;
+      }
+      const r = out(flown[i]!);
+      if (r === true || (r !== false && (yield* r))) outside++;
     }
     if (outside > 0) {
       violations.push({ type: 'authorization', message: `${outside} track point(s) outside the authorised volume (${refs})` });
-    } else if (yield* findOnTrack(flown, out)) {
+    } else if (yield* findOnTrack(flown, out, work)) {
       violations.push({ type: 'authorization', message: `The track left the authorised volume (${refs}) between two recorded points` });
     }
   }
 
   for (const r of input.reservations ?? []) {
+    yield;
     const shape = authShape(r.geometry);
     if (!shapeNearBox(shape, box)) continue;
     const distance = pointShapeDistance(shape, 0);

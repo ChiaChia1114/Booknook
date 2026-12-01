@@ -101,26 +101,35 @@ export async function sendJsonInParts(reply: FastifyReply, value: unknown): Prom
  * (read without their large columns; fewer than `pageSize` – or none – at the end), `row(key)`
  * the row's JSON (null: gone meanwhile). Written as it goes, each part in a turn of the owner's
  * own (see turns.ts) and only as fast as the answer is taken: many large rows never hold up the
- * server. `before` / `after` wrap the array (an object around it).
+ * server. A turn begins no row it would likely end beyond `SLICE_MS` (by what the latest rows
+ * took): a long row (a mission's plan) is a turn of its own, not one more at the end of a turn.
+ * `before` / `after` wrap the array (an object around it).
  */
 export function rowsInParts<K>(owner: string, keys: (after: K | null) => K[], row: (key: K) => string | null, pageSize: number, wrap: { before: string; after: string } = { before: '[', after: ']' }): Readable {
   async function* body(): AsyncGenerator<string> {
     yield wrap.before;
     let first = true;
     let last: K | null = null;
+    /** About what a row takes (ms): the latest rows', the longer ones weighing more. */
+    let rowMs = 0;
     for (;;) {
       await turns.next(owner);
       const page = keys(last);
       let start = performance.now();
+      let rows = 0;
       let text = '';
       for (const key of page) {
-        if (performance.now() - start >= SLICE_MS) {
+        if (rows > 0 && performance.now() - start + rowMs >= SLICE_MS) {
           if (text) yield text;
           text = '';
           await turns.next(owner);
           start = performance.now();
+          rows = 0;
         }
+        const began = performance.now();
         const json = row(key);
+        rowMs = Math.max(performance.now() - began, rowMs * 0.75);
+        rows++;
         if (json === null) continue;
         text += (first ? '' : ',') + json;
         first = false;

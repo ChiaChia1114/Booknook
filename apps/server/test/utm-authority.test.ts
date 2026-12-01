@@ -445,10 +445,16 @@ describe('withdrawing plans whose answer never came', () => {
     const server = await startServer({ authority: counted.authority, authorityPollMs: 3_600_000 });
     try {
       const me = await signup(server.app);
-      const call = api(server.app, me);
+      // Two members: one member's requests wait for the decisions before them up to eight at a time.
+      const other = await signup(server.app);
       const posts = () => slow.calls.filter((c) => c.method === 'POST').length;
       // Twelve requests at once, each submitted (no answer in time) while a poll comes by.
-      const created = Promise.all(Array.from({ length: 12 }, (_, i) => call('POST', `/api/v2/organisations/${me.orgId}/airspace/authorizations`, windowBody(destinationPoint(HOME, i * 30, 2000)))));
+      const created = Promise.all(
+        Array.from({ length: 12 }, (_, i) => {
+          const who = i % 2 ? other : me;
+          return api(server.app, who)('POST', `/api/v2/organisations/${who.orgId}/airspace/authorizations`, windowBody(destinationPoint(HOME, i * 30, 2000)));
+        }),
+      );
       await sleep(30);
       await server.ctx.authority.poll();
       for (const r of await created) expect(r.json().authorityError).toMatch(/no answer in time/);
@@ -804,8 +810,9 @@ describe('upgrades and address changes', () => {
       first.ctx.db.run("UPDATE authorizations SET status = 'cancelled', authority_state = 'closed', authority_error = 'unreachable (fetch failed)' WHERE id = ?", stale.id);
       first.ctx.db.run("UPDATE authorizations SET status = 'cancelled', authority_state = 'closed', authority_error = 'Could not withdraw the flight plan: unreachable (fetch failed)' WHERE id = ?", givenUp.id);
       first.ctx.db.run("UPDATE authorizations SET authority_error = 'unreachable (fetch failed)' WHERE id = ?", open.id);
-      // Migration 21 runs again too: as before it, without its indexes.
-      for (const index of ['missions_org_updated', 'authorizations_org_window', 'authorizations_org_list', 'authorizations_public']) first.ctx.db.run(`DROP INDEX ${index}`);
+      // Migrations 21 and 22 run again too: as before them, without their indexes and column.
+      for (const index of ['missions_org_updated', 'authorizations_org_window', 'authorizations_org_list', 'authorizations_public', 'authorizations_org_open']) first.ctx.db.run(`DROP INDEX ${index}`);
+      first.ctx.db.run('ALTER TABLE authorizations DROP COLUMN points');
       first.ctx.db.run('UPDATE schema_version SET version = 19');
       await first.close();
       const second = await startServer({ dataDir, config, authorityPollMs: 3_600_000 });

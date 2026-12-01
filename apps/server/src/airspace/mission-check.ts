@@ -1,4 +1,4 @@
-import type { AirspaceCheckDto, ConflictDto, MissionPlan, Role } from '@athena-sky/shared';
+import type { AirspaceCheckDto, AirspaceZoneDto, ConflictDto, MissionPlan, Role } from '@athena-sky/shared';
 import { can, maxOf, missionPath, missionStats, type Shape } from '@athena-sky/shared';
 import type { Db } from '../db/database';
 import { audit } from '../lib/audit';
@@ -16,6 +16,8 @@ export interface MissionCheckOptions {
   endAt?: Date;
   /** Half-width of the flight corridor around the path (m). */
   bufferM?: number;
+  /** The organisation's zones, read before (see `AirspaceService.zonesReady`). */
+  zonesAtHand?: AirspaceZoneDto[];
 }
 
 /**
@@ -33,7 +35,7 @@ export function* checkOrgVolumeSteps(
   floorM: number,
   ceilingM: number,
   window: { from: number; to: number },
-  opts: { droneId?: string | null; excludeReservationId?: string; zones?: boolean } = {},
+  opts: { droneId?: string | null; excludeReservationId?: string; zones?: boolean; zonesAtHand?: AirspaceZoneDto[] } = {},
 ): Steps<ConflictDto[]> {
   // Only reservations reaching into the volume's box can overlap it.
   const reservations = yield* activeReservationsSteps(db, new Date(window.from).toISOString(), new Date(window.to).toISOString(), opts.excludeReservationId, grow(shapeBox(shape), 1));
@@ -42,7 +44,7 @@ export function* checkOrgVolumeSteps(
     floorM,
     ceilingM,
     window,
-    opts.zones === false ? [] : airspace.zones(orgId),
+    opts.zones === false ? [] : (opts.zonesAtHand ?? airspace.zones(orgId)),
     reservations.filter((r) => r.orgId !== orgId),
   );
   const droneId = opts.droneId ?? null;
@@ -69,11 +71,13 @@ export function checkOrgVolume(...args: Parameters<typeof checkOrgVolumeSteps>):
 
 /**
  * `checkOrgVolumeSteps` a slice at a time, the organisation's zones read first (in slices too, see
- * `AirspaceService.ready`): a long corridor among many large zones never holds the event loop.
+ * `AirspaceService.zonesReady`) and kept for the check – however long it waits for its turn, they
+ * are never read again at once: a long corridor among many large zones never holds the event loop.
  */
 export async function checkOrgVolumeAsync(...args: Parameters<typeof checkOrgVolumeSteps>): Promise<ConflictDto[]> {
-  await args[1].ready(args[2]);
-  return runSliced(checkOrgVolumeSteps(...args));
+  const [db, airspace, orgId, shape, floorM, ceilingM, window, opts = {}] = args;
+  const zonesAtHand = opts.zones === false ? [] : await airspace.zonesReady(orgId);
+  return runSliced(checkOrgVolumeSteps(db, airspace, orgId, shape, floorM, ceilingM, window, { ...opts, zonesAtHand }));
 }
 
 /**
@@ -86,7 +90,7 @@ export function* checkMissionAirspaceSteps(db: Db, airspace: AirspaceService, or
   if (path.length < 2) return null;
   const start = opts.startAt ?? new Date();
   const end = opts.endAt ?? new Date(start.getTime() + Math.max(600, missionStats(plan).estimatedTimeS * 1.5) * 1000);
-  const conflicts = yield* checkOrgVolumeSteps(db, airspace, orgId, { kind: 'line', line: path, radiusM: opts.bufferM ?? 30 }, 0, maxOf(path.map((p) => p.alt)), { from: start.getTime(), to: end.getTime() }, { droneId: opts.droneId ?? null });
+  const conflicts = yield* checkOrgVolumeSteps(db, airspace, orgId, { kind: 'line', line: path, radiusM: opts.bufferM ?? 30 }, 0, maxOf(path.map((p) => p.alt)), { from: start.getTime(), to: end.getTime() }, { droneId: opts.droneId ?? null, zonesAtHand: opts.zonesAtHand });
   return { conflicts, verdict: verdictOf(conflicts) };
 }
 
@@ -95,10 +99,11 @@ export function checkMissionAirspace(...args: Parameters<typeof checkMissionAirs
   return runAtOnce(checkMissionAirspaceSteps(...args));
 }
 
-/** `checkMissionAirspaceSteps` a slice at a time (see `checkOrgVolumeAsync`). */
+/** `checkMissionAirspaceSteps` a slice at a time, with the zones read before (see `checkOrgVolumeAsync`). */
 export async function checkMissionAirspaceAsync(...args: Parameters<typeof checkMissionAirspaceSteps>): Promise<AirspaceCheckDto | null> {
-  await args[1].ready(args[2]);
-  return runSliced(checkMissionAirspaceSteps(...args));
+  const [db, airspace, orgId, plan, opts = {}] = args;
+  const zonesAtHand = await airspace.zonesReady(orgId);
+  return runSliced(checkMissionAirspaceSteps(db, airspace, orgId, plan, { ...opts, zonesAtHand }));
 }
 
 export const blockingMessages = (conflicts: ConflictDto[]) => conflicts.filter((c) => c.severity === 'blocking').map((c) => c.message);

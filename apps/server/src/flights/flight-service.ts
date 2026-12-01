@@ -2,15 +2,18 @@ import type {
   AirspaceZoneDto,
   AlertDto,
   AuthGeometry,
+  BBox,
   FlightAnalysisDto,
   FlightDto,
   FlightEventDto,
   FlightSampleDto,
   MissionPlan,
 } from '@athena-sky/shared';
-import type { Db } from '../db/database';
+import type { Db, SqlValue } from '../db/database';
 import { parseJson } from '../db/database';
 import { listZones } from '../airspace/airspace-service';
+import { authShape } from '../airspace/geometry';
+import { boxesOverlap, grow, shapeBox } from '../airspace/zone-index';
 import { getOrgSettings } from '../orgs/org-service';
 import { MAX_ANALYSIS_SAMPLES, analyzeFlight } from './analysis';
 import { flownFrom, missionPath, normalizePlan, routeDeviationSteps, type AnalysisFinding } from '@athena-sky/shared';
@@ -420,7 +423,7 @@ export function effectiveEnd(endAt: string, cancelledAt: string | null): number 
 
 /** Runs the compliance check and stores it on the flight (at once: tests, small flights). */
 export function runCompliance(db: Db, flightId: string, zonesFor: (orgId: string) => AirspaceZoneDto[] = (orgId) => listZones(db, orgId)) {
-  const input = complianceInput(db, flightId, zonesFor, loadSamples(db, flightId));
+  const input = runAtOnce(complianceInputSteps(db, flightId, zonesFor, loadSamples(db, flightId)));
   if (!input) return null;
   const result = checkCompliance(input);
   db.run('UPDATE flights SET compliance = ? WHERE id = ?', JSON.stringify(result), flightId);
@@ -438,58 +441,109 @@ export async function runComplianceAsync(
   track?: readonly TrackSample[],
 ) {
   track ??= await loadTrackAsync(db, flightId);
-  const input = complianceInput(db, flightId, zonesFor, track);
+  const input = await runSliced(complianceInputSteps(db, flightId, zonesFor, track));
   if (!input) return null;
   const result = await checkComplianceAsync(input);
   if (db.get('SELECT 1 FROM flights WHERE id = ?', flightId)) db.run('UPDATE flights SET compliance = ? WHERE id = ?', JSON.stringify(result), flightId);
   return result;
 }
 
-function complianceInput(db: Db, flightId: string, zonesFor: (orgId: string) => AirspaceZoneDto[], samples: readonly TrackSample[]): ComplianceInput | null {
+/** Authorisations read for a flight's compliance: keys a page at a time (see `complianceInputSteps`). */
+const COMPLIANCE_PAGE = 256;
+/** Other operators' reservations further than this from every sample are not read (m). */
+const RESERVATION_NEAR_M = 100;
+
+/**
+ * What the compliance check of a flight needs, read a little at a time: the authorisations in
+ * effect at some time of the flight – their keys a page at a time in the order of the window index,
+ * each row then read by itself (its corridor with it) – so that however many there are, and however
+ * long their corridors, the event loop is never held long. Of other operators' reservations only
+ * those near the flight are kept.
+ */
+function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: string) => AirspaceZoneDto[], samples: readonly TrackSample[]): Steps<ComplianceInput | null> {
   const f = db.get<{ org_id: string; drone_id: string; mission_id: string | null; mission_plan: string | null; started_at: string; ended_at: string | null; geofence: string | null }>(
     'SELECT org_id, drone_id, mission_id, mission_plan, started_at, ended_at, geofence FROM flights WHERE id = ?',
     flightId,
   );
   if (!f) return null;
   const end = f.ended_at ?? nowIso();
-  const auths = db
-    .all<{ reference: string; geometry: string; max_alt_m: number; drone_id: string | null; mission_id: string | null; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null }>(
-      // The flight's own drone, or an organisation-wide authorisation (no drone) – as the live UTM
-      // monitor; every one that was in effect during the flight, cancelled since or not.
-      'SELECT reference, geometry, max_alt_m, drone_id, mission_id, start_at, end_at, approved_at, cancelled_at FROM authorizations WHERE org_id = ? AND (drone_id = ? OR drone_id IS NULL) AND approved_at IS NOT NULL AND start_at <= ? AND end_at >= ?',
-      f.org_id,
-      f.drone_id,
-      end,
-      f.started_at,
-    )
-    .map((a) => ({
-      reference: a.reference,
-      geometry: parseJson(a.geometry, null as any),
-      maxAltM: a.max_alt_m,
-      scope: a.drone_id ? ('drone' as const) : ('org' as const),
-      missionId: a.mission_id,
-      startAt: effectiveStart(a.start_at, a.approved_at),
-      endAt: effectiveEnd(a.end_at, a.cancelled_at),
-    }))
-    .filter((a) => a.geometry && a.startAt <= a.endAt);
-  // Airspace other operators had reserved during the flight (named only when public).
-  const reservations = db
-    .all<{ reference: string; geometry: string; max_alt_m: number; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null; is_public: number; org_name: string }>(
-      `SELECT a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.approved_at, a.cancelled_at, a.is_public, o.name AS org_name
-         FROM authorizations a JOIN organisations o ON o.id = a.org_id
-        WHERE a.org_id != ? AND a.approved_at IS NOT NULL AND a.start_at <= ? AND a.end_at >= ?`,
-      f.org_id,
-      end,
-      f.started_at,
-    )
-    .map((r) => ({
-      label: r.is_public === 1 ? `${r.org_name} (${r.reference})` : 'another operator',
-      geometry: parseJson<AuthGeometry | null>(r.geometry, null),
-      maxAltM: r.max_alt_m,
-      startAt: effectiveStart(r.start_at, r.approved_at),
-      endAt: effectiveEnd(r.end_at, r.cancelled_at),
-    }))
-    .filter((r): r is typeof r & { geometry: AuthGeometry } => !!r.geometry && r.startAt <= r.endAt);
+  /** Rows (by rowid) in effect at some time of the flight that `where` selects, approved then (cancelled since or not). */
+  function* inEffect(where: string, args: SqlValue[], read: (rid: number) => void): Steps<void> {
+    // An approval is kept when the authorisation is cancelled (or withdrawn) later.
+    for (const status of ['approved', 'cancelled']) {
+      let after: [string, string, number] = ['', '', -1];
+      for (;;) {
+        const page = db.all<{ rid: number; start_at: string; end_at: string }>(
+          `SELECT rowid AS rid, start_at, end_at FROM authorizations
+            WHERE ${where} AND status = ? AND start_at <= ? AND end_at >= ? AND (start_at, end_at, rowid) > (?, ?, ?)
+            ORDER BY start_at, end_at, rowid LIMIT ${COMPLIANCE_PAGE}`,
+          ...args,
+          status,
+          end,
+          f!.started_at,
+          ...after,
+        );
+        for (const r of page) {
+          after = [r.start_at, r.end_at, r.rid];
+          read(r.rid);
+          yield;
+        }
+        if (page.length < COMPLIANCE_PAGE) break;
+        yield;
+      }
+    }
+  }
+  // The flight's own drone, or an organisation-wide authorisation (no drone) – as the live UTM
+  // monitor; every one that was in effect during the flight, cancelled since or not.
+  const auths: ComplianceInput['authorizations'] = [];
+  yield* inEffect('org_id = ?', [f.org_id], (rid) => {
+    const a = db.get<{ reference: string; geometry: string; max_alt_m: number; drone_id: string | null; mission_id: string | null; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null }>(
+      'SELECT reference, geometry, max_alt_m, drone_id, mission_id, start_at, end_at, approved_at, cancelled_at FROM authorizations WHERE rowid = ?',
+      rid,
+    );
+    if (!a || !a.approved_at || (a.drone_id !== null && a.drone_id !== f.drone_id)) return;
+    const geometry = parseJson<AuthGeometry | null>(a.geometry, null);
+    const startAt = effectiveStart(a.start_at, a.approved_at);
+    const endAt = effectiveEnd(a.end_at, a.cancelled_at);
+    if (!geometry || startAt > endAt) return;
+    auths.push({ reference: a.reference, geometry, maxAltM: a.max_alt_m, scope: a.drone_id ? 'drone' : 'org', missionId: a.mission_id, startAt, endAt });
+  });
+  // Airspace other operators had reserved during the flight (named only when public) – near it.
+  let box: BBox | null = null;
+  for (let i = 0; i < samples.length; i++) {
+    if ((i & 8191) === 8191) yield;
+    const p = samples[i]!;
+    if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon)) continue;
+    if (!box) box = { minLat: p.lat, maxLat: p.lat, minLon: p.lon, maxLon: p.lon };
+    else {
+      if (p.lat < box.minLat) box.minLat = p.lat;
+      if (p.lat > box.maxLat) box.maxLat = p.lat;
+      if (p.lon < box.minLon) box.minLon = p.lon;
+      if (p.lon > box.maxLon) box.maxLon = p.lon;
+    }
+  }
+  const near = box ? grow(box, RESERVATION_NEAR_M) : null;
+  const operators = new Map<string, string>();
+  const reservations: NonNullable<ComplianceInput['reservations']> = [];
+  if (near) {
+    yield* inEffect('org_id != ?', [f.org_id], (rid) => {
+      const r = db.get<{ org_id: string; reference: string; geometry: string; max_alt_m: number; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null; is_public: number }>(
+        'SELECT org_id, reference, geometry, max_alt_m, start_at, end_at, approved_at, cancelled_at, is_public FROM authorizations WHERE rowid = ?',
+        rid,
+      );
+      if (!r || !r.approved_at) return;
+      const geometry = parseJson<AuthGeometry | null>(r.geometry, null);
+      const startAt = effectiveStart(r.start_at, r.approved_at);
+      const endAt = effectiveEnd(r.end_at, r.cancelled_at);
+      if (!geometry || startAt > endAt || !boxesOverlap(shapeBox(authShape(geometry)), near)) return;
+      let operator = operators.get(r.org_id);
+      if (operator === undefined) {
+        operator = db.get<{ name: string }>('SELECT name FROM organisations WHERE id = ?', r.org_id)?.name ?? 'another operator';
+        operators.set(r.org_id, operator);
+      }
+      reservations.push({ label: r.is_public === 1 ? `${operator} (${r.reference})` : 'another operator', geometry, maxAltM: r.max_alt_m, startAt, endAt });
+    });
+  }
   const plan = parseJson<MissionPlan | null>(flownPlanJson(db, f)?.plan, null);
   // The geofences the drone enforced (recorded with live flights – also those that flew no
   // mission while one was loaded); otherwise that of the mission flown.

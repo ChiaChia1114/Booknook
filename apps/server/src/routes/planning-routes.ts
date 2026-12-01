@@ -225,16 +225,15 @@ export function registerPlanningRoutes(app: FastifyInstance, ctx: AppContext): v
       const charge = terrainCharge(reply, a.userId);
       const c0 = await conditions(original, req.body, charge);
       const now = Date.now();
-      // The organisation's zones at hand (read a slice at a time if they are not).
-      if (req.body.avoidZones !== false) await ctx.airspace.ready(a.orgId);
+      // The organisation's zones (read a slice at a time if they are not at hand).
+      const atHand = req.body.avoidZones !== false ? await ctx.airspace.zonesReady(a.orgId) : [];
       // The zones near the route (within a few km of it): the others cannot be in its way.
       const route = bboxOf([...(original.home ? [original.home] : []), ...original.items.filter((i): i is typeof i & LatLon => i.lat !== undefined && i.lon !== undefined)]);
       const near = route ? grow(route, (req.body.bufferM ?? 30) + 5000) : null;
       const zones: ObstacleZone[] =
         req.body.avoidZones === false || !near
           ? []
-          : ctx.airspace
-              .zones(a.orgId)
+          : atHand
               .filter((z) => (!z.activeTo || Date.parse(z.activeTo) >= now) && (!z.activeFrom || Date.parse(z.activeFrom) <= now + 24 * 3_600_000) && boxesOverlap(zoneInfo(z).box, near))
               .map((z) => ({ name: z.name, type: z.type, geometry: z.geometry, floorM: z.floorM, ceilingM: z.ceilingM }));
       // Ordered, routed around blocking airspace, raised over the terrain and flown again in the

@@ -207,6 +207,8 @@ const STOP_ROOM = 8;
 const MEMBER_STOP_ROOM = 4;
 /** Commands that stop a drone (hold, land, return, pause the mission): all but those that set it moving. */
 const STOP_COMMANDS: readonly string[] = COMMANDS.filter((c) => !(MOVING_COMMANDS as readonly string[]).includes(c));
+/** Commands that may wait for one drone's start being checked (more are refused). */
+export const START_WAITING_MAX = 8;
 /** Messages a viewer may send per second, and at once (more are ignored). */
 const VIEWER_MESSAGES_PER_S = 200;
 const VIEWER_MESSAGE_BURST = 400;
@@ -804,6 +806,8 @@ export class Hub {
   missionStartCheck: ((orgId: string, droneId: string, plan: MissionPlan, userId: string) => Promise<string | null>) | null = null;
   /** Per drone: a start (or resume) whose airspace is being checked – later commands wait for it (see `sendCommand`). */
   private readonly startChecks = new Map<string, Promise<void>>();
+  /** Per drone: commands waiting for a start being checked (at most START_WAITING_MAX). */
+  private readonly startWaiting = new Map<string, number>();
 
   /** Latest telemetry of an online drone. */
   telemetryOf(droneId: string): Telemetry | null {
@@ -902,7 +906,16 @@ export class Hub {
     // the drone, which goes at once (and the start is then not sent after it).
     const checking = this.startChecks.get(droneId);
     if (checking && !options.airspaceChecked && !STOP_COMMANDS.includes(command)) {
-      return checking.then(() => this.sendCommand(orgId, droneId, user, command, params, origin, options));
+      // A few at most (a flood of commands never piles up behind a check).
+      const waiting = this.startWaiting.get(droneId) ?? 0;
+      if (waiting >= START_WAITING_MAX) return reject(`${waiting} commands wait for the airspace check of ${this.drones.get(droneId)?.name ?? 'the drone'}'s start – try again once it is answered`);
+      this.startWaiting.set(droneId, waiting + 1);
+      return checking.then(() => {
+        const left = (this.startWaiting.get(droneId) ?? 1) - 1;
+        if (left > 0) this.startWaiting.set(droneId, left);
+        else this.startWaiting.delete(droneId);
+        return this.sendCommand(orgId, droneId, user, command, params, origin, options);
+      });
     }
     const conn = this.drones.get(droneId);
     if (!conn || conn.orgId !== orgId) return reject('Drone is offline');
