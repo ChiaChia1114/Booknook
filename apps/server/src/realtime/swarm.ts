@@ -59,6 +59,12 @@ interface MemberRt extends SwarmMemberDto {
   home: { lat: number; lon: number } | null;
   /** "Return all home": the member has reached the current step (return altitude, above home). */
   homewardReady: boolean;
+  /**
+   * `Hub.stopsSentTo` of its drone after the operation's own last stop of it (from the start): one
+   * more since is a member's (hold, land, return, pause) – the operation does not set it moving
+   * again (it leaves the operation, as when it answers that stop).
+   */
+  stops?: number;
 }
 
 /**
@@ -121,7 +127,23 @@ export class SwarmService {
    * the holds of the operation still ahead in it (unlimited loiters) are released as they reach
    * them – they fly on by themselves instead of waiting for an operation that is gone.
    */
-  private readonly released = new Map<string, { orgId: string; actor: SwarmActor; holds: MemberRt['holds']; seq: number; total: number; pending: boolean; at: number }>();
+  private readonly released = new Map<
+    string,
+    {
+      orgId: string;
+      actor: SwarmActor;
+      holds: MemberRt['holds'];
+      seq: number;
+      total: number;
+      pending: boolean;
+      at: number;
+      /**
+       * `Hub.stopsSentTo` of the drone when its holds are released: told to stop since (hold, land,
+       * return, pause), none is released before it has taken the stop (see `releaseHold`).
+       */
+      stops: number;
+    }
+  >();
 
   constructor(private readonly deps: { db: Db; hub: Hub; notifications: NotificationService; webhooks: WebhookDispatcher; airspace: AirspaceService; planner: Planner }) {
     // Coordination lives in this process: operations interrupted by a restart are over.
@@ -130,7 +152,7 @@ export class SwarmService {
       nowIso(),
     );
     deps.hub.setCommandGuard((_orgId, droneId, user, command, params) => this.guardCommand(droneId, user, command, params));
-    deps.hub.events.on('commanded', (_orgId, droneId, user, command) => this.onCommanded(droneId, user, command));
+    deps.hub.events.on('commanded', (_orgId, droneId, user, command, sent) => this.onCommanded(droneId, user, command, sent));
     deps.hub.events.on('progress', (_orgId, droneId, seq, total) => this.onProgress(droneId, seq, total));
     deps.hub.events.on('telemetry', (_orgId, droneId, t) => this.onTelemetry(droneId, t));
     // A drone that comes back after a link drop still has its holds released (the entry goes
@@ -388,6 +410,7 @@ export class SwarmService {
     switch (action) {
       case 'start': {
         op.state = 'running';
+        for (const m of op.members) m.stops = this.deps.hub.stopsSentTo(m.droneId);
         // Synchronised take-off: every drone gets the start command at the same moment.
         const ok = await Promise.all(op.members.map((m) => this.command(op, m, 'mission_start', 'flying')));
         op.members.forEach((m, i) => {
@@ -522,15 +545,29 @@ export class SwarmService {
       const late = this.deps.hub.dataLate(m.droneId);
       if (late) {
         m.message = `${m.name} ${late} – what it is doing is not known: held where it is instead of "${command.replace(/_/g, ' ')}"`;
+        const before = this.deps.hub.stopsSentTo(m.droneId);
         void this.deps.hub.sendCommand(op.orgId, m.droneId, op.actor, 'hold', {}, null, { audit: false, swarm: true });
+        // The operation's own stop (see below).
+        if (m.stops !== undefined && before === m.stops) m.stops = this.deps.hub.stopsSentTo(m.droneId);
         return false;
       }
+    }
+    // Told to stop by a member since the operation's own last stop of it (it has not answered yet –
+    // then it would have left the operation): not set moving again by the operation.
+    const moving = command === 'mission_start' || command === 'mission_resume' || command === 'goto';
+    if (moving && m.stops !== undefined && this.deps.hub.stopsSentTo(m.droneId) !== m.stops) {
+      this.detach(op, m, `${m.name} was told to stop (hold, land, return or pause) – not set moving again by the operation`);
+      return false;
     }
     const prev = m.state;
     m.state = next;
     m.commandAt = Date.now();
     // Swarm actions are audited as such (swarm.start, swarm.pause …), not every member command.
-    const r = await this.deps.hub.sendCommand(op.orgId, m.droneId, op.actor, command, params, null, { audit: false, swarm: true });
+    const before = this.deps.hub.stopsSentTo(m.droneId);
+    const sending = this.deps.hub.sendCommand(op.orgId, m.droneId, op.actor, command, params, null, { audit: false, swarm: true });
+    // Its own stop (sent by now) counted as the operation's – unless a member's came before it.
+    if (!moving && m.stops !== undefined && before === m.stops) m.stops = this.deps.hub.stopsSentTo(m.droneId);
+    const r = await sending;
     const ok = r.result === 'accepted' || r.result === 'completed' || r.result === 'in_progress';
     if (!ok) {
       if (m.state === next) m.state = prev;
@@ -564,12 +601,17 @@ export class SwarmService {
   }
 
   /** A command of a user the member accepted (see `guardCommand`): it is out of the operation. */
-  private onCommanded(droneId: string, user: { id: string; name: string }, command: string): void {
+  private onCommanded(droneId: string, user: { id: string; name: string }, command: string, sent: { params: { mode?: string }; stops: number }): void {
     if (command === 'camera_photo') return;
     const op = this.opOf(droneId);
     const m = op?.members.find((x) => x.droneId === droneId);
-    if (!op || !m || MEMBER_FINAL.has(m.state) || FINAL.has(op.state) || op.state === 'uploading') return;
-    this.detach(op, m, `${user.name} sent "${command.replace(/_/g, ' ')}" to it`);
+    if (op && m && !MEMBER_FINAL.has(m.state) && !FINAL.has(op.state) && op.state !== 'uploading') this.detach(op, m, `${user.name} sent "${command.replace(/_/g, ' ')}" to it`);
+    // Set flying its mission again by a member (start, resume, MISSION mode) after it left an
+    // operation in the air: its holds ahead are released again – unless it was told to stop after
+    // that command was sent (see `releaseHold`).
+    const rel = this.released.get(droneId);
+    const fliesMission = command === 'mission_start' || command === 'mission_resume' || (command === 'set_mode' && sent.params.mode === 'MISSION');
+    if (rel && fliesMission) rel.stops = Math.max(rel.stops, sent.stops);
   }
 
   /** True when both drones belong to the same running operation. */
@@ -724,7 +766,18 @@ export class SwarmService {
       this.released.delete(droneId);
       return;
     }
-    if (rel.pending || t.mode !== 'MISSION') return;
+    // Told to stop since (hold, land, return, pause – by a member, or a loop): no hold is released
+    // before the drone has taken the stop – answered it, and said a mode other than MISSION since –
+    // or a member has set it flying its mission again (see `onCommanded`). One whose stop timed out,
+    // or was refused, and that goes on flying its mission waits at the next hold.
+    const sent = this.deps.hub.stopsSentTo(droneId);
+    if (sent !== rel.stops) {
+      if (!this.deps.hub.stopUnanswered(droneId) && t.mode !== 'MISSION') rel.stops = sent;
+      return;
+    }
+    // A stop sent to it before (the operation's own) not answered yet: what it says is from before
+    // the stop – its mission is not resumed (answered, what it says next is after it).
+    if (rel.pending || t.mode !== 'MISSION' || this.deps.hub.stopUnanswered(droneId)) return;
     // Where the drone is in its mission: as it says now (also after its link was lost), else as
     // last heard.
     const live = this.deps.hub.droneState(droneId)?.mission;
@@ -746,7 +799,9 @@ export class SwarmService {
     // In the air: by its telemetry, or – its link just lost, the connection gone – by the last of it.
     const inAir = this.deps.hub.droneState(m.droneId)?.telemetry?.inAir ?? m.inAir;
     if (!m.holds.some((h) => h.index >= m.seq) || !inAir) return;
-    this.released.set(m.droneId, { orgId: op.orgId, actor: op.actor, holds: m.holds, seq: m.seq, total: m.total, pending: false, at: Date.now() });
+    // A stop sent by a member since the operation's own last stop of it is not forgotten (`MemberRt.stops`).
+    const stops = m.stops ?? this.deps.hub.stopsSentTo(m.droneId);
+    this.released.set(m.droneId, { orgId: op.orgId, actor: op.actor, holds: m.holds, seq: m.seq, total: m.total, pending: false, at: Date.now(), stops });
   }
 
   private detachDrone(droneId: string, reason: string): void {

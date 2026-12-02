@@ -505,9 +505,11 @@ describe('Live link: no viewer can load a drone\'s link', () => {
       expect(ack.result).toBe('rejected');
       expect(ack.message).toMatch(/^Quiet has sent nothing new for \d+ s – what it is doing is not known/);
     }
-    for (const command of ['hold', 'land', 'rtl']) {
-      v.send({ type: 'command', droneId: q.id, requestId: `quiet-${command}`, command, params: {} });
-      expect((await v.wait((m) => m.type === 'ack' && m.requestId === `quiet-${command}`, 5000)).result).toBe('accepted');
+    // Stopping it goes through – also by switching it to a mode that does (hold, return, land).
+    for (const [command, params] of [['hold', {}], ['land', {}], ['rtl', {}], ['set_mode', { mode: 'HOLD' }], ['set_mode', { mode: 'RTL' }]] as const) {
+      const requestId = `quiet-${command}-${'mode' in params ? params.mode : ''}`;
+      v.send({ type: 'command', droneId: q.id, requestId, command, params });
+      expect((await v.wait((m) => m.type === 'ack' && m.requestId === requestId, 5000)).result).toBe('accepted');
     }
     expect(s.ctx.hub.dataLate(q.id)).toMatch(/^has sent nothing new for \d+ s$/);
     q.stop();

@@ -1028,6 +1028,9 @@ describe('what an organisation keeps', () => {
     // Terrain stored with one; a stored plan that is not JSON (as a damaged row would be) with another.
     s.ctx.db.run('UPDATE missions SET terrain = ? WHERE id = ?', JSON.stringify({ minM: 1.5, maxM: 2 }), a.id);
     s.ctx.db.run('UPDATE missions SET plan = ? WHERE id = ?', '{not json', c.id);
+    // Listed newest first: each changed a second after the one before (created in the same
+    // millisecond, two would be listed in the order of their ids).
+    [a, b, c, d].forEach((m, i) => s.ctx.db.run('UPDATE missions SET updated_at = ? WHERE id = ?', new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(), m.id));
     const statsOf = (id: string) => s.ctx.db.get<{ stats: string }>('SELECT stats FROM mission_stats WHERE mission_id = ?', id)?.stats ?? null;
     // Listed twice: the statistics worked out the first time, kept the second.
     for (let k = 0; k < 2; k++) {

@@ -48,6 +48,8 @@ interface FollowState {
   lostSince: number | null;
   target: { lat: number; lon: number; t: number } | null;
   vel: { e: number; n: number };
+  /** `Hub.stopsSentTo` when it began: told to stop since (hold, land, return, pause – by anyone), it ends. */
+  stops: number;
 }
 
 interface Session {
@@ -391,7 +393,17 @@ export class VisionService {
     const altM = Math.min(120, Math.max(5, opts.altM ?? Math.round(Math.max(10, tel.altRel))));
     // At the gimbal pitch, this distance keeps the object in the middle of the picture.
     const standoffM = Math.min(150, Math.max(4, opts.standoffM ?? altM / Math.tan((Math.abs(cam.pitchDeg) * Math.PI) / 180)));
-    s.follow = { trackId, user, altM, standoffM: Math.round(standoffM * 10) / 10, lastCommandAt: 0, lostSince: null, target: tr.lat !== null && tr.lon !== null ? { lat: tr.lat, lon: tr.lon, t: Date.now() } : null, vel: { e: 0, n: 0 } };
+    s.follow = {
+      trackId,
+      user,
+      altM,
+      standoffM: Math.round(standoffM * 10) / 10,
+      lastCommandAt: 0,
+      lostSince: null,
+      target: tr.lat !== null && tr.lon !== null ? { lat: tr.lat, lon: tr.lon, t: Date.now() } : null,
+      vel: { e: 0, n: 0 },
+      stops: this.deps.hub.stopsSentTo(droneId),
+    };
     this.droneEvent(s, 'info', 'follow', `Follow-me: following ${tr.cls} #${trackId} at ${altM} m, ${Math.round(standoffM)} m behind`);
     this.deps.hub.refreshStatus(droneId);
     this.followTick(s, Date.now());
@@ -420,6 +432,11 @@ export class VisionService {
   private followTick(s: Session, now: number): void {
     const f = s.follow;
     if (!f) return;
+    // The drone was told to stop since it began (hold, land, return, pause – by its pilot or another
+    // member): it stops following – no further goto sets it moving again.
+    if (this.deps.hub.stopsSentTo(s.droneId) !== f.stops) {
+      return this.stopFollow(s, `Follow-me stopped: ${this.deps.hub.droneName(s.droneId) ?? 'the drone'} was told to stop (hold, land, return or pause)`, null);
+    }
     const tr = s.tracker.get(f.trackId);
     const seen = !!tr && tr.misses === 0 && tr.lat !== null && tr.lon !== null;
     const wasLost = f.lostSince !== null;

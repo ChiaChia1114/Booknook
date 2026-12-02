@@ -764,14 +764,14 @@ describe('a start being checked', () => {
     const me = { id: owner.userId, name: 'Zelda', role: 'owner' as const };
     const hub = s.ctx.hub;
     // Right after the request is received – before its turns – a stop goes over the live link.
-    const stopAfterReceived = async (stop: string, body: object) => {
+    const stopAfterReceived = async (stop: string, body: object, stopParams: object = {}) => {
       const stops = hub.stopsSentTo.bind(hub);
       let stopped = false;
       const spy = vi.spyOn(hub, 'stopsSentTo').mockImplementation((id: string) => {
         const n = stops(id);
         if (!stopped && id === droneId) {
           stopped = true;
-          queueMicrotask(() => void hub.sendCommand(owner.orgId, droneId, me, stop));
+          queueMicrotask(() => void hub.sendCommand(owner.orgId, droneId, me, stop, stopParams));
         }
         return n;
       });
@@ -795,6 +795,15 @@ describe('a start being checked', () => {
         expect(moved.json().message).toBe(`Swift was told to stop (hold, land, return or pause) after ${command} was received – ${command} not sent`);
         await waitFor(() => received.length > 0, 5000);
         expect(received).toEqual(['hold']);
+      }
+      // Switching it to a mode that stops it (hold, return, land) is a stop too.
+      for (const mode of ['HOLD', 'LOITER', 'RTL', 'LAND']) {
+        received.length = 0;
+        const moved = await stopAfterReceived('set_mode', { command: 'goto', params: { ...destinationPoint(HOME, 0, 40), alt: 20 } }, { mode });
+        expect(moved.statusCode).toBe(409);
+        expect(moved.json().message).toBe('Swift was told to stop (hold, land, return or pause) after goto was received – goto not sent');
+        await waitFor(() => received.length > 0, 5000);
+        expect(received).toEqual(['set_mode']);
       }
       // A stop received before another stop still goes after it (holding, then landing as asked).
       received.length = 0;

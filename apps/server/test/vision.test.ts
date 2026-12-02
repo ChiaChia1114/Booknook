@@ -287,6 +287,33 @@ describe('live AI vision: detection, tracking and follow-me', () => {
     await cmd('land');
   }, 120_000);
 
+  it('ends following when the drone is told to stop (hold, land, return, pause) – no goto after the stop', async () => {
+    await waitFor(() => s.ctx.hub.telemetryOf(droneId)?.inAir === false, 40_000);
+    expect((await cmd('takeoff', { alt: 14 })).result).toBe('accepted');
+    await waitFor(() => (s.ctx.hub.telemetryOf(droneId)?.altRel ?? 0) > 12, 20_000);
+    const tel = s.ctx.hub.telemetryOf(droneId)!;
+    const p = nearestTarget(tel.lat, tel.lon, 'person');
+    await cmd('goto', { ...destinationPoint(world.positionOf(p.t), initialBearing(world.positionOf(p.t), tel), 14), alt: 14, yaw: initialBearing(tel, world.positionOf(p.t)) });
+    expect((await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai`, { enabled: true })).statusCode).toBe(200);
+    const obj = await waitFor(() => s.ctx.vision.objects(droneId).find((o) => o.cls === 'person' && o.lat !== null), 30_000);
+    const rec = recordCommands(s.ctx);
+    try {
+      expect((await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai/follow`, { trackId: obj.trackId, altM: 14 })).statusCode).toBe(200);
+      await waitFor(() => rec.log.some((c) => c.command === 'goto' && c.delivered), 10_000);
+      // Told to hold over the live link (not "stop following"): following ends – no goto after it.
+      expect((await cmd('hold')).result).toBe('accepted');
+      const held = rec.log.find((c) => c.command === 'hold')!;
+      await waitFor(() => s.ctx.vision.status(droneId)?.following === null, 5000);
+      await new Promise((r) => setTimeout(r, 2500));
+      expect(rec.log.filter((c) => c.command === 'goto' && c.at > held.at)).toHaveLength(0);
+      expect(viewer.find((m) => m.type === 'event' && m.code === 'follow' && /was told to stop \(hold, land, return or pause\)/.test(m.message))).toBeTruthy();
+    } finally {
+      rec.restore();
+    }
+    expect((await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai`, { enabled: false })).statusCode).toBe(200);
+    await cmd('land');
+  }, 120_000);
+
   it('rejects follow requests that cannot be honoured', async () => {
     expect((await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai/follow`, { trackId: 999 })).statusCode).toBe(400);
     const stranger = await signup(s.app);

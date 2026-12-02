@@ -6,6 +6,7 @@ import {
   MOVING_COMMANDS,
   can,
   isRole,
+  stopsDrone,
   clampAxis,
   decodeLinkVideoFrame,
   encodeLiveVideoFrame,
@@ -77,6 +78,8 @@ interface PendingCommand {
   id: string;
   droneId: string;
   command: string;
+  /** It stops the drone (`stopsDrone`: hold, land, return, pause – or a mode that does). */
+  stop: boolean;
   /** Who sent it. */
   userId: string;
   /** The drone has answered it (`in_progress`): only its outcome is awaited. */
@@ -210,14 +213,12 @@ const DRONE_BACKLOG = 64 * 1024;
 const VIDEO_SWITCH_MS = 500;
 /**
  * Commands waiting for a drone's answer at most – and a member's for one drone: no member can fill
- * what may wait. Stopping it (`STOP_COMMANDS`) has room of its own beyond both.
+ * what may wait. Stopping it (`stopsDrone`) has room of its own beyond both.
  */
 const MAX_PENDING_COMMANDS = 32;
 const MAX_MEMBER_PENDING_COMMANDS = 8;
 const STOP_ROOM = 8;
 const MEMBER_STOP_ROOM = 4;
-/** Commands that stop a drone (hold, land, return, pause the mission): all but those that set it moving. */
-const STOP_COMMANDS: readonly string[] = COMMANDS.filter((c) => !(MOVING_COMMANDS as readonly string[]).includes(c));
 /** Commands that may wait for one drone's start being checked (more are refused). */
 export const START_WAITING_MAX = 8;
 /** Messages a viewer may send per second, and at once (more are ignored). */
@@ -261,8 +262,11 @@ export interface HubEvents {
   hello: [orgId: string, droneId: string];
   /** A member's role changed (role) or the member was removed (null). */
   member: [orgId: string, userId: string, role: Role | null];
-  /** A drone accepted a command of a user (not one of a swarm operation to its member). */
-  commanded: [orgId: string, droneId: string, user: { id: string; name: string }, command: string];
+  /**
+   * A drone accepted a command of a user (not one of a swarm operation to its member): with what it
+   * was sent and `stopsSentTo` of the drone when it was sent.
+   */
+  commanded: [orgId: string, droneId: string, user: { id: string; name: string }, command: string, sent: { params: CommandParams; stops: number }];
 }
 
 /**
@@ -924,6 +928,16 @@ export class Hub {
   }
 
   /**
+   * Whether a command stopping the drone (hold, land, return, pause – `stopsDrone`) was sent to it and
+   * not answered yet: what it reports meanwhile may be from before it (once answered, what it
+   * reports is after).
+   */
+  stopUnanswered(droneId: string): boolean {
+    for (const p of this.pending.values()) if (p.droneId === droneId && !p.answered && p.stop) return true;
+    return false;
+  }
+
+  /**
    * Sends a command on behalf of a user. Enforces permission and the control lock.
    * Resolves with the drone's first acknowledgement (or timeout).
    */
@@ -950,16 +964,19 @@ export class Hub {
     } = {},
   ): Promise<CommandOutcome> {
     const reject = (message: string): Promise<CommandOutcome> => Promise.resolve({ result: 'rejected', message, delivered: false });
+    const clean = sanitizeParams(params);
+    // Hold, land, return, pause – or a mode that does (`set_mode` HOLD, LOITER, RTL, LAND).
+    const stop = stopsDrone(command, clean);
     // Received before a command stopping the drone was sent (it waited for its turn meanwhile –
     // over the live connection, the stop did not): it is not sent after the stop.
-    if (options.stopsWhenReceived !== undefined && !STOP_COMMANDS.includes(command) && this.stopsSentTo(droneId) !== options.stopsWhenReceived) {
+    if (options.stopsWhenReceived !== undefined && !stop && this.stopsSentTo(droneId) !== options.stopsWhenReceived) {
       return reject(`${this.drones.get(droneId)?.name ?? 'The drone'} was told to stop (hold, land, return or pause) after ${command} was received – ${command} not sent`);
     }
     // A start being checked goes first: later commands wait for it, in order – except one stopping
     // the drone, which goes at once: neither the start nor the commands waiting for it are then sent
     // after it (see `startWaiting`).
     const checking = this.startChecks.get(droneId);
-    if (checking && !options.airspaceChecked && !STOP_COMMANDS.includes(command)) {
+    if (checking && !options.airspaceChecked && !stop) {
       // A few at most (a flood of commands never piles up behind a check).
       let waiting = this.startWaiting.get(droneId);
       if (waiting && waiting.size >= START_WAITING_MAX) return reject(`${waiting.size} commands wait for the airspace check of ${this.drones.get(droneId)?.name ?? 'the drone'}'s start – try again once it is answered`);
@@ -996,16 +1013,15 @@ export class Hub {
     // (stopping it – hold, land, return, pause – still is): not from the console, the API or
     // follow-me (a swarm operation decides for its members: it starts or resumes only with data
     // of all of them).
-    if (!options.swarm && (MOVING_COMMANDS as readonly string[]).includes(command)) {
+    if (!options.swarm && (MOVING_COMMANDS as readonly string[]).includes(command) && !stop) {
       const late = this.dataLate(droneId);
       if (late) return reject(`${conn.name} ${late} – what it is doing is not known: ${command} not sent`);
     }
     // A drone that does not keep up with its commands is sent no more of them (its link is not
     // flooded): they are refused until it answers – and no member can fill what may wait for it
     // (another's command still goes). Stopping it has room of its own.
-    const full = this.tooManyWaiting(conn, user.id, STOP_COMMANDS.includes(command));
+    const full = this.tooManyWaiting(conn, user.id, stop);
     if (full) return reject(full);
-    const clean = sanitizeParams(params);
     if (command === 'goto' && (clean.lat === undefined || clean.lon === undefined)) return reject('goto requires lat and lon');
     // A drone flying in a swarm operation: the operation decides what its members may be sent.
     if (!options.swarm && this.commandGuard) {
@@ -1056,6 +1072,7 @@ export class Hub {
         id,
         droneId,
         command,
+        stop,
         userId: user.id,
         answered: false,
         viewerConnId: origin?.viewerConnId ?? null,
@@ -1064,18 +1081,19 @@ export class Hub {
           const accepted = r.result === 'accepted' || r.result === 'in_progress' || r.result === 'completed';
           // The loaded mission is being flown once the drone has accepted to start it.
           if (command === 'mission_start' && conn.mission && accepted) this.setMissionRunning(conn, true);
-          if (accepted && !options.swarm) this.fire('commanded', orgId, droneId, { id: user.id, name: user.name }, command);
+          if (accepted && !options.swarm) this.fire('commanded', orgId, droneId, { id: user.id, name: user.name }, command, { params: clean, stops: stopsAtSend });
           resolve({ ...r, delivered: true });
         },
         timer: setTimeout(() => this.resolvePending(id, 'timeout', 'No acknowledgement from the drone'), COMMAND_TIMEOUT_MS),
       };
       this.pending.set(id, p);
-      if (STOP_COMMANDS.includes(command)) {
+      if (stop) {
         conn.stopsSent++;
         this.stopsByDrone.set(droneId, this.stopsSentTo(droneId) + 1);
         // What waited for a start being checked was sent before this stop: it is not sent after it.
         for (const giveUp of [...(this.startWaiting.get(droneId) ?? [])]) giveUp(`${conn.name} was told to stop (hold, land, return or pause)`);
       }
+      const stopsAtSend = this.stopsSentTo(droneId);
       send(conn.socket, { type: 'command', id, command: command as CommandName, params: clean } satisfies LinkDownMessage);
     });
   }
@@ -1187,6 +1205,7 @@ export class Hub {
         id,
         droneId,
         command: 'mission_upload',
+        stop: false,
         userId: user.id,
         answered: false,
         viewerConnId: null,

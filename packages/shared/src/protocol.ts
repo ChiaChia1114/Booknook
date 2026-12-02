@@ -40,8 +40,17 @@ export type CommandName = (typeof COMMANDS)[number];
  * it none that set it moving (`MOVING_COMMANDS`), nor starts a swarm operation with it.
  */
 export const LIVE_DATA_MAX_AGE_MS = 5000;
-/** Commands that set a drone moving (or change what it does next): refused while it has no new data. Holding, landing, returning, pausing still go through. */
+/** Commands that set a drone moving (or change what it does next): refused while it has no new data. Holding, landing, returning, pausing still go through (`stopsDrone`). */
 export const MOVING_COMMANDS: readonly CommandName[] = ['arm', 'disarm', 'takeoff', 'goto', 'set_mode', 'set_speed', 'mission_start', 'mission_resume', 'camera_photo', 'reboot'];
+/** Flight modes that stop a drone: hold (or loiter) where it is, return, land. */
+export const STOP_MODES: readonly string[] = ['HOLD', 'LOITER', 'RTL', 'LAND'];
+/**
+ * Whether a command stops the drone – hold, land, return, pause its mission, or switch it to a mode
+ * that does (`STOP_MODES`): sent even when it has no new data, and nothing received before it is
+ * sent after it.
+ */
+export const stopsDrone = (command: string, params?: { mode?: unknown } | null): boolean =>
+  command === 'hold' || command === 'land' || command === 'rtl' || command === 'mission_pause' || (command === 'set_mode' && typeof params?.mode === 'string' && STOP_MODES.includes(params.mode));
 
 export interface CommandParams {
   /** takeoff target altitude (m, relative). */
