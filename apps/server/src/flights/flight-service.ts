@@ -476,9 +476,11 @@ function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: strin
   function* inEffect<R>(own: boolean, select: string, read: (row: R) => void): Steps<void> {
     // An approval is kept when the authorisation is cancelled (or withdrawn) later.
     for (const status of ['approved', 'cancelled']) {
-      const keys = yield* inEffectSteps(db, { status, from: f!.started_at, to: end, ...(own ? { orgId: f!.org_id } : { where: ' AND a.org_id != ?', args: [f!.org_id] }) });
+      const q = { status, ...(own ? { orgId: f!.org_id } : { where: ' AND a.org_id != ?', args: [f!.org_id] }) };
+      const keys = yield* inEffectSteps(db, { ...q, from: f!.started_at, to: end });
       for (const key of keys) {
-        const row = inEffectRow<R>(db, key, status, select);
+        // Still the organisation's – or another's (a rowid can go to another authorisation).
+        const row = inEffectRow<R>(db, key, q, select);
         if (row) read(row);
         yield;
       }

@@ -7,7 +7,6 @@
  * being checked never sent after a later stop.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { get } from 'node:http';
 import { destinationPoint, shapeDistanceM, type LatLon, type Shape, type Telemetry } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
 import { PreparedVolume } from '../src/airspace/volume';
@@ -419,72 +418,156 @@ describe('authorisations and the public safety map', () => {
     }
     // A key read later is the row it was – not another's that took its rowid.
     const key = runAtOnce(inEffectSteps(db, { status: 'approved', from: iso(T), to: iso(T + 30 * 86_400_000), orgId: a.orgId })).at(-1)!;
-    expect(inEffectRow(db, key, 'approved', 'a.reference')).not.toBeNull();
-    expect(inEffectRow(db, { ...key, end_at: iso(Date.parse(key.end_at) + 1) }, 'approved', 'a.reference')).toBeNull();
-    expect(inEffectRow(db, key, 'cancelled', 'a.reference')).toBeNull();
+    expect(inEffectRow(db, key, { status: 'approved' }, 'a.reference')).not.toBeNull();
+    expect(inEffectRow(db, { ...key, end_at: iso(Date.parse(key.end_at) + 1) }, { status: 'approved' }, 'a.reference')).toBeNull();
+    expect(inEffectRow(db, key, { status: 'cancelled' }, 'a.reference')).toBeNull();
+    // Its rowid gone to another organisation's authorisation of the same status and times (the
+    // last row deleted, a new one takes its rowid): no longer the organisation's – nor read as such.
+    const add = (org: string, ref: string): number => {
+      db.run(
+        `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, ?, '{}', 100, ?, ?, 'approved', '[]', 1, ?)`,
+        crypto.randomUUID(),
+        org,
+        ref,
+        iso(T + 3_600_000),
+        iso(T + 7_200_000),
+        iso(T),
+      );
+      return db.get<{ rid: number }>('SELECT rowid AS rid FROM authorizations WHERE reference = ?', ref)!.rid;
+    };
+    const rid = add(a.orgId, 'A-LAST');
+    const theirs = { status: 'approved', orgId: a.orgId };
+    const found = runAtOnce(inEffectSteps(db, { ...theirs, from: iso(T + 3_600_000), to: iso(T + 3_600_000) })).find((k) => k.rid === rid)!;
+    expect(inEffectRow<{ reference: string }>(db, found, theirs, 'a.reference')?.reference).toBe('A-LAST');
+    db.run('DELETE FROM authorizations WHERE rowid = ?', rid);
+    expect(add(b.orgId, 'B-NOW')).toBe(rid);
+    expect(inEffectRow(db, found, theirs, 'a.reference')).toBeNull();
+    expect(inEffectRow(db, found, { status: 'approved', where: ' AND a.org_id != ?', args: [b.orgId] }, 'a.reference')).toBeNull();
+    // Looked for without an organisation: as it is now.
+    expect(inEffectRow<{ reference: string }>(db, found, { status: 'approved' }, 'a.reference')?.reference).toBe('B-NOW');
+    // Times past the last ISO year (as the API takes them – '+275760-…'): none, no failure; one in
+    // effect in the last days of year 9999 is found though a week after them is past it.
+    expect(runAtOnce(inEffectSteps(db, { status: 'approved', from: '+275760-09-06T00:00:00.000Z', to: '+275760-09-13T00:00:00.000Z' }))).toEqual([]);
+    const map = await s.app.inject({ method: 'GET', url: `/api/v2/public/safety-map?from=${encodeURIComponent('+275760-09-06T00:00:00.000Z')}&to=${encodeURIComponent('+275760-09-13T00:00:00.000Z')}` });
+    expect(map.statusCode).toBe(200);
+    expect(map.json().reservations).toEqual([]);
+    db.run(
+      `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, 'LAST-YEAR', '{}', 100, '9999-12-20T00:00:00.000Z', '9999-12-25T00:00:00.000Z', 'approved', '[]', 1, ?)`,
+      crypto.randomUUID(),
+      a.orgId,
+      iso(T),
+    );
+    try {
+      const late = runAtOnce(inEffectSteps(db, { status: 'approved', from: '9999-12-21T00:00:00.000Z', to: '9999-12-28T00:00:00.000Z', orgId: a.orgId }));
+      expect(late.map((k) => inEffectRow<{ reference: string }>(db, k, { status: 'approved', orgId: a.orgId }, 'a.reference')?.reference)).toEqual(['LAST-YEAR']);
+    } finally {
+      db.run("DELETE FROM authorizations WHERE reference = 'LAST-YEAR'");
+    }
   });
 
   it('however many ended before, finding those in effect never reads through them – checks, the live monitor and compliance stay quick', async () => {
-    const { db } = s.ctx;
-    const c = await signup(s.app, { name: 'Hal History' });
-    const now = Date.now();
-    const iso = (ms: number) => new Date(ms).toISOString();
-    // 400 000 approved, ended over the last year (4 minutes each), and one in effect now.
-    db.tx(() => {
-      for (let k = 0; k < 400_000; k++) {
-        const end = now - 60_000 - k * 78_000;
+    // A server of its own: what this file's other tests leave in effect (tens of megabytes of public
+    // authorisations) is not read here – only what is looked for.
+    const t = await startServer();
+    try {
+      const { db } = t.ctx;
+      const c = await signup(t.app, { name: 'Hal History' });
+      const now = Date.now();
+      const iso = (ms: number) => new Date(ms).toISOString();
+      // 400 000 approved, ended over the last year (4 minutes each) – and one public in effect in an hour.
+      db.tx(() => {
+        for (let k = 0; k < 400_000; k++) {
+          const end = now - 60_000 - k * 78_000;
+          db.run(
+            `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, ?, ?, 100, ?, ?, 'approved', '[]', 1, ?)`,
+            crypto.randomUUID(),
+            c.orgId,
+            `OLD-${k}`,
+            JSON.stringify({ kind: 'cylinder', center: destinationPoint(HOME, 180, 50_000), radiusM: 50 }),
+            iso(end - 240_000),
+            iso(end),
+            iso(end - 240_000),
+          );
+        }
         db.run(
-          `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, ?, ?, 100, ?, ?, 'approved', '[]', 1, ?)`,
+          `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, 'AHEAD', ?, 100, ?, ?, 'approved', '[]', 1, ?)`,
           crypto.randomUUID(),
           c.orgId,
-          `OLD-${k}`,
           JSON.stringify({ kind: 'cylinder', center: destinationPoint(HOME, 180, 50_000), radiusM: 50 }),
-          iso(end - 240_000),
-          iso(end),
-          iso(end - 240_000),
+          iso(now + 3_600_000),
+          iso(now + 7_200_000),
+          iso(now),
         );
-      }
-    });
-    // Each step of the walk: a window of the index of their end – not the year before (the work of
-    // a step: the CPU time of this thread, at most the time it took).
-    const steps = inEffectSteps(db, { status: 'approved', from: iso(now), to: iso(now + 3_600_000) });
-    let longest = 0;
-    for (;;) {
-      const t0 = performance.now();
-      const c0 = threadCpuMs();
-      const r = steps.next();
-      longest = Math.max(longest, Math.min(performance.now() - t0, threadCpuMs() - c0));
-      if (r.done) break;
-    }
-    expect(longest).toBeLessThan(10);
-    // A check, a request (its own reservations and every operator's) and the live monitor's reading.
-    const theirs = api(s.app, c);
-    const at = `/api/v2/organisations/${c.orgId}`;
-    const window = { startAt: iso(now + 600_000), endAt: iso(now + 4_200_000) };
-    const checked = await longestStretch(async () => {
-      const check = await theirs('POST', `${at}/airspace/check`, { geometry: { kind: 'cylinder', center: destinationPoint(HOME, 180, 50_000), radiusM: 100 }, maxAltM: 100, ...window });
-      // The map read over a connection of its own, each piece let go as it comes (the authorisations
-      // in effect of this file's other tests make it tens of megabytes: gathered into one buffer in
-      // this process – as inject does – that alone would hold the loop tens of ms).
-      const map = await new Promise<{ statusCode: number; bytes: number }>((resolve, reject) => {
-        get(`${s.baseUrl}/api/v2/public/safety-map`, (res) => {
-          let bytes = 0;
-          res.on('data', (d: Buffer) => (bytes += d.length));
-          res.on('end', () => resolve({ statusCode: res.statusCode ?? 0, bytes }));
-        }).on('error', reject);
       });
-      const tel = { t: now, lat: HOME.lat, lon: HOME.lon, altRel: 40, altMsl: 50, inAir: true } as unknown as Telemetry;
-      await s.ctx.utm.detectWhenReady(c.orgId, 'drone', 'Kite', tel);
-      return { check, map };
-    });
-    expect(checked.value.check.statusCode).toBe(200);
-    expect(checked.value.map.statusCode).toBe(200);
-    expect(checked.value.map.bytes).toBeGreaterThan(0);
-    expect(checked.longestMs).toBeLessThan(40);
+      // Each step of the walk: a window of the index of their end – not the year before (the work of
+      // a step: the CPU time of this thread, at most the time it took).
+      const steps = inEffectSteps(db, { status: 'approved', from: iso(now), to: iso(now + 3_600_000) });
+      let longest = 0;
+      for (;;) {
+        const t0 = performance.now();
+        const c0 = threadCpuMs();
+        const r = steps.next();
+        longest = Math.max(longest, Math.min(performance.now() - t0, threadCpuMs() - c0));
+        if (r.done) break;
+      }
+      expect(longest).toBeLessThan(10);
+      // A check, the public safety map and the live monitor's reading.
+      const theirs = api(t.app, c);
+      const at = `/api/v2/organisations/${c.orgId}`;
+      const window = { startAt: iso(now + 600_000), endAt: iso(now + 4_200_000) };
+      const checked = await longestStretch(async () => {
+        const check = await theirs('POST', `${at}/airspace/check`, { geometry: { kind: 'cylinder', center: destinationPoint(HOME, 180, 50_000), radiusM: 100 }, maxAltM: 100, ...window });
+        const map = await t.app.inject({ method: 'GET', url: `/api/v2/public/safety-map?from=${encodeURIComponent(iso(now))}&to=${encodeURIComponent(iso(now + 86_400_000))}` });
+        const tel = { t: now, lat: HOME.lat, lon: HOME.lon, altRel: 40, altMsl: 50, inAir: true } as unknown as Telemetry;
+        await t.ctx.utm.detectWhenReady(c.orgId, 'drone', 'Kite', tel);
+        return { check, map };
+      });
+      expect(checked.value.check.statusCode).toBe(200);
+      expect(checked.value.map.statusCode).toBe(200);
+      expect(checked.value.map.json().reservations.map((r: { reference: string }) => r.reference)).toEqual(['AHEAD']);
+      expect(checked.longestMs).toBeLessThan(40);
+    } finally {
+      await t.close();
+    }
   }, 120_000);
 });
 
 describe('zones at hand', () => {
+  it("read a row at a time, only the organisation's – a row freed meanwhile and taken by another organisation's zone is not read as its own", async () => {
+    const a = await signup(s.app, { name: 'Rhea Rowid' });
+    const b = await signup(s.app, { name: 'Rory Rowid' });
+    storeZones(a.orgId, Array.from({ length: 40 }, (_, k) => ({ name: `A ${String(k).padStart(2, '0')}`, polygon: ring(destinationPoint(HOME, 0, 30_000 + k * 500), 100, 8) })));
+    // Its last zone: the highest rowid.
+    storeZones(a.orgId, [{ name: 'zzz-t', polygon: ring(destinationPoint(HOME, 90, 30_000), 100, 8) }]);
+    const { db } = s.ctx;
+    const rid = db.get<{ rid: number }>("SELECT rowid AS rid FROM airspace_zones WHERE org_id = ? AND name = 'zzz-t'", a.orgId)!.rid;
+    // Right after the reading found its rows (before it read them): the last one deleted, and the
+    // other organisation's new zone takes its rowid.
+    const all = db.all.bind(db);
+    let swapped = false;
+    const spy = vi.spyOn(db, 'all').mockImplementation(((sql: string, ...args: unknown[]) => {
+      const out = all(sql, ...(args as never[]));
+      if (!swapped && sql.startsWith('SELECT rowid AS rid FROM airspace_zones WHERE org_id = ?') && args[0] === a.orgId) {
+        swapped = true;
+        db.run('DELETE FROM airspace_zones WHERE rowid = ?', rid);
+        storeZones(b.orgId, [{ name: 'B secret', type: 'prohibited', polygon: ring(destinationPoint(HOME, 90, 30_000), 100, 8) }]);
+      }
+      return out;
+    }) as typeof db.all);
+    try {
+      s.ctx.airspace.invalidate(a.orgId);
+      await s.ctx.airspace.ready(a.orgId);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(swapped).toBe(true);
+    expect(db.get<{ rid: number }>('SELECT rowid AS rid FROM airspace_zones WHERE org_id = ?', b.orgId)!.rid).toBe(rid);
+    const names = s.ctx.airspace.zones(a.orgId).map((z) => z.name);
+    expect(names).toHaveLength(40);
+    expect(names).not.toContain('B secret');
+    expect(names).not.toContain('zzz-t');
+  });
+
   it('a zone created, edited or deleted is checked at once – the others are not read again', async () => {
     const other = await signup(s.app, { name: 'Hana Hand' });
     const at = `/api/v2/organisations/${other.orgId}`;
@@ -669,5 +752,61 @@ describe('a start being checked', () => {
     expect(later.filter((o) => o.result === 'rejected' && o.message === '8 commands wait for the airspace check of Swift\'s start – try again once it is answered')).toHaveLength(2);
     await start;
     await s.ctx.hub.sendCommand(owner.orgId, droneId, me, 'land');
+  }, 30_000);
+
+  it('a command received over the API before a stop is sent over the live link (while it waited for its turns) is not sent after it', async () => {
+    const received: string[] = [];
+    const handle = drone.handleCommand.bind(drone);
+    drone.handleCommand = (c, p) => {
+      received.push(c);
+      return handle(c, p);
+    };
+    const me = { id: owner.userId, name: 'Zelda', role: 'owner' as const };
+    const hub = s.ctx.hub;
+    // Right after the request is received – before its turns – a stop goes over the live link.
+    const stopAfterReceived = async (stop: string, body: object) => {
+      const stops = hub.stopsSentTo.bind(hub);
+      let stopped = false;
+      const spy = vi.spyOn(hub, 'stopsSentTo').mockImplementation((id: string) => {
+        const n = stops(id);
+        if (!stopped && id === droneId) {
+          stopped = true;
+          queueMicrotask(() => void hub.sendCommand(owner.orgId, droneId, me, stop));
+        }
+        return n;
+      });
+      try {
+        const res = await call('POST', `${org}/drones/${droneId}/commands`, body);
+        expect(stopped).toBe(true);
+        return res;
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    try {
+      for (const [command, params] of [
+        ['goto', { ...destinationPoint(HOME, 0, 40), alt: 20 }],
+        ['takeoff', { alt: 10 }],
+        ['mission_start', {}],
+      ] as const) {
+        received.length = 0;
+        const moved = await stopAfterReceived('hold', { command, params });
+        expect(moved.statusCode).toBe(409);
+        expect(moved.json().message).toBe(`Swift was told to stop (hold, land, return or pause) after ${command} was received – ${command} not sent`);
+        await waitFor(() => received.length > 0, 5000);
+        expect(received).toEqual(['hold']);
+      }
+      // A stop received before another stop still goes after it (holding, then landing as asked).
+      received.length = 0;
+      expect((await stopAfterReceived('hold', { command: 'land' })).statusCode).toBe(200);
+      await waitFor(() => received.length === 2, 5000);
+      expect(received).toEqual(['hold', 'land']);
+      // Received after the stop: sent.
+      received.length = 0;
+      expect((await call('POST', `${org}/drones/${droneId}/commands`, { command: 'set_speed', params: { speed: 5 } })).statusCode).toBe(200);
+      expect(received).toEqual(['set_speed']);
+    } finally {
+      drone.handleCommand = handle;
+    }
   }, 30_000);
 });

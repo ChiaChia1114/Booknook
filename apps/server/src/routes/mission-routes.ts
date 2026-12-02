@@ -22,7 +22,7 @@ import { scheduleWindow } from '../lib/schedule-window';
 import { assertPilot, getOrgSettings } from '../orgs/org-service';
 import { checkMissionAirspaceAsync, enforceMissionAirspace } from '../airspace/mission-check';
 import { chargeTiles } from '../geo/tile-store';
-import { ROW_PIECE_CHARS, rowsInParts } from '../lib/json-parts';
+import { ROW_PIECE_CHARS, piecesOf, rowsInParts } from '../lib/json-parts';
 import { ownerOfWork } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
@@ -122,8 +122,7 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
       const text = JSON.stringify(parsed);
       stats = JSON.stringify(missionStats(parsed));
       if (stored !== null) db.run('INSERT OR REPLACE INTO mission_stats (mission_id, stats) VALUES (?, ?)', r.id, stats);
-      plan = [];
-      for (let at = 0; at < text.length; at += ROW_PIECE_CHARS) plan.push(text.slice(at, at + ROW_PIECE_CHARS));
+      plan = piecesOf(text);
     } else {
       // The stored text as it is, read a piece at a time (no long string: see json-parts.ts).
       plan = [];

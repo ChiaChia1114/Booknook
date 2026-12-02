@@ -1043,6 +1043,23 @@ describe('what an organisation keeps', () => {
     const listed = (await call('GET', `${org}/missions`)).json().find((m: { id: string }) => m.id === b.id);
     expect(listed).toEqual((await call('GET', `${org}/missions/${b.id}`)).json());
     expect(listed.stats.waypointCount).toBe(7);
+    // The first listing after the plan changed (its pieces cut from the text written then): a
+    // character beyond the 16-bit range right at a piece's end – its first half the last of the piece.
+    const edge = plan(400);
+    edge.items[300]!.id = 'e\u{1F681}';
+    const at = JSON.stringify(edge).indexOf('\u{1F681}');
+    expect(at).toBeLessThan(ROW_PIECE_CHARS - 1);
+    edge.items[300]!.id = `${'x'.repeat(ROW_PIECE_CHARS - 1 - at)}e\u{1F681}`;
+    expect(JSON.stringify(edge).indexOf('\u{1F681}')).toBe(ROW_PIECE_CHARS - 1);
+    s.ctx.db.run('UPDATE missions SET plan = ? WHERE id = ?', JSON.stringify(edge), b.id);
+    expect(statsOf(b.id)).toBeNull();
+    for (let k = 0; k < 2; k++) {
+      const res = await call('GET', `${org}/missions`);
+      expect(res.body).not.toContain('\uFFFD');
+      const again = res.json().find((m: { id: string }) => m.id === b.id);
+      expect(again.plan.items[300].id.endsWith('e\u{1F681}')).toBe(true);
+      expect(again).toEqual((await call('GET', `${org}/missions/${b.id}`)).json());
+    }
   });
 
   it('at most 2000 airspace zones – a zone or an import beyond is refused, saying how many there are', async () => {

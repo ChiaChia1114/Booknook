@@ -184,8 +184,9 @@ export class UtmMonitor {
     const to = new Date(now + 3_600_000).toISOString();
     const auths: OwnAuth[] = [];
     // Found by their end (those ended before never read: see in-effect.ts), read one by one.
-    for (const key of yield* inEffectSteps(this.deps.db, { status: 'approved', from, to, orgId })) {
-      const r = inEffectRow<{ drone_id: string | null; geometry: string; max_alt_m: number; start_at: string; end_at: string }>(this.deps.db, key, 'approved', 'a.drone_id, a.geometry, a.max_alt_m, a.start_at, a.end_at');
+    const q = { status: 'approved', orgId };
+    for (const key of yield* inEffectSteps(this.deps.db, { ...q, from, to })) {
+      const r = inEffectRow<{ drone_id: string | null; geometry: string; max_alt_m: number; start_at: string; end_at: string }>(this.deps.db, key, q, 'a.drone_id, a.geometry, a.max_alt_m, a.start_at, a.end_at');
       yield;
       if (!r) continue;
       const shape = authShape(parseJson<AuthGeometry>(r.geometry, { kind: 'cylinder', center: { lat: 0, lon: 0 }, radiusM: 0 }));
@@ -235,11 +236,12 @@ export class UtmMonitor {
     const to = new Date(now + 3_600_000).toISOString();
     const list: Reservation[] = [];
     // Found by their end (those ended before never read: see in-effect.ts), read one by one.
-    for (const key of yield* inEffectSteps(this.deps.db, { status: 'approved', from, to })) {
+    const q = { status: 'approved' };
+    for (const key of yield* inEffectSteps(this.deps.db, { ...q, from, to })) {
       const r = inEffectRow<{ id: string; org_id: string; reference: string; geometry: string; max_alt_m: number; start_at: string; end_at: string; is_public: number; org_name: string }>(
         this.deps.db,
         key,
-        'approved',
+        q,
         'a.id, a.org_id, a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.is_public, o.name AS org_name',
         ' JOIN organisations o ON o.id = a.org_id',
       );

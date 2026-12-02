@@ -182,13 +182,18 @@ export class OrgZoneProvider implements AirspaceProvider {
     return promise;
   }
 
-  /** The organisation's zones in order, a row at a time (each prepared as it is read). */
+  /**
+   * The organisation's zones in order, a row at a time (each prepared as it is read). Only the
+   * organisation's: a zone deleted after its rowid was found can have left the rowid to another
+   * organisation's new zone (`+org_id`: checked on the row the rowid gives – not looked for through
+   * the organisation's zones).
+   */
   private *readSteps(orgId: string): Steps<AirspaceZoneDto[]> {
     const ids = this.db.all<{ rid: number }>('SELECT rowid AS rid FROM airspace_zones WHERE org_id = ? ORDER BY name, rowid', orgId);
     yield;
     const zones: AirspaceZoneDto[] = [];
     for (const { rid } of ids) {
-      const r = this.db.get<any>('SELECT * FROM airspace_zones WHERE rowid = ?', rid);
+      const r = this.db.get<any>('SELECT * FROM airspace_zones WHERE rowid = ? AND +org_id = ?', rid, orgId);
       if (r) {
         const z = zoneDto(r);
         zoneInfo(z);

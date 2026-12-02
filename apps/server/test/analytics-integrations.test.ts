@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { destinationPoint, newItemId, zonedDayKey, type MissionPlan } from '@athena-sky/shared';
 import { simulateMission } from '@athena-sky/simulator';
 import { addMember, api, multipart, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
@@ -195,6 +195,29 @@ describe('F4 flight locations and compliance', () => {
     expect(first).toMatchObject({ total: 2, offset: 0 });
     expect(first.drones.map((d: any) => d.droneName)).toEqual(['A1']);
     expect((await call('GET', `${base}?days=60&limit=1&offset=1`)).json().drones.map((d: any) => d.droneName)).toEqual(['B1']);
+    // The same next mission for both: its route (and terrain) worked out from its plan read once.
+    const items = [{ type: 'takeoff', alt: 30 }, ...Array.from({ length: 40 }, (_, i) => ({ type: 'waypoint', ...destinationPoint(HOME, 90, 50 * (i + 1)), alt: 40 })), { type: 'rtl' }];
+    const mission = (await call('POST', `/api/v2/organisations/${owner.orgId}/missions`, { name: 'Shared next', plan: { home: { ...HOME, alt: 0 }, items, rallyPoints: [], geofence: null, defaultSpeed: 8, defaultAlt: 40 } })).json();
+    for (const droneId of [drones.a1, drones.b1]) {
+      expect((await call('POST', `/api/v2/organisations/${owner.orgId}/schedules`, { missionId: mission.id, droneId, plannedAt: new Date(Date.now() + 86_400_000).toISOString() })).statusCode).toBe(201);
+    }
+    const get = s.ctx.db.get.bind(s.ctx.db);
+    let planReads = 0;
+    const spy = vi.spyOn(s.ctx.db, 'get').mockImplementation(((sql: string, ...args: unknown[]) => {
+      if (/SELECT plan\b/.test(sql) && /FROM missions/.test(sql)) planReads++;
+      return get(sql, ...(args as never[]));
+    }) as typeof s.ctx.db.get);
+    let next: any[];
+    try {
+      next = (await call('GET', `${base}?days=60`)).json().drones.map((d: any) => d.nextMission);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(planReads).toBe(1);
+    expect(next.map((n) => n.missionId)).toEqual([mission.id, mission.id]);
+    expect(next[0].route.length).toBeGreaterThan(40);
+    expect(next[1].route).toEqual(next[0].route);
+    expect(next[1].terrain).toEqual(next[0].terrain);
   });
 
   it('refuses malformed filters with 400', async () => {

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { destinationPoint, haversineDistance, newItemId, type MissionPlan, type SwarmDto } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
 import { addMember, api, recordCommands, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
@@ -231,6 +231,53 @@ describe('swarm operations', () => {
     expect((await finalState(op.id)).state).toBe('completed');
     await landed();
     expect((await call('POST', `/api/v2/organisations/${owner.orgId}/swarms/${op.id}/actions`, { action: 'resume' })).statusCode).toBe(409);
+  }, 120_000);
+
+  it('"Resume all" asked for before one of its drones was told to stop leaves that drone out – whether or not it answered the stop yet', async () => {
+    const op: SwarmDto = (await call('POST', `/api/v2/organisations/${owner.orgId}/swarms`, body({ name: 'Stop first' }))).json();
+    await call('POST', `/api/v2/organisations/${owner.orgId}/swarms/${op.id}/actions`, { action: 'start' });
+    await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 1)), 30_000);
+    expect((await call('POST', `/api/v2/organisations/${owner.orgId}/swarms/${op.id}/actions`, { action: 'pause' })).json().state).toBe('paused');
+    await waitFor(() => drones.every((d) => s.ctx.hub.droneState(d.id)?.telemetry?.mode === 'HOLD'), 10_000);
+    const hub = s.ctx.hub;
+    const me = { id: owner.userId, name: 'Olivia Owner', role: 'owner' as const };
+    const rec = recordCommands(s.ctx);
+    // Its answer to the stop – which takes it out of the operation – comes only later.
+    const swarms = s.ctx.swarms as unknown as { onCommanded: (...a: unknown[]) => void };
+    const answered = swarms.onCommanded.bind(swarms);
+    swarms.onCommanded = (...a: unknown[]) => void setTimeout(() => answered(...a), 1500);
+    // "Resume all" received – and before its turn, one of its drones is told to hold over the live link.
+    const stops = hub.stopsSentTo.bind(hub);
+    let held = false;
+    const spy = vi.spyOn(hub, 'stopsSentTo').mockImplementation((id: string) => {
+      const n = stops(id);
+      if (!held) {
+        held = true;
+        queueMicrotask(() => void hub.sendCommand(owner.orgId, drones[0]!.id, me, 'hold'));
+      }
+      return n;
+    });
+    try {
+      const resumed: SwarmDto = (await call('POST', `/api/v2/organisations/${owner.orgId}/swarms/${op.id}/actions`, { action: 'resume' })).json();
+      expect(held).toBe(true);
+      expect(resumed.state).toBe('running');
+      const first = resumed.members.find((m) => m.droneId === drones[0]!.id)!;
+      expect(first.state).toBe('detached');
+      expect(first.message).toBe('Swarm-1 was told to stop (hold, land, return or pause) after resuming was asked for – not resumed');
+      // The others go on (one ahead at a sync point waits there for the others, as always).
+      expect(resumed.members.filter((m) => m.droneId !== drones[0]!.id).map((m) => m.state).sort()).toSatisfy((states: string[]) => states.every((x) => x === 'flying' || x === 'waiting'));
+      // Its answer to the stop comes: nothing changes for it – it held, and is out of the operation.
+      await new Promise((r) => setTimeout(r, 1800));
+      expect(rec.log.filter((c) => c.droneId === drones[0]!.id).map((c) => c.command)).toEqual(['hold']);
+      expect((await call('GET', `/api/v2/organisations/${owner.orgId}/swarms/${op.id}`)).json().members.find((m: { droneId: string }) => m.droneId === drones[0]!.id).message).toBe(first.message);
+    } finally {
+      spy.mockRestore();
+      swarms.onCommanded = answered;
+      rec.restore();
+    }
+    expect((await call('POST', `/api/v2/organisations/${owner.orgId}/swarms/${op.id}/actions`, { action: 'end' })).statusCode).toBe(200);
+    for (const d of drones) await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${d.id}/commands`, { command: 'rtl' });
+    await landed();
   }, 120_000);
 
   it('lets a pilot take over one drone; the others continue without waiting for it', async () => {

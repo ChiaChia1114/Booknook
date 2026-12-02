@@ -913,6 +913,17 @@ export class Hub {
   }
 
   /**
+   * Commands stopping each drone (hold, land, return, pause) sent so far – over whichever of its
+   * links: a command received before one is not sent after it (`stopsWhenReceived`).
+   */
+  private readonly stopsByDrone = new Map<string, number>();
+
+  /** How many commands stopping the drone were sent so far (see `sendCommand`'s `stopsWhenReceived`). */
+  stopsSentTo(droneId: string): number {
+    return this.stopsByDrone.get(droneId) ?? 0;
+  }
+
+  /**
    * Sends a command on behalf of a user. Enforces permission and the control lock.
    * Resolves with the drone's first acknowledgement (or timeout).
    */
@@ -927,9 +938,23 @@ export class Hub {
      * `audit: false` for automated loops (follow-me, swarm synchronisation) that audit their start
      * and stop instead; `swarm: true` for the commands of a swarm operation to its own members.
      */
-    options: { audit?: boolean; swarm?: boolean; airspaceChecked?: { mission: NonNullable<DroneConn['mission']>; stopsSent: number } } = {},
+    options: {
+      audit?: boolean;
+      swarm?: boolean;
+      airspaceChecked?: { mission: NonNullable<DroneConn['mission']>; stopsSent: number };
+      /**
+       * `stopsSentTo(droneId)` when the command was received – before it waited for anything (an
+       * API request waits for its turns): sent no more once the drone was told to stop since.
+       */
+      stopsWhenReceived?: number;
+    } = {},
   ): Promise<CommandOutcome> {
     const reject = (message: string): Promise<CommandOutcome> => Promise.resolve({ result: 'rejected', message, delivered: false });
+    // Received before a command stopping the drone was sent (it waited for its turn meanwhile –
+    // over the live connection, the stop did not): it is not sent after the stop.
+    if (options.stopsWhenReceived !== undefined && !STOP_COMMANDS.includes(command) && this.stopsSentTo(droneId) !== options.stopsWhenReceived) {
+      return reject(`${this.drones.get(droneId)?.name ?? 'The drone'} was told to stop (hold, land, return or pause) after ${command} was received – ${command} not sent`);
+    }
     // A start being checked goes first: later commands wait for it, in order – except one stopping
     // the drone, which goes at once: neither the start nor the commands waiting for it are then sent
     // after it (see `startWaiting`).
@@ -1047,6 +1072,7 @@ export class Hub {
       this.pending.set(id, p);
       if (STOP_COMMANDS.includes(command)) {
         conn.stopsSent++;
+        this.stopsByDrone.set(droneId, this.stopsSentTo(droneId) + 1);
         // What waited for a start being checked was sent before this stop: it is not sent after it.
         for (const giveUp of [...(this.startWaiting.get(droneId) ?? [])]) giveUp(`${conn.name} was told to stop (hold, land, return or pause)`);
       }
@@ -1679,6 +1705,7 @@ export class Hub {
   /** The drone was deleted (its flights with it): its link is closed and nothing more is recorded. */
   removeDrone(droneId: string, reason = 'drone deleted'): void {
     this.deps.recorder.forget(droneId);
+    this.stopsByDrone.delete(droneId);
     const conn = this.drones.get(droneId);
     if (!conn) return;
     conn.removed = true;

@@ -147,7 +147,9 @@ describe('A flight goes on over a server restart', () => {
     const owner = await signup(s.app, { name: 'Rita Restart' });
     const call = () => api(s!.app, owner);
     const swift = (await call()('POST', `/api/v2/organisations/${owner.orgId}/drones`, { name: 'Swift', model: 'X4' })).json();
-    client = new LinkClient({ url: `${s.wsBase}/api/v2/link`, key: swift.linkKey, drone: new VirtualDrone({ home: HOME, groundAltMsl: 8, seed: 9 }), timeScale: 4 });
+    // (Its on-board log is not uploaded after landing – an upload still being taken in when the
+    // test ends would keep the server from closing for as long, under a full run's load.)
+    client = new LinkClient({ url: `${s.wsBase}/api/v2/link`, key: swift.linkKey, drone: new VirtualDrone({ home: HOME, groundAltMsl: 8, seed: 9 }), timeScale: 4, onboardLog: false });
     client.start();
     await waitFor(() => s!.ctx.hub.telemetryOf(swift.id), 10_000);
     const a = destinationPoint(HOME, 0, 250);

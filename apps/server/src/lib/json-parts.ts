@@ -17,6 +17,24 @@ const PART_CHARS = 65_536;
  * long pauses); written as it is, it is gone at the next minor collection.
  */
 export const ROW_PIECE_CHARS = 32_768;
+
+/**
+ * `text` in pieces of `max` characters at most (UTF-16 code units) – never between the two halves
+ * of a character beyond the 16-bit range (a surrogate pair: each piece is written – encoded – by
+ * itself, a half alone would be written as U+FFFD).
+ */
+export function piecesOf(text: string, max = ROW_PIECE_CHARS): string[] {
+  const out: string[] = [];
+  for (let at = 0; at < text.length; ) {
+    let end = Math.min(at + max, text.length);
+    const last = text.charCodeAt(end - 1);
+    // Not after a first half: it goes with its second half (a piece of only that half: both).
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end += end - at > 1 ? -1 : 1;
+    out.push(text.slice(at, end));
+    at = end;
+  }
+  return out;
+}
 /** Answers up to this size (bytes) are sent as one string (with their length). */
 const JOINED_BYTES = 262_144;
 

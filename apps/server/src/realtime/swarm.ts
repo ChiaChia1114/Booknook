@@ -346,7 +346,19 @@ export class SwarmService {
   // Operator actions
   // =======================================================================================
 
-  async action(orgId: string, swarmId: string, actor: SwarmActor, action: SwarmAction): Promise<SwarmDto> {
+  /** The drones of a running operation (none when it is not running here). */
+  memberDrones(swarmId: string): string[] {
+    return this.ops.get(swarmId)?.members.map((m) => m.droneId) ?? [];
+  }
+
+  /**
+   * `stopsWhenReceived`: `Hub.stopsSentTo` of its drones when the action was received (before it
+   * waited for its turns). A drone told to stop since (hold, land, return, pause – by a member) is
+   * not set flying by it, as when it had answered that stop already (it leaves the operation then,
+   * see `onCommanded`): the start is refused – every drone takes off together or none does – and
+   * resuming leaves it out (it leaves the operation).
+   */
+  async action(orgId: string, swarmId: string, actor: SwarmActor, action: SwarmAction, stopsWhenReceived?: ReadonlyMap<string, number>): Promise<SwarmDto> {
     const op = this.ops.get(swarmId);
     if (!op || op.orgId !== orgId) {
       if (this.deps.db.get('SELECT 1 FROM swarm_operations WHERE id = ? AND org_id = ?', swarmId, orgId)) throw conflict('The swarm operation has ended');
@@ -355,6 +367,12 @@ export class SwarmService {
     // Refused actions change nothing (neither the acting user nor the audit trail).
     const refusal = ACTION_REFUSAL[action](op.state);
     if (refusal) throw conflict(refusal);
+    const stoppedSince = (action === 'start' || action === 'resume') && stopsWhenReceived
+      ? op.members.filter((m) => !MEMBER_FINAL.has(m.state) && stopsWhenReceived.has(m.droneId) && this.deps.hub.stopsSentTo(m.droneId) !== stopsWhenReceived.get(m.droneId))
+      : [];
+    if (action === 'start' && stoppedSince.length) {
+      throw conflict(`${stoppedSince.map((m) => m.name).join(', ')} ${stoppedSince.length === 1 ? 'was' : 'were'} told to stop (hold, land, return or pause) after the start was asked for – not started`);
+    }
     if (action === 'start') {
       const unavailable = op.members.filter((m) => MEMBER_FINAL.has(m.state) || !this.deps.hub.droneState(m.droneId)?.online);
       if (unavailable.length) throw conflict(`Not every drone is available: ${unavailable.map((m) => `${m.name}${m.message ? ` (${m.message})` : ''}`).join(', ')}`);
@@ -401,6 +419,7 @@ export class SwarmService {
       }
       case 'resume': {
         if (op.state !== 'paused') throw conflict(`The operation cannot resume while ${op.state}`);
+        for (const m of stoppedSince) this.detach(op, m, `${m.name} was told to stop (hold, land, return or pause) after resuming was asked for – not resumed`);
         op.state = 'running';
         const minPassed = Math.min(...active().map((m) => m.syncPassed));
         await Promise.all(

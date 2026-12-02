@@ -43,7 +43,9 @@ const NotificationQuery = Type.Object({
 const ReadBody = Type.Object({ until: Type.Optional(Type.String({ format: 'date-time' })) });
 
 export function registerSwarmRoutes(app: FastifyInstance, ctx: AppContext): void {
-  const { db, swarms, notifications } = ctx;
+  const { db, swarms, notifications, hub } = ctx;
+  /** How many commands stopping each of its drones had been sent when an action was received (see `Hub.stopsSentTo`). */
+  const receivedStops = new WeakMap<object, ReadonlyMap<string, number>>();
   const tag = { tags: ['swarms'] };
 
   app.post<{ Params: Static<typeof OrgParams>; Body: Static<typeof PlanBody> }>(
@@ -86,10 +88,17 @@ export function registerSwarmRoutes(app: FastifyInstance, ctx: AppContext): void
         params: SwarmParams,
         body: ActionBody,
       },
+      // When it is received – before it waits for its turns: a drone told to stop since is not set
+      // flying by it (see `SwarmService.action`).
+      onRequest: (req, _reply, done) => {
+        const { swarmId } = req.params as Static<typeof SwarmParams>;
+        receivedStops.set(req, new Map(swarms.memberDrones(swarmId).map((id) => [id, hub.stopsSentTo(id)])));
+        done();
+      },
     },
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId, 'drone.control');
-      return swarms.action(a.orgId, req.params.swarmId, { id: a.userId, name: a.userName, role: a.role }, req.body.action as 'start');
+      return swarms.action(a.orgId, req.params.swarmId, { id: a.userId, name: a.userName, role: a.role }, req.body.action as 'start', receivedStops.get(req));
     },
   );
 

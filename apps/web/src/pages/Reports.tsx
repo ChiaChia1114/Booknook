@@ -91,6 +91,14 @@ export function ReportsPage() {
   const counted = count.data && !count.loading ? count.data : null;
   const tooMany = counted && counted.flights > counted.max ? counted : null;
   const rep = useApi<ReportDto>(counted && !tooMany ? `${base}?${params}` : null);
+  // The exports ask for the same report: only once it is known to fit in one.
+  const exportBlocked = tooMany
+    ? 'Too many flights for one report – choose a shorter period, or a fleet, drone or pilot'
+    : !counted
+      ? count.error
+        ? 'How many flights the report would cover is not known – see the message below'
+        : 'Counting the flights of the period…'
+      : null;
   const d = rep.data;
   const toggle = (s: ReportSection) => setSections((cur) => (cur.includes(s) ? cur.filter((x) => x !== s) : REPORT_SECTIONS.filter((x) => x === s || cur.includes(x))));
 
@@ -101,13 +109,13 @@ export function ReportsPage() {
         subtitle="Compliance and performance reports for any period, fleet, drone or pilot – preview them here, export the flights as CSV or open a printable report."
         actions={
           <>
-            <button className="btn" disabled={!!tooMany} title={tooMany ? 'Too many flights for one report – choose a shorter period, or a fleet, drone or pilot' : undefined} onClick={() => download(`${base}?${params}&format=csv`)}>
+            <button className="btn" disabled={!!exportBlocked} title={exportBlocked ?? undefined} onClick={() => download(`${base}?${params}&format=csv`)}>
               <FileDown /> Export CSV
             </button>
             <button
               className="btn primary"
-              disabled={!!tooMany}
-              title={tooMany ? 'Too many flights for one report – choose a shorter period, or a fleet, drone or pilot' : undefined}
+              disabled={!!exportBlocked}
+              title={exportBlocked ?? undefined}
               onClick={() => window.open(`${base}?${params}&format=html`, '_blank', 'noopener')}
             >
               <Printer /> Printable report

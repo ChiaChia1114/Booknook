@@ -1406,6 +1406,29 @@ test.describe('Athena-sky end-to-end', () => {
     await expect(page.getByRole('button', { name: 'Printable report' })).toBeDisabled();
     expect(reportAsked).toBe(false);
     await page.unroute('**/reports/flights/count?**');
+    // Nor while how many flights there are is not known yet – or could not be read.
+    let answer: () => void = () => undefined;
+    await page.route('**/reports/flights/count?**', async (route) => {
+      await new Promise<void>((r) => (answer = r));
+      await route.fallback().catch(() => undefined);
+    });
+    await page.reload();
+    const csvButton = page.getByRole('button', { name: 'Export CSV' });
+    await expect(csvButton).toBeDisabled();
+    await expect(csvButton).toHaveAttribute('title', 'Counting the flights of the period…');
+    await expect(page.getByRole('button', { name: 'Printable report' })).toBeDisabled();
+    answer();
+    await expect(csvButton).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Printable report' })).toBeEnabled();
+    await page.unroute('**/reports/flights/count?**');
+    await page.route('**/reports/flights/count?**', (route) => route.fulfill({ status: 500, json: { error: 'internal', message: 'Counting is down' } }));
+    await page.reload();
+    await expect(page.getByText('Counting is down')).toBeVisible();
+    await expect(csvButton).toBeDisabled();
+    await expect(csvButton).toHaveAttribute('title', 'How many flights the report would cover is not known – see the message below');
+    await expect(page.getByRole('button', { name: 'Printable report' })).toBeDisabled();
+    await page.unroute('**/reports/flights/count?**');
+    consoleErrors.splice(0, consoleErrors.length, ...consoleErrors.filter((e) => !/status of 500/.test(e)));
   });
 
   test('Responsive: phone and tablet navigation, panels and live console menus', async ({ page, consoleErrors }) => {

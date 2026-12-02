@@ -578,7 +578,8 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       // The public ones in effect then – found by their end (the ended ones never read: see
       // airspace/in-effect.ts) – read and written a page at a time (see json-parts.ts): many
       // reservations with long corridors never hold the server.
-      const keys = await runSliced(inEffectSteps(db, { status: 'approved', from: window.from, to: window.to, where: ' AND a.is_public = 1' }));
+      const q = { status: 'approved', where: ' AND a.is_public = 1' };
+      const keys = await runSliced(inEffectSteps(db, { ...q, from: window.from, to: window.to }));
       const body = rowsInParts<InEffectKey & { i: number }>(
         ownerOfWork(),
         (after) => {
@@ -587,8 +588,8 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
         },
         (key) => {
           // As it still is: public and approved (another's rowid never shown in its place).
-          const r = inEffectRow<any>(db, key, 'approved', 'a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.is_public, o.name AS org_name', ' JOIN organisations o ON o.id = a.org_id');
-          return r && r.is_public === 1 ? JSON.stringify(publicReservationDto(r)) : null;
+          const r = inEffectRow<any>(db, key, q, 'a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.is_public, o.name AS org_name', ' JOIN organisations o ON o.id = a.org_id');
+          return r ? JSON.stringify(publicReservationDto(r)) : null;
         },
         AUTH_PAGE,
         { before: `${JSON.stringify(window).slice(0, -1)},"reservations":[`, after: ']}' },

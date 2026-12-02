@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import { FairLock, JOBS_PER_OWNER, JOBS_WAITING_PER_MEMBER, JobSlots, Turns, jobSlots, workOwner } from '../src/lib/turns';
 import { runAtOnce, runSliced, type Steps } from '../src/lib/slice';
-import { ROW_PIECE_CHARS, hasLongList, jsonPartsSteps, partsBody, rowsInParts } from '../src/lib/json-parts';
+import { ROW_PIECE_CHARS, hasLongList, jsonPartsSteps, partsBody, piecesOf, rowsInParts } from '../src/lib/json-parts';
 
 const busy = (ms: number) => {
   const until = performance.now() + ms;
@@ -157,6 +157,26 @@ describe('long answers written in parts (lib/json-parts.ts)', () => {
     const none: string[] = [];
     for await (const part of rowsInParts<number>('reader', () => [], () => null, 10)) none.push(String(part));
     expect(JSON.parse(none.join(''))).toEqual([]);
+  });
+
+  it('a long text in pieces: never cut between the two halves of a character', () => {
+    // Every place a character beyond the 16-bit range can take at a piece's end.
+    for (let shift = 0; shift < 4; shift++) {
+      const text = `${'a'.repeat(5 + shift)}\u{1F681}b\u{1F681}\u{1F681}${'c'.repeat(7)}é`;
+      for (const max of [1, 2, 3, 4, 5, 6, 7, 8]) {
+        const pieces = piecesOf(text, max);
+        expect(pieces.join('')).toBe(text);
+        for (const p of pieces) {
+          expect(p.length).toBeGreaterThan(0);
+          expect(p.length).toBeLessThanOrEqual(Math.max(max, 2));
+          // Written by itself: the same characters (no half of a pair at either end).
+          expect(Buffer.from(p, 'utf8').toString('utf8')).toBe(p);
+        }
+      }
+    }
+    const long = `${'x'.repeat(ROW_PIECE_CHARS - 1)}\u{1F681}y`;
+    expect(piecesOf(long).map((p) => p.length)).toEqual([ROW_PIECE_CHARS - 1, 3]);
+    expect(piecesOf('')).toEqual([]);
   });
 
   it('long lists, and only those, are written in parts; a long answer is sent as a stream', () => {

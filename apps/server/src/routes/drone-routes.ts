@@ -70,24 +70,28 @@ export function batteryHealth(rates: number[]): number | null {
 export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db, hub, storage, config } = ctx;
 
-  /** The drone's next scheduled mission – its route, of a mission met before in `routes` (one answer), not read again. */
-  const nextMission = (droneId: string, routes?: Map<string, [number, number][]>): NextMissionDto | null => {
-    const r = db.get<any>(
-      `SELECT s.id, s.mission_id, s.planned_at, m.name, m.terrain, m.plan FROM schedules s JOIN missions m ON m.id = s.mission_id
+  /**
+   * The drone's next scheduled mission. Its route and terrain – of a mission met before in `routes`
+   * (one answer) – are not read again: its plan (hundreds of KB for thousands of items) is read once.
+   */
+  const nextMission = (droneId: string, routes?: Map<string, { route: [number, number][]; terrain: NextMissionDto['terrain'] }>): NextMissionDto | null => {
+    const r = db.get<{ id: string; mission_id: string; planned_at: string; name: string }>(
+      `SELECT s.id, s.mission_id, s.planned_at, m.name FROM schedules s JOIN missions m ON m.id = s.mission_id
         WHERE s.drone_id = ? AND s.status IN ('scheduled','uploaded') AND s.planned_at >= ? ORDER BY s.planned_at LIMIT 1`,
       droneId,
       new Date(Date.now() - 6 * 3_600_000).toISOString(),
     );
     if (!r) return null;
-    let route = routes?.get(r.mission_id);
-    if (!route) {
-      const path = missionPath(parseJson<MissionPlan>(r.plan, normalizePlan({})));
+    let known = routes?.get(r.mission_id);
+    if (!known) {
+      const m = db.get<{ plan: string; terrain: string | null }>('SELECT plan, terrain FROM missions WHERE id = ?', r.mission_id);
+      const path = missionPath(parseJson<MissionPlan>(m?.plan, normalizePlan({})));
       // At most ~500 points (a survey grid can have thousands): enough for a map.
       const k = Math.max(1, Math.ceil(path.length / 500));
-      route = path.filter((_, i) => i % k === 0 || i === path.length - 1).map((p) => [p.lat, p.lon] as [number, number]);
-      routes?.set(r.mission_id, route);
+      known = { route: path.filter((_, i) => i % k === 0 || i === path.length - 1).map((p) => [p.lat, p.lon] as [number, number]), terrain: parseJson(m?.terrain, null) };
+      routes?.set(r.mission_id, known);
     }
-    return { scheduleId: r.id, missionId: r.mission_id, name: r.name, plannedAt: r.planned_at, terrain: parseJson(r.terrain, null), route };
+    return { scheduleId: r.id, missionId: r.mission_id, name: r.name, plannedAt: r.planned_at, terrain: known.terrain, route: known.route };
   };
 
   const droneDto = (r: any): DroneDto => {
@@ -126,6 +130,9 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
       linkKeyPrefix: r.link_key_prefix,
     };
   };
+
+  /** How many commands stopping the drone had been sent when a command request was received (see `Hub.stopsSentTo`). */
+  const receivedStops = new WeakMap<object, number>();
 
   const DRONE_SELECT = `SELECT d.*, f.name AS fleet_name,
       (SELECT COALESCE(SUM(fl.duration_s), 0) FROM flights fl WHERE fl.drone_id = d.id) AS flight_time,
@@ -173,7 +180,7 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
       const out: FleetTracksDto['drones'] = [];
       // A few drones a turn (see pacer): hundreds of them, with their flights' tracks and their next
       // missions' routes, never hold up the server; a mission many fly next is read once.
-      const routes = new Map<string, [number, number][]>();
+      const routes = new Map<string, { route: [number, number][]; terrain: NextMissionDto['terrain'] }>();
       const pace = pacer();
       for (const d of drones) {
         await pace();
@@ -367,8 +374,11 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
     {
       schema: { tags: ['realtime'], summary: 'Send a flight command (waits for the drone acknowledgement)', params: DroneParams, body: CommandBody },
       // A member's commands – over the API as over the live connection – are within one budget
-      // (see `Hub.allowCommand`): more are refused before anything else is done for them.
+      // (see `Hub.allowCommand`): more are refused before anything else is done for them. When the
+      // command is received – before it waits for its turns: told to stop since, the drone is not
+      // sent it (see `Hub.sendCommand`).
       onRequest: async (req, reply) => {
+        receivedStops.set(req, hub.stopsSentTo((req.params as DroneP).droneId));
         const a = orgAccess(db, req, (req.params as DroneP).orgId, 'drone.control');
         if (!hub.allowCommand(a.orgId, a.userId)) await refuseTooMany(reply, 'Too many commands at once – wait a moment and try again');
       },
@@ -376,7 +386,9 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId, 'drone.control');
       loadDrone(a.orgId, req.params.droneId);
-      const r = await hub.sendCommand(a.orgId, req.params.droneId, { id: a.userId, name: a.userName, role: a.role }, req.body.command, req.body.params ?? {});
+      const r = await hub.sendCommand(a.orgId, req.params.droneId, { id: a.userId, name: a.userName, role: a.role }, req.body.command, req.body.params ?? {}, null, {
+        stopsWhenReceived: receivedStops.get(req),
+      });
       if (!r.delivered) throw conflict(r.message ?? 'Command rejected');
       return { result: r.result, message: r.message ?? null };
     },

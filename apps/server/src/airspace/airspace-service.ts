@@ -102,8 +102,9 @@ const reservationOf = (r: any): ReservationLike => ({
  */
 export function* activeReservationsSteps(db: Db, from: string, to: string, excludeId?: string, near?: BBox): Steps<ReservationLike[]> {
   const out: ReservationLike[] = [];
-  for (const key of yield* inEffectSteps(db, { status: 'approved', from, to })) {
-    const r = inEffectRow<any>(db, key, 'approved', AUTH_COLUMNS, AUTH_JOINS);
+  const q = { status: 'approved' };
+  for (const key of yield* inEffectSteps(db, { ...q, from, to })) {
+    const r = inEffectRow<any>(db, key, q, AUTH_COLUMNS, AUTH_JOINS);
     yield;
     if (!r || r.id === excludeId) continue;
     const res = reservationOf(r);
