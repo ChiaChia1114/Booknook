@@ -116,11 +116,24 @@ describe('F1 sign up, log in, password reset', () => {
       expect([known.statusCode, unknown.statusCode]).toEqual([200, 200]);
       expect(known.body).toBe(unknown.body);
       await waitFor(() => sent.includes('slowmail@example.com'));
-      // A failing mail server: still the same answer (the failure is logged).
-      s.ctx.mailer = { send: async () => Promise.reject(new Error('SMTP unreachable')) };
+      // A failing mail server: still the same answer (the failure is logged) – and the link it could
+      // not send ends (it would count toward the open ones for an hour).
+      const links = () => s.ctx.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM password_resets WHERE user_id = (SELECT id FROM users WHERE email = 'slowmail@example.com')")!.n;
+      expect(links()).toBe(1);
+      let failed = 0;
+      s.ctx.mailer = {
+        send: async () => {
+          failed++;
+          throw new Error('SMTP unreachable');
+        },
+      };
       const down = await s.app.inject({ method: 'POST', url: '/api/v2/auth/password/reset', payload: { email: 'slowmail@example.com' } });
       expect(down.statusCode).toBe(200);
       expect(down.body).toBe(unknown.body);
+      await waitFor(() => (failed === 1 && links() === 1) || undefined);
+      // However often it fails: none stays.
+      for (let i = 0; i < OPEN_RESETS_KEPT + 2; i++) await s.app.inject({ method: 'POST', url: '/api/v2/auth/password/reset', payload: { email: 'slowmail@example.com' } });
+      await waitFor(() => (failed === OPEN_RESETS_KEPT + 3 && links() === 1) || undefined);
     } finally {
       s.ctx.mailer = real;
     }
@@ -414,6 +427,28 @@ describe('F1 sign-up with e-mail confirmation (SMTP configured)', () => {
     // A link works once; the password chosen at sign-up is the account's password.
     expect((await c.app.inject({ method: 'POST', url: '/api/v2/auth/signup/confirm', payload: { token, password: 'correct-horse-battery' } })).statusCode).toBe(400);
     expect((await c.app.inject({ method: 'POST', url: '/api/v2/auth/login', payload: { email: 'nina@example.com', password: 'correct-horse-battery' } })).statusCode).toBe(200);
+  });
+
+  it('keeps no link it could not send', async () => {
+    const real = c.ctx.mailer;
+    let failed = 0;
+    const pending = () => c.ctx.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM pending_signups WHERE email = 'unsent@example.com'")!.n;
+    try {
+      c.ctx.mailer = {
+        send: async () => {
+          failed++;
+          throw new Error('SMTP unreachable');
+        },
+      };
+      expect((await signupReq('unsent@example.com')).statusCode).toBe(202);
+      await waitFor(() => (failed === 1 && pending() === 0) || undefined);
+    } finally {
+      c.ctx.mailer = real;
+    }
+    // Sent: kept.
+    expect((await signupReq('unsent@example.com')).statusCode).toBe(202);
+    await lastMail('unsent@example.com');
+    expect(pending()).toBe(1);
   });
 
   it('creates the account of whoever owns the address – not of someone who signed up with it later, and lets an invitation create the account at once', async () => {

@@ -63,6 +63,21 @@ describe('loss of separation between telemetry updates', () => {
     expect(sep[0]!.message).toMatch(/came 2 m apart horizontally and 0 m vertically/);
   });
 
+  it('reports two drones that passed each other on the antimeridian between two updates', () => {
+    const { report, created } = setup();
+    const AM = { lat: -15, lon: 180 };
+    const a = destinationPoint(AM, 0, 2);
+    // B crosses 180° (and A's position on it) between two updates, 21 m west and 21 m east of it.
+    for (let k = 0; k < 4; k++) {
+      report('a', a, 40);
+      report('b', destinationPoint(AM, 90, -63 + k * 42), 40);
+      vi.advanceTimersByTime(1000);
+    }
+    const sep = created.filter((n) => n.code === 'loss_of_separation');
+    expect(sep).toHaveLength(1);
+    expect(sep[0]!.data).toMatchObject({ horizontalM: 2, verticalM: 0 });
+  });
+
   it('does not report drones that stay apart, nor stretches across a gap in the telemetry', () => {
     const parallel = setup();
     for (let k = 0; k < 4; k++) {

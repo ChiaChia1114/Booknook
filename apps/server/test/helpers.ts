@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -109,6 +109,20 @@ export async function startServer(opts: BuildOptions & { config?: Partial<Config
 export const threadCpuMs = (): number => {
   const u = process.cpuUsage();
   return (u.user + u.system) / 1000;
+};
+
+/**
+ * How long the calling thread (the server's event loop, and the clients' in a test) has waited so
+ * far for a CPU while ready to run (ms): the time other processes kept it from running, as the
+ * kernel counts it (`/proc/thread-self/schedstat`, its second field, in ns) – 0 where it is not
+ * counted (the time is then not taken off).
+ */
+export const runQueueWaitMs = (): number => {
+  try {
+    return Number(readFileSync('/proc/thread-self/schedstat', 'utf8').split(' ')[1]) / 1e6 || 0;
+  } catch {
+    return 0;
+  }
 };
 
 /**

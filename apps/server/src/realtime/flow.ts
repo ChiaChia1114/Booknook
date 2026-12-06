@@ -4,12 +4,16 @@
  * it – whether the link is slow, far away (a long round trip) or both.
  *
  * From the acknowledgements the cloud learns the link's shortest round trip and its delivery rate –
- * also from each message: its round trip beyond the shortest is how long it held the link up at
- * most, so that its bytes tell the link's rate however far away it is (what is in flight alone
- * would tell no more than a frame a round trip on a far link). The shortest round trip is that of
- * any message of the last 10–20 s – a measurement of the round trip again never makes it longer –
- * and the messages are reckoned again whenever a shorter one is seen: on a link whose delay varies,
- * the first round trips (as long as the delay happened to be) do not make a slow link look fast.
+ * what was acknowledged over as long as it took to come, or to be sent should that have been longer
+ * (acknowledgements that come at once after a busy page do not tell a faster link) – and also from
+ * each message: its round trip beyond the shortest is how long it held the link up at most, so that
+ * its bytes tell the link's rate however far away it is (what is in flight alone would tell no more
+ * than a frame a round trip on a far link). The shortest round trip is that of any message of the
+ * last 10–20 s for a frame – a measurement of the round trip again never makes it longer – and that
+ * of a message sent while nothing was in flight for any other (a message that holds the link up a
+ * short while is not measured from one that waited in a queue); the messages are reckoned again
+ * whenever a shorter one is seen: on a link whose delay varies, the first round trips (as long as
+ * the delay happened to be) do not make a slow link look fast.
  *
  * What was sent before the viewer first acknowledged anything (the hello, the snapshot, what came
  * in the first round trip) counts from the start: until it is acknowledged – the link's first round
@@ -158,11 +162,19 @@ interface Mark {
   /** Bytes acknowledged, and when last, as this message was sent (its delivery-rate sample; what was in flight). */
   delivered: number;
   deliveredAt: number;
+  /**
+   * When the latest message acknowledged then was sent: what is acknowledged with this one was sent
+   * since – it came no faster than it was sent (acknowledgements that come at once, after a busy
+   * page or a link that holds them back, do not tell a faster link; as BBR's delivery-rate samples).
+   */
+  firstAt: number;
   /** Its own size (bytes). */
   size: number;
   /** When it leaves the link's queue, as the link's rate tells (what was sent before it going first). */
   dep: number;
   kind: SentKind;
+  /** Nothing was in flight as it was sent: nothing waited in front of it (see `clearCur`). */
+  alone: boolean;
 }
 
 /** The shortest round trip of any message (ms), and that message's size (bytes). */
@@ -171,11 +183,16 @@ interface Path {
   bytes: number;
 }
 
-/** A message acknowledged: its size, its round trip, and the shortest round trip of any message known then. */
+/**
+ * A message acknowledged: its size, its round trip, and the shortest round trip known then it is
+ * reckoned from – of any message (`clear` false: a frame), or of a message nothing waited in front
+ * of (`clear`: any other; see `FlowControl.clearCur`).
+ */
 interface Seen {
   size: number;
   rtt: number;
   path: Path;
+  clear: boolean;
 }
 
 /** A congestion: what was in flight is waited for, the rate it is delivered at measured. */
@@ -202,6 +219,8 @@ export class FlowControl {
   private sentBytes = 0;
   private lastSent: number;
   private lastAckAt: number;
+  /** When the latest message acknowledged was sent (see `Mark.firstAt`). */
+  private ackedSentAt: number;
   /** When the latest message sent leaves the link's queue (see `Mark.dep`). */
   private lastDep = 0;
   /** A message was sent once the link's rate was known: `lastDep` tells when what was sent leaves the link's queue. */
@@ -236,11 +255,24 @@ export class FlowControl {
   private pathCur: Path = { rtt: Infinity, bytes: 0 };
   private pathPrev: Path = { rtt: Infinity, bytes: 0 };
   /**
+   * The same of the messages sent while nothing was in flight (`Mark.alone`): nothing waited in
+   * front of them – what the rate a message other than a frame tells is reckoned from
+   * (`boundRate`). Such a message holds the link up for so short a while that the shortest round
+   * trip of any message, should that one have waited in a queue the whole window (behind another, as
+   * the window lets one wait), would make one that did not wait look fast: a link of 2 KiB/s was
+   * taken for three times as fast, and filled with three times what it carries. (A frame holds the
+   * link up long enough that what that one waited for matters little – and the shortest round trip
+   * of any message, of many, is not made long by a delay that varies.)
+   */
+  private clearCur: Path = { rtt: Infinity, bytes: 0 };
+  private clearPrev: Path = { rtt: Infinity, bytes: 0 };
+  /**
    * Messages acknowledged in the current and the previous window: their size, round trip, and the
-   * shortest round trip known then. The rate they tell is reckoned from the shortest round trip
-   * known now, should it be shorter (`boundRate`): one that looked shorter than it was – a delay
-   * that varies (jitter) made the first round trips long – tells a lower rate as soon as a shorter
-   * round trip is seen; one measured before the link became farther still tells what it did.
+   * shortest round trip known then they are reckoned from (`Seen`). The rate they tell is reckoned
+   * from the shortest one known now, should it be shorter (`boundRate`): one that looked shorter
+   * than it was – a delay that varies (jitter) made the first round trips long – tells a lower rate
+   * as soon as a shorter round trip is seen; one measured before the link became farther still
+   * tells what it did.
    */
   private seenCur: Seen[] = [];
   private seenPrev: Seen[] = [];
@@ -283,6 +315,13 @@ export class FlowControl {
   private probe: number | 'next' | null = null;
   private probeAt = 0;
   private probeBefore = Infinity;
+  /**
+   * After a congestion, until the round trip is measured again: the shortest round trip seen
+   * meanwhile – what a message is waited for at least (`congested`; a link that became farther is
+   * not taken for congested again), but not what may be in flight (what waited in a queue then
+   * would make it larger: the queue would stay).
+   */
+  private rttFloor = 0;
   private episode: Episode | null = null;
   /** Video is paced: bytes it may send now (they accrue at the delivery rate, a little faster). */
   private tokens = 0;
@@ -308,6 +347,7 @@ export class FlowControl {
     this.acked = first;
     this.lastSent = first;
     this.lastAckAt = early.length && first < sent ? early[0]!.at : now;
+    this.ackedSentAt = this.lastAckAt;
     this.rateWindowAt = now;
     this.tokensAt = now;
     this.sampleFrom = first;
@@ -338,14 +378,17 @@ export class FlowControl {
 
   /**
    * The rate the messages acknowledged lately tell: how long each held the link up at most is its
-   * round trip beyond the shortest of any message (what it waited for, and its acknowledgement's
-   * spacing, included) – the link carries its bytes in that time at least, however far away it is.
+   * round trip beyond the shortest – of any message for a frame, of one nothing waited in front of
+   * for any other (`clearCur`) – what it waited for, and its acknowledgement's spacing, included:
+   * the link carries its bytes in that time at least, however far away it is.
    */
   private boundRate(): number {
-    const now = this.path();
+    const clearNow = this.clear();
+    const pathNow = this.path();
     let best = 0;
     for (const list of [this.seenCur, this.seenPrev]) {
       for (const m of list) {
+        const now = m.clear ? clearNow : pathNow;
         const path = m.path.rtt <= now.rtt ? m.path : now;
         if (m.size >= BOUND_SIZE_RATIO * path.bytes) best = Math.max(best, m.size / (Math.max(0, m.rtt - path.rtt) + ACK_SPACING_MS));
       }
@@ -356,6 +399,11 @@ export class FlowControl {
   /** The shortest round trip of any message of the current and the previous window. */
   private path(): Path {
     return this.pathCur.rtt <= this.pathPrev.rtt ? this.pathCur : this.pathPrev;
+  }
+
+  /** The shortest round trip of a message sent while nothing was in flight, of the current and the previous window. */
+  private clear(): Path {
+    return this.clearCur.rtt <= this.clearPrev.rtt ? this.clearCur : this.clearPrev;
   }
 
   /**
@@ -405,6 +453,7 @@ export class FlowControl {
   /** The `n`-th message of the connection, of `bytes`, was sent at `now`. */
   sent(n: number, bytes: number, now: number, kind: SentKind = 'other'): void {
     this.lastSent = n;
+    const alone = this.sentBytes === this.ackedBytes;
     this.sentBytes += bytes;
     const rate = this.rate;
     // (While the link's rate is not known, it may wait for `MAX_DELIVERY_MS`.)
@@ -421,7 +470,7 @@ export class FlowControl {
       if (this.lastDep <= now) this.queuedFrom = n;
       dep = this.lastDep = Math.max(now, this.lastDep) + bytes / rate;
     }
-    this.marks.push({ n, at: now, bytes: this.sentBytes, delivered: this.ackedBytes, deliveredAt: this.lastAckAt, size: bytes, dep, kind });
+    this.marks.push({ n, at: now, bytes: this.sentBytes, delivered: this.ackedBytes, deliveredAt: this.lastAckAt, firstAt: this.ackedSentAt, size: bytes, dep, kind, alone });
     if (kind === 'frame') {
       this.frames++;
       this.frameBytes = bytes;
@@ -479,27 +528,35 @@ export class FlowControl {
         this.rateCur = 0;
         this.pathPrev = this.pathCur;
         this.pathCur = { rtt: Infinity, bytes: 0 };
+        this.clearPrev = this.clearCur;
+        this.clearCur = { rtt: Infinity, bytes: 0 };
         this.seenPrev = this.limitedInWindow ? this.seenCur : [...this.seenPrev, ...this.seenCur].slice(-MESSAGES_SEEN);
         this.seenCur = [];
         this.rateWindowAt = now;
         this.limitedInWindow = false;
       }
-      const dt = now - last.deliveredAt;
+      // The bytes acknowledged since this one was sent, over as long as they took to come – or to
+      // be sent, should that have been longer (`Mark.firstAt`).
+      const dt = Math.max(now - last.deliveredAt, last.at - last.firstAt);
       if (dt > 0 && last.n > this.sampleFrom && !this.episode) this.rateCur = Math.max(this.rateCur, (this.ackedBytes - last.delivered) / dt);
-      // How long a message held the link up at most: its round trip beyond the shortest of any
-      // message (what it waited for, and its acknowledgement's spacing, included) – the link carries
-      // its bytes in that time at least, however far away it is (a frame alone in flight tells no
-      // more than its bytes in a round trip otherwise). Measured from the shortest round trip of the
-      // acknowledgements before (not from one of this one, which may have waited behind the
-      // message), and reckoned again whenever a shorter one is seen (see `boundRate`).
+      this.ackedSentAt = last.at;
+      // How long a message held the link up at most: its round trip beyond the shortest – of any
+      // message for a frame, of one that nothing waited in front of for any other (`clearCur`);
+      // what it waited for, and its acknowledgement's spacing, included – the link carries its bytes
+      // in that time at least, however far away it is (a frame alone in flight tells no more than
+      // its bytes in a round trip otherwise). Measured from the round trips of the acknowledgements
+      // before (not from one of this one, which may have waited behind the message), and reckoned
+      // again whenever a shorter one is seen (see `boundRate`).
       const path = this.path();
+      const clear = this.clear();
       if (Number.isFinite(path.rtt) && !this.episode) {
         const base = Math.min(path.rtt, minRtt);
         for (const m of acked) {
           if (m.n <= this.sampleFrom) continue;
           if (m.kind === 'frame') this.framesTake = now - m.at - base > FRAME_TAKES_MS;
-          if (m.size < BOUND_SIZE_RATIO * path.bytes) continue;
-          this.seenCur.push({ size: m.size, rtt: now - m.at, path });
+          const ref = m.kind === 'frame' ? path : clear;
+          if (!Number.isFinite(ref.rtt) || m.size < BOUND_SIZE_RATIO * ref.bytes) continue;
+          this.seenCur.push({ size: m.size, rtt: now - m.at, path: ref, clear: ref === clear });
           if (this.seenCur.length > MESSAGES_SEEN) this.seenCur.shift();
         }
       }
@@ -507,6 +564,7 @@ export class FlowControl {
       if (maxRtt - Math.min(this.rttMin, path.rtt, minRtt) > QUEUE_SEEN_MS) this.queueSeen = true;
       // (The message of the shortest round trip of these is the last one sent.)
       if (minRtt < this.pathCur.rtt) this.pathCur = { rtt: minRtt, bytes: last.size };
+      for (const m of acked) if (m.alone && now - m.at < this.clearCur.rtt) this.clearCur = { rtt: now - m.at, bytes: m.size };
       this.boundRateNow = this.boundRate();
       // It left the link's queue a round trip ago at the latest: what is reckoned to wait there yet
       // is no more than that tells (a rate measured low before kept no queue that is not there) –
@@ -545,6 +603,7 @@ export class FlowControl {
       }
       this.rttMin = rtt;
       this.rttMinAt = now;
+      this.rttFloor = 0;
       this.probe = null;
       this.probeBefore = Infinity;
     }
@@ -603,9 +662,9 @@ export class FlowControl {
   /**
    * What was in flight as the link became congested is acknowledged: the link carries what it
    * delivered meanwhile (never more than before) – the rate measured before is forgotten, and so
-   * are the samples of what was in flight. Until the round trip is measured again, it is taken to
-   * be at least the shortest seen meanwhile (a link that became farther is not taken for congested
-   * again).
+   * are the samples of what was in flight. Until the round trip is measured again, a message is
+   * waited for at least the shortest seen meanwhile (`rttFloor`: a link that became farther is not
+   * taken for congested again).
    */
   private endEpisode(now: number): void {
     const e = this.episode!;
@@ -624,7 +683,8 @@ export class FlowControl {
       this.limitedInWindow = false;
     }
     this.sampleFrom = this.lastSent;
-    if (Number.isFinite(e.minRtt) && (!Number.isFinite(this.rttMin) || e.minRtt > this.rttMin)) {
+    if (Number.isFinite(e.minRtt) && Number.isFinite(this.rttMin)) this.rttFloor = Math.max(this.rttFloor, e.minRtt);
+    else if (Number.isFinite(e.minRtt)) {
       this.rttMin = e.minRtt;
       this.rttMinAt = now;
     }
@@ -637,7 +697,7 @@ export class FlowControl {
   congested(now: number): boolean {
     const oldest = this.marks[0];
     if (!oldest) return false;
-    const base = Number.isFinite(this.rttMin) ? this.rttMin : INITIAL_RTT_MS;
+    const base = Number.isFinite(this.rttMin) ? Math.max(this.rttMin, this.rttFloor) : INITIAL_RTT_MS;
     // When it should have been acknowledged at the latest: once it left the link's queue (what was
     // sent before it, and itself, at the link's rate – waited for `MAX_DELIVERY_MS` at most) and
     // the round trip passed.

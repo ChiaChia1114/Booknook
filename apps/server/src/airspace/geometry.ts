@@ -191,7 +191,7 @@ export function* checkVolumeSteps(
       severity: 'blocking',
       id: r.id,
       name: named ? r.reference : 'Reserved airspace',
-      message: `Overlaps airspace reserved by ${named ? `${r.operator} (${r.reference})` : 'another operator'} ${new Date(rFrom).toISOString().slice(11, 16)}–${new Date(rTo).toISOString().slice(11, 16)} UTC`,
+      message: `Overlaps airspace reserved by ${named ? `${r.operator} (${r.reference})` : 'another operator'} ${reservedWindow(rFrom, rTo)}`,
     });
   }
   const rank = { blocking: 0, review: 1, advisory: 2 } as const;
@@ -208,6 +208,17 @@ export function checkVolume(
   reservations: readonly ReservationLike[],
 ): ConflictDto[] {
   return runAtOnce(checkVolumeSteps(shape, floorM, ceilingM, window, zones, reservations));
+}
+
+/**
+ * A reservation's window as a conflict says it, in UTC: its start's date and time, its end's time –
+ * with its date too when that is another day ("2026-12-06 17:18–2026-12-09 17:17 UTC", not
+ * "17:18–17:17 UTC").
+ */
+export function reservedWindow(from: number, to: number): string {
+  const a = new Date(from).toISOString();
+  const b = new Date(to).toISOString();
+  return `${a.slice(0, 10)} ${a.slice(11, 16)}–${b.slice(0, 10) === a.slice(0, 10) ? '' : `${b.slice(0, 10)} `}${b.slice(11, 16)} UTC`;
 }
 
 export function verdictOf(conflicts: ConflictDto[]): 'clear' | 'review' | 'blocked' {

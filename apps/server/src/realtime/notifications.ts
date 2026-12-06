@@ -125,17 +125,24 @@ export class NotificationService {
   }
 
   /**
-   * The latest notifications (those made before `before`; only the conditions still going on:
-   * `active`), each read from an index of its own – the organisation's by time, its unresolved ones
-   * by time (migration 30) – from where the page begins: however many are kept (UTM alerts two
-   * years), however few still go on. The unread ones are counted up to `UNREAD_COUNTED`.
+   * The latest notifications (newest first – by time, then id: those of the same millisecond in a
+   * fixed order), those after a page's last one (`before` its time and `beforeId` its id: the page
+   * after it, the notifications of its millisecond included – `before` alone: those made before
+   * that time), only the conditions still going on (`active`), each read from an index of its own –
+   * the organisation's by time, its unresolved ones by time (migration 30) – from where the page
+   * begins: however many are kept (UTM alerts two years), however few still go on. The unread ones
+   * are counted up to `UNREAD_COUNTED`.
    */
-  list(orgId: string, userId: string, opts: { limit?: number; before?: string | null; active?: boolean } = {}): NotificationListDto {
+  list(orgId: string, userId: string, opts: { limit?: number; before?: string | null; beforeId?: string | null; active?: boolean } = {}): NotificationListDto {
     const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
     const args: (string | number)[] = [orgId];
     let where = 'n.org_id = ?';
     if (opts.active) where += ' AND n.resolved_at IS NULL';
-    if (opts.before) {
+    if (opts.before && opts.beforeId) {
+      // After the page's last one in the list's order: the index finds where its time begins.
+      where += ' AND n.created_at <= ? AND (n.created_at < ? OR n.id < ?)';
+      args.push(opts.before, opts.before, opts.beforeId);
+    } else if (opts.before) {
       where += ' AND n.created_at < ?';
       args.push(opts.before);
     }

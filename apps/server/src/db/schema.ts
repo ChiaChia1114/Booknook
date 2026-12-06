@@ -927,4 +927,22 @@ DELETE FROM sessions WHERE rowid IN (
   SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at DESC, rowid DESC) AS n FROM sessions) WHERE n > 100
 );
 `,
+  // 31: a volume across the antimeridian is kept with the box it has there – its east past 180°
+  // (see airspace/auth-box.ts). Earlier releases gave it every longitude, and the public safety map
+  // sent it with the answer for any area in its latitudes: the boxes of every longitude of the
+  // authorisations requested or approved are worked out again (those reaching a pole stay so).
+  (db) => {
+    for (let after = 0; ; ) {
+      const rows = db.all<{ rid: number; geometry: string }>(
+        "SELECT rowid AS rid, geometry FROM authorizations WHERE rowid > ? AND status IN ('pending', 'approved') AND min_lon <= -180 AND max_lon >= 180 ORDER BY rowid LIMIT 1000",
+        after,
+      );
+      for (const r of rows) {
+        const box = storedAuthBox(r.geometry);
+        if (box && box.maxLon - box.minLon < 360) db.run('UPDATE authorizations SET min_lon = ?, max_lon = ? WHERE rowid = ?', box.minLon, box.maxLon, r.rid);
+      }
+      if (rows.length < 1000) break;
+      after = rows[rows.length - 1]!.rid;
+    }
+  },
 ];

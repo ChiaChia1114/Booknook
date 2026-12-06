@@ -5,6 +5,7 @@ import type { AppContext } from '../context';
 import { sendJsonInParts } from '../lib/json-parts';
 import { orgAccess } from '../auth/auth';
 import { parseDate } from '../lib/util';
+import { badRequest } from '../lib/errors';
 
 const Uuid = Type.String({ format: 'uuid' });
 const OrgParams = Type.Object({ orgId: Uuid });
@@ -37,7 +38,14 @@ const ActionBody = Type.Object({
 });
 const NotificationQuery = Type.Object({
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })),
-  before: Type.Optional(Type.String({ format: 'date-time' })),
+  before: Type.Optional(Type.String({ format: 'date-time', description: 'Those made before this time – with beforeId, the page after the notification of this time and id' })),
+  beforeId: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 64,
+      description: "The id of a page's last notification (its createdAt as before): the next page – those of the same millisecond included, none twice",
+    }),
+  ),
   active: Type.Optional(Type.Boolean()),
 });
 const ReadBody = Type.Object({ until: Type.Optional(Type.String({ format: 'date-time' })) });
@@ -111,7 +119,8 @@ export function registerSwarmRoutes(app: FastifyInstance, ctx: AppContext): void
       const a = orgAccess(db, req, req.params.orgId);
       // As the times are stored (UTC, as `toISOString()` writes them – compared as text): however it was written.
       const before = req.query.before ? parseDate(req.query.before, 'before').toISOString() : null;
-      return notifications.list(a.orgId, a.userId, { limit: req.query.limit, before, active: req.query.active });
+      if (req.query.beforeId && !before) throw badRequest('beforeId goes with before (the time of the notification it is)');
+      return notifications.list(a.orgId, a.userId, { limit: req.query.limit, before, beforeId: req.query.beforeId ?? null, active: req.query.active });
     },
   );
 

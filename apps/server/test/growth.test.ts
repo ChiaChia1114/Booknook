@@ -22,7 +22,7 @@ import { analyzeFlight } from '../src/flights/analysis';
 import { loadEventsAsync } from '../src/flights/flight-service';
 import { MAX_FLIGHT_IMAGES } from '../src/routes/flight-routes';
 import { MAX_LISTED_SCHEDULES } from '../src/routes/mission-routes';
-import { addMember, api, multipart, signup, startServer, waitFor, watchedLeast, type Session, type TestServer } from './helpers';
+import { addMember, api, multipart, signup, startServer, waitFor, watched, watchedLeast, type Session, type TestServer } from './helpers';
 
 /**
  * The longest a request here may hold the event loop, and one statement of it take (ms of CPU time).
@@ -138,6 +138,39 @@ describe('an organisation of a long history', () => {
     expect((await list(`active=true&before=${deep}&limit=50`)).items.map((n) => n.id)).toEqual(latest(' AND resolved_at IS NULL AND created_at < ?', [deep], 50));
     expect((await list(`before=${deep}&limit=100`)).items.map((n) => n.id)).toEqual(latest(' AND created_at < ?', [deep], 100));
     expect((await list(`before=${iso(first)}`)).items).toEqual([]);
+    // Page after page – each after the last one of the page before (its time and id): those of the
+    // same millisecond are neither skipped nor listed twice (130 more made at once, deep down).
+    const atOnce = iso(first + 200 * DAY + 123);
+    for (let i = 0; i < 130; i++) {
+      s.ctx.db.run(
+        "INSERT INTO notifications (id, org_id, created_at, level, category, code, drone_id, title, message) VALUES (?, ?, ?, 'warning', 'drone', 'burst', ?, 'T', 'M')",
+        `burst-${String(i).padStart(3, '0')}`,
+        o.orgId,
+        atOnce,
+        drones[i % drones.length],
+      );
+    }
+    const walk = async (query: string, from: string, pages: number) => {
+      const seen: string[] = [];
+      let page = await list(`${query}&before=${from}`);
+      for (let p = 1; ; p++) {
+        seen.push(...page.items.map((n) => n.id));
+        const last = page.items.at(-1);
+        if (!last || p === pages) return seen;
+        page = await list(`${query}&before=${encodeURIComponent(last.createdAt)}&beforeId=${encodeURIComponent(last.id)}`);
+      }
+    };
+    const fromBurst = iso(first + 200 * DAY + 124);
+    expect(await walk('limit=50', fromBurst, 5)).toEqual(latest(' AND created_at < ?', [fromBurst], 250));
+    expect((await walk('limit=50', fromBurst, 5)).filter((id) => id.startsWith('burst-')).length).toBe(130);
+    // The three made at the very same time, a page of one each.
+    const ties = await walk('limit=1', iso(now - 3_600_000 + 1), 4);
+    expect(ties).toEqual(['tie-c', 'tie-b', 'tie-a', latest(' AND created_at < ?', [iso(now - 3_600_000)], 1)[0]]);
+    // Only those still going on, page after page, the same.
+    const activeFrom = iso(first + 300 * DAY);
+    expect(await walk('active=true&limit=40', activeFrom, 3)).toEqual(latest(' AND resolved_at IS NULL AND created_at < ?', [activeFrom], 120));
+    // The id of a page's last one goes with its time.
+    expect((await call('GET', `${org}/notifications?beforeId=tie-a`)).statusCode).toBe(400);
     // Read up to the eleventh latest: ten unread, counted exactly.
     const eleventh = s.ctx.db.get<{ created_at: string }>('SELECT created_at FROM notifications WHERE org_id = ? ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 12', o.orgId)!.created_at;
     expect((await call('POST', `${org}/notifications/read`, { until: eleventh })).statusCode).toBe(200);
@@ -346,7 +379,7 @@ describe('a live flight stores its events and payload records up to a bound', ()
   const rows = (s: TestServer, table: 'flight_events' | 'payload_records', flightId: string) => s.ctx.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE flight_id = ?`, flightId)!.n;
   const codes = (s: TestServer, flightId: string, code: string) => s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM flight_events WHERE flight_id = ? AND code = ?', flightId, code)!.n;
 
-  it('the earliest ones, then an event saying the later ones are not stored; the server’s own always – over a restart too', async () => {
+  it('the earliest ones, then an event saying the later ones are not stored – the server’s own counted too, over a restart; the end always', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'athena-growth-'));
     try {
       const a = await startServer({ dataDir });
@@ -359,17 +392,18 @@ describe('a live flight stores its events and payload records up to a bound', ()
       expect(flightId).toBeTruthy();
       for (let i = 0; i < MAX_LIVE_EVENTS + 20; i++) expect(a.ctx.recorder.onEvent(droneId, { level: 'info', code: 'chat', message: `event ${i}` })).toBe(flightId);
       for (let i = 0; i < MAX_LIVE_PAYLOAD_RECORDS + 7; i++) expect(a.ctx.recorder.onPayload(droneId, 'sensor', { i })).toBe(flightId);
-      // Stored at the next flush: the take-off, the drone's up to the bound, and one event for each bound reached.
-      await waitFor(() => rows(a, 'flight_events', flightId) === MAX_LIVE_EVENTS + 1, 10_000);
+      // Stored at the next flush: the take-off and the drone's up to the bound less the three kept
+      // for the end (one event for each bound reached, the flight's end).
+      await waitFor(() => rows(a, 'flight_events', flightId) === MAX_LIVE_EVENTS - 1, 10_000);
       expect(rows(a, 'payload_records', flightId)).toBe(MAX_LIVE_PAYLOAD_RECORDS);
-      expect(codes(a, flightId, 'chat')).toBe(MAX_LIVE_EVENTS - 2);
+      expect(codes(a, flightId, 'chat')).toBe(MAX_LIVE_EVENTS - 4);
       expect(codes(a, flightId, 'events_not_stored')).toBe(1);
       expect(codes(a, flightId, 'payload_not_stored')).toBe(1);
       expect(a.ctx.db.get<{ message: string }>("SELECT message FROM flight_events WHERE flight_id = ? AND code = 'events_not_stored'", flightId)!.message).toBe(
         `Later events of this flight are not stored (at most ${MAX_LIVE_EVENTS.toLocaleString('en')} a flight)`,
       );
       // The earliest are kept.
-      expect(a.ctx.db.get<{ m: string }>("SELECT MAX(CAST(substr(message, 7) AS INTEGER)) AS m FROM flight_events WHERE flight_id = ? AND code = 'chat'", flightId)!.m).toBe(MAX_LIVE_EVENTS - 3);
+      expect(a.ctx.db.get<{ m: string }>("SELECT MAX(CAST(substr(message, 7) AS INTEGER)) AS m FROM flight_events WHERE flight_id = ? AND code = 'chat'", flightId)!.m).toBe(MAX_LIVE_EVENTS - 5);
       // The server stops while the drone flies; it reports again after the restart, still flying.
       await a.close();
       const b = await startServer({ dataDir });
@@ -380,14 +414,15 @@ describe('a live flight stores its events and payload records up to a bound', ()
         for (let i = 0; i < 50; i++) b.ctx.recorder.onEvent(droneId, { level: 'warning', code: 'chat', message: `later ${i}` });
         for (let i = 0; i < 50; i++) b.ctx.recorder.onPayload(droneId, 'sensor', { later: i });
         b.ctx.recorder.onTelemetry(ctx, telemetry(t1 + 2000, false, false), t1 + 2000);
-        // Nothing more of the drone's, no second notice; the restart and the end are stored.
-        expect(codes(b, flightId, 'chat')).toBe(MAX_LIVE_EVENTS - 2);
+        // Nothing more of the drone's, nor the server's (the restart is beyond the bound too), no
+        // second notice; the end is stored – the bound reached.
+        expect(codes(b, flightId, 'chat')).toBe(MAX_LIVE_EVENTS - 4);
         expect(codes(b, flightId, 'events_not_stored')).toBe(1);
         expect(codes(b, flightId, 'payload_not_stored')).toBe(1);
-        expect(codes(b, flightId, 'server_restart')).toBe(1);
+        expect(codes(b, flightId, 'server_restart')).toBe(0);
         expect(codes(b, flightId, 'flight_end')).toBe(1);
         expect(rows(b, 'payload_records', flightId)).toBe(MAX_LIVE_PAYLOAD_RECORDS);
-        expect(rows(b, 'flight_events', flightId)).toBe(MAX_LIVE_EVENTS + 3);
+        expect(rows(b, 'flight_events', flightId)).toBe(MAX_LIVE_EVENTS);
         // A later flight of the drone starts afresh.
         const t2 = Date.now() + 10_000;
         b.ctx.recorder.onTelemetry(ctx, telemetry(t2, true, true), t2);
@@ -403,6 +438,39 @@ describe('a live flight stores its events and payload records up to a bound', ()
       }
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('a link that drops and comes back again and again: its events count – no more than the bound however often', async () => {
+    const s = await startServer();
+    try {
+      const u = await signup(s.app, { name: 'Fla Pping' });
+      const droneId = (await api(s.app, u)('POST', `/api/v2/organisations/${u.orgId}/drones`, { name: 'Flappy' })).json().id as string;
+      const ctx = { orgId: u.orgId, droneId, pilotId: u.userId, missionId: null };
+      const t0 = Date.now();
+      s.ctx.recorder.onTelemetry(ctx, telemetry(t0, true, true), t0);
+      const flightId = s.ctx.recorder.activeFlightId(droneId)!;
+      // Each drop and return within the grace period: a "link lost" and a "link restored".
+      for (let i = 0; i < MAX_LIVE_EVENTS; i++) {
+        s.ctx.recorder.onDisconnect(droneId);
+        s.ctx.recorder.onReconnect(droneId);
+      }
+      // Still shown live and sent to webhooks: the flight's id for each event.
+      expect(s.ctx.recorder.onEvent(droneId, { level: 'info', code: 'chat', message: 'after the flaps' })).toBe(flightId);
+      const t1 = Date.now();
+      s.ctx.recorder.onTelemetry(ctx, telemetry(t1, false, false), t1);
+      expect(s.ctx.recorder.activeFlightId(droneId)).toBeNull();
+      // The take-off, the link's events up to the bound less the three kept for the end, the notice
+      // and the end (the payload's notice was not needed).
+      expect(rows(s, 'flight_events', flightId)).toBe(MAX_LIVE_EVENTS - 1);
+      expect(codes(s, flightId, 'takeoff')).toBe(1);
+      expect(codes(s, flightId, 'link_lost') + codes(s, flightId, 'link_restored')).toBe(MAX_LIVE_EVENTS - 4);
+      expect(codes(s, flightId, 'link_lost')).toBe((MAX_LIVE_EVENTS - 4) / 2);
+      expect(codes(s, flightId, 'chat')).toBe(0);
+      expect(codes(s, flightId, 'events_not_stored')).toBe(1);
+      expect(codes(s, flightId, 'flight_end')).toBe(1);
+    } finally {
+      await s.close();
     }
   }, 60_000);
 });
@@ -458,7 +526,9 @@ describe("a flight's images and payload records", () => {
     expect(files()).toBe(before);
     expect((await upload(3)).statusCode).toBe(201);
     expect(images()).toBe(MAX_FLIGHT_IMAGES);
-    expect((await upload(1)).statusCode).toBe(409);
+    const one = await upload(1);
+    expect(one.statusCode).toBe(409);
+    expect(one.json().message).toBe(`A flight holds at most ${MAX_FLIGHT_IMAGES.toLocaleString('en')} images – this one has ${MAX_FLIGHT_IMAGES.toLocaleString('en')}, 1 more does not fit`);
     // In the order they were taken (none known first), then uploaded – as one statement reads them.
     const order = s.ctx.db.all<{ id: string; filename: string; captured_at: string | null; lat: number; lon: number; alt_msl: number }>(
       'SELECT id, filename, captured_at, lat, lon, alt_msl FROM payload_images WHERE flight_id = ? ORDER BY captured_at, created_at, rowid',
@@ -720,6 +790,10 @@ describe("an organisation's scheduled operations and firmware updates – many o
       createdAt: from,
     });
     expect((await list(`${org}/schedules?${period}&limit=${MAX_LISTED_SCHEDULES}`)).map((r) => r.id)).toEqual(planned.slice(0, MAX_LISTED_SCHEDULES).map((p) => p.id));
+    // Their order read a thousand at a time: no statement gives more rows, however many are listed.
+    const most = await watched(s.ctx.db, () => call('GET', `${org}/schedules?${period}&limit=${MAX_LISTED_SCHEDULES}`));
+    expect(most.value.statusCode).toBe(200);
+    expect(Math.max(...most.ran.map((r) => r.rows))).toBe(1000);
     // One drone's – all 4000 of the period, from its own index.
     expect((await list(`${org}/schedules?${period}&droneId=${drones[1]}&limit=${MAX_LISTED_SCHEDULES}`)).map((r) => r.id)).toEqual(planned.filter((p) => p.drone === 1).map((p) => p.id));
     // A period beginning and ending among operations planned at the same time: those planned within it.

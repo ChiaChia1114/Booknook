@@ -12,7 +12,7 @@ import { overlaps, tagName, textWidth, type Rect } from '../lib/labels';
 import 'cesium/Build/Cesium/Widgets/widgets.css';
 import type { AirspaceZoneDto, MissionPlan, ZoneType } from '@athena-sky/shared';
 import { liveTraffic, trafficColor, trafficLabel } from '../lib/traffic';
-import { airframeById, centroidOf, destinationPoint, haversineDistance, missionPath } from '@athena-sky/shared';
+import { airframeById, centroidOf, destinationPoint, haversineDistance, lerpLon, missionPath } from '@athena-sky/shared';
 import type { DroneView } from '../api/live';
 import { TERRAIN_LABEL, createViewer, droneModelUri, droneOrientation, framedCamera, setImagery, terrainHeights, type ClientConfig, type DroneModel, type ImageryKind, type ScreenPadding, type TerrainKind } from '../lib/cesium';
 import { DataNotice, ImageryNotice, useImageryStatus } from './ImageryNotice';
@@ -685,7 +685,7 @@ export default function Live3D(props: Live3DProps) {
         return {
           at: t,
           lat: a.lat + (b.lat - a.lat) * f,
-          lon: a.lon + (b.lon - a.lon) * f,
+          lon: lerpLon(a.lon, b.lon, f),
           altRel: a.altRel + (b.altRel - a.altRel) * f,
           heading: lerpAngle(a.heading, b.heading, f),
           pitch: a.pitch + (b.pitch - a.pitch) * f,

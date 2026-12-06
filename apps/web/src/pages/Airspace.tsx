@@ -1,7 +1,7 @@
 import { ExternalLink } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { AirspaceCheckDto, AirspaceProviderDto, AirspaceZoneDto, AuthGeometry, AuthorizationDto, DroneDto, FlightAuthorityStatusDto, WeatherDto, ZoneGeometry, ZoneType } from '@athena-sky/shared';
-import { ZONE_TYPES, bufferPolyline, type LatLon, hasVisibleText } from '@athena-sky/shared';
+import { ZONE_TYPES, bufferPolyline, type LatLon, hasVisibleText, unwrapLons } from '@athena-sky/shared';
 import { api, errorMessage } from '../api/client';
 import { useApi, useInterval, useLateNotice, useStillShown } from '../hooks';
 import { useAuth, useOrgId } from '../state/auth';
@@ -32,6 +32,13 @@ const ZONE_LABEL: Record<ZoneType, string> = {
   hazard_powerline: 'Power line (hazard)',
   hazard_obstacle: 'Obstacle (hazard)',
 };
+
+/**
+ * A shape's points on the flat map: the short way round from its first, as it is checked
+ * (`unwrapLons`) – what the map is fitted to: one across the antimeridian across it, not round the
+ * world. (The map draws shapes so too: see `worldCopies`.)
+ */
+export const flatPoints = (points: LatLon[]): [number, number][] => unwrapLons(points).map((p) => [p.lat, p.lon]);
 
 /** Converts zones into map layers. */
 export function zoneLayers(zones: AirspaceZoneDto[]): { polygons: MapPolygon[]; circles: MapCircle[]; lines: MapLine[] } {
@@ -280,7 +287,7 @@ export function AirspacePage() {
             fitKey={zones.data ? 'zones' : undefined}
             fit={[
               ...(zones.data ?? []).flatMap((z) =>
-                z.geometry.kind === 'polygon' ? z.geometry.polygon.map((p) => [p.lat, p.lon] as [number, number]) : z.geometry.kind === 'circle' ? [[z.geometry.center.lat, z.geometry.center.lon] as [number, number]] : z.geometry.line.map((p) => [p.lat, p.lon] as [number, number]),
+                z.geometry.kind === 'polygon' ? flatPoints(z.geometry.polygon) : z.geometry.kind === 'circle' ? [[z.geometry.center.lat, z.geometry.center.lon] as [number, number]] : flatPoints(z.geometry.line),
               ),
               ...(drones.data ?? []).filter((d) => d.lastPosition).map((d) => [d.lastPosition!.lat, d.lastPosition!.lon] as [number, number]),
             ]}

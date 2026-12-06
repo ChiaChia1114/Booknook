@@ -17,7 +17,7 @@ import { inEffectRow, inEffectSteps } from '../airspace/in-effect';
 import { boxesOverlap, grow, shapeBox } from '../airspace/zone-index';
 import { getOrgSettings } from '../orgs/org-service';
 import { MAX_ANALYSIS_SAMPLES, addEvent, analyzeFlight, emptyEventSummary, type EventSummary } from './analysis';
-import { flownFrom, missionPath, normalizePlan, routeDeviationSteps, type AnalysisFinding } from '@athena-sky/shared';
+import { flownFrom, missionPath, normalBox, normalizePlan, routeDeviationSteps, unwrapLon, type AnalysisFinding } from '@athena-sky/shared';
 import { checkCompliance, checkComplianceAsync, type ComplianceInput } from './compliance';
 import type { GeofencePeriod } from './recorder';
 import { nowIso } from '../lib/util';
@@ -563,21 +563,27 @@ function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: strin
       auths.push({ reference: a.reference, geometry, maxAltM: a.max_alt_m, scope: a.drone_id ? 'drone' : 'org', missionId: a.mission_id, startAt, endAt });
     },
   );
-  // Airspace other operators had reserved during the flight (named only when public) – near it.
+  // Airspace other operators had reserved during the flight (named only when public) – near it (its
+  // longitudes the short way round from the first, as `bboxOf` takes them: across the antimeridian
+  // too).
   let box: BBox | null = null;
+  let ref = 0;
   for (let i = 0; i < samples.length; i++) {
     if ((i & 8191) === 8191) yield;
     const p = samples[i]!;
     if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon)) continue;
-    if (!box) box = { minLat: p.lat, maxLat: p.lat, minLon: p.lon, maxLon: p.lon };
-    else {
+    if (!box) {
+      box = { minLat: p.lat, maxLat: p.lat, minLon: p.lon, maxLon: p.lon };
+      ref = p.lon;
+    } else {
+      const lon = unwrapLon(p.lon, ref);
       if (p.lat < box.minLat) box.minLat = p.lat;
       if (p.lat > box.maxLat) box.maxLat = p.lat;
-      if (p.lon < box.minLon) box.minLon = p.lon;
-      if (p.lon > box.maxLon) box.maxLon = p.lon;
+      if (lon < box.minLon) box.minLon = lon;
+      if (lon > box.maxLon) box.maxLon = lon;
     }
   }
-  const near = box ? grow(box, RESERVATION_NEAR_M) : null;
+  const near = box ? grow(normalBox(box), RESERVATION_NEAR_M) : null;
   const operators = new Map<string, string>();
   const reservations: NonNullable<ComplianceInput['reservations']> = [];
   if (near) {

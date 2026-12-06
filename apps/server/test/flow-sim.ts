@@ -44,6 +44,8 @@ export interface SimOptions {
   early?: number[];
   /** The viewer does not say it acknowledges what it receives: flow control starts at its first acknowledgement. */
   flowFromAck?: boolean;
+  /** Size of the other messages, one a second (the answers to the page's probes: about 80 bytes). */
+  otherBytes?: number;
 }
 
 export interface Run {
@@ -70,6 +72,8 @@ export interface Run {
   congestedAt: number[];
   /** The link's rate as the flow control reckons it (bytes per ms), each second. */
   rates: { t: number; rate: number }[];
+  /** The link's shortest round trip as the flow control reckons it (ms), each second. */
+  rtts: { t: number; rtt: number }[];
 }
 
 export const DRONES = 3;
@@ -118,6 +122,7 @@ export function simulate(link: LinkSpec, opts: SimOptions): Run {
   const frameGot: number[] = [];
   const congestedAt: number[] = [];
   const rates: { t: number; rate: number }[] = [];
+  const rtts: { t: number; rtt: number }[] = [];
   let wasCongested = false;
   let busyUntil = 0;
 
@@ -186,7 +191,7 @@ export function simulate(link: LinkSpec, opts: SimOptions): Run {
       }
     }
     // Other messages now and then (answers to the viewer's probes, events).
-    if (now % 1000 === 500) transmit(now, 120, 'other', now, -1);
+    if (now % 1000 === 500) transmit(now, opts.otherBytes ?? 80, 'other', now, -1);
     // The viewer: what arrives, unless the page is busy.
     const busy = now < busyUntil || link.busy?.some(([a, b]) => now >= a && now < b);
     while (!busy && now >= busyUntil && toViewer.length && toViewer[0]!.arrive <= now) {
@@ -215,7 +220,10 @@ export function simulate(link: LinkSpec, opts: SimOptions): Run {
       acks.push({ arrive: now + link.up + jitter(0.3), n: received });
     }
     if (now >= warmup && now % 250 === 0) for (const t of newest) ages.push({ t: now, age: now - t });
-    if (now % 1000 === 0) rates.push({ t: now, rate: flow?.rate ?? 0 });
+    if (now % 1000 === 0) {
+      rates.push({ t: now, rate: flow?.rate ?? 0 });
+      rtts.push({ t: now, rtt: flow?.rttMin ?? Infinity });
+    }
   }
   const sorted = ages.map((a) => a.age).sort((a, b) => a - b);
   const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))]!;
@@ -232,6 +240,7 @@ export function simulate(link: LinkSpec, opts: SimOptions): Run {
     ages,
     congestedAt,
     rates,
+    rtts,
     frameShareBetween: (from, to) => {
       const taken = frameTaken.filter((t) => t >= from && t < to).length;
       return taken ? frameGot.filter((t) => t >= from && t < to).length / taken : 0;

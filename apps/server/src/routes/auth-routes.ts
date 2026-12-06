@@ -179,11 +179,17 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
       );
     });
     const link = `${config.publicUrl}/signup/confirm?token=${encodeURIComponent(token)}`;
-    await ctx.mailer.send(
-      email,
-      'Confirm your Athena-sky account',
-      `Hello ${name},\n\nConfirm your e-mail address to create your Athena-sky account (the link is valid for 24 hours; you will be asked for the password you chose when signing up):\n${link}\n\nIf you did not sign up, you can ignore this e-mail.`,
-    );
+    try {
+      await ctx.mailer.send(
+        email,
+        'Confirm your Athena-sky account',
+        `Hello ${name},\n\nConfirm your e-mail address to create your Athena-sky account (the link is valid for 24 hours; you will be asked for the password you chose when signing up):\n${link}\n\nIf you did not sign up, you can ignore this e-mail.`,
+      );
+    } catch (err) {
+      // A link never sent ends: it would take the place of one sent among the newest kept.
+      db.run('DELETE FROM pending_signups WHERE id = ?', sha256Hex(token));
+      throw err;
+    }
   };
 
   app.post<{ Body: Static<typeof SignupConfirmBody> }>(
@@ -307,11 +313,17 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
         });
         if (!added) return;
         const link = `${config.publicUrl}/reset-password?token=${encodeURIComponent(token)}`;
-        await ctx.mailer.send(
-          user.email,
-          'Athena-sky password reset',
-          `Hello ${user.name},\n\nUse the link below to choose a new password (valid for 1 hour):\n${link}\n\nIf you did not request this, you can ignore this e-mail.`,
-        );
+        try {
+          await ctx.mailer.send(
+            user.email,
+            'Athena-sky password reset',
+            `Hello ${user.name},\n\nUse the link below to choose a new password (valid for 1 hour):\n${link}\n\nIf you did not request this, you can ignore this e-mail.`,
+          );
+        } catch (err) {
+          // A link never sent ends: it would count toward the open ones for an hour.
+          db.run('DELETE FROM password_resets WHERE id = ?', sha256Hex(token));
+          throw err;
+        }
       });
       return { ok: true };
     },

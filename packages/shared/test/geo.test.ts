@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
+  bboxOf,
+  boxesOverlap,
   bufferPolyline,
+  centroidOf,
   circlePolygon,
   destinationPoint,
   distancePointToPolylineM,
   haversineDistance,
   initialBearing,
   LocalProjection,
+  lerpLon,
+  normalBox,
   pointInPolygon,
   pointShapeDistance,
   shapeDistanceM,
@@ -15,6 +20,7 @@ import {
   polygonAreaM2,
   segmentCrossesPolygon,
   shapesOverlap,
+  unwrapLons,
 } from '../src/geo';
 
 const LONDON = { lat: 51.5074, lon: -0.1278 };
@@ -160,5 +166,76 @@ describe('distances of many points from one shape', () => {
     expect(shapeNearBox({ kind: 'point', point: destinationPoint(HOME_, 0, 5000), radiusM: 400 }, box)).toBe(false);
     expect(shapeNearBox({ kind: 'point', point: destinationPoint(HOME_, 0, 5000), radiusM: 4000 }, box)).toBe(true);
     expect(shapeNearBox({ kind: 'polygon', polygon: star }, { minLat: 10, maxLat: 11, minLon: 10, maxLon: 11 })).toBe(false);
+  });
+});
+
+describe('across the antimeridian', () => {
+  const box = (minLat: number, maxLat: number, minLon: number, maxLon: number) => ({ minLat, maxLat, minLon, maxLon });
+  const at = (lat: number, lon: number) => box(lat, lat, lon, lon);
+
+  it('takes longitudes the short way round from the first point (boxes, lines, means)', () => {
+    expect(unwrapLons([{ lat: 0, lon: 179 }, { lat: 0, lon: -179 }]).map((p) => p.lon)).toEqual([179, 181]);
+    expect(unwrapLons([{ lat: 0, lon: -179 }, { lat: 0, lon: 179 }]).map((p) => p.lon)).toEqual([-179, -181]);
+    // Across 180°, from either side: a box 2° wide whose west is 179°E – not the 358° between.
+    expect(bboxOf([{ lat: -15, lon: 179 }, { lat: -14, lon: -179 }])).toEqual(box(-15, -14, 179, 181));
+    expect(bboxOf([{ lat: -15, lon: -179 }, { lat: -14, lon: 179 }])).toEqual(box(-15, -14, 179, 181));
+    expect(bboxOf([{ lat: 1, lon: 10 }, { lat: 2, lon: 20 }])).toEqual(box(1, 2, 10, 20));
+    // The middle of a shape across 180° is on it, not on the other side of the Earth.
+    expect(Math.abs(centroidOf([{ lat: -10, lon: 170 }, { lat: -10, lon: -170 }, { lat: -20, lon: -170 }, { lat: -20, lon: 170 }])!.lon)).toBe(180);
+    expect(centroidOf([{ lat: 0, lon: 179 }, { lat: 0, lon: -177 }])).toEqual({ lat: 0, lon: -179 });
+    expect(centroidOf([{ lat: 0, lon: 10 }, { lat: 2, lon: 20 }])).toEqual({ lat: 1, lon: 15 });
+    // And so is a point between two either side of it.
+    expect(lerpLon(179, -179, 0.25)).toBeCloseTo(179.5, 9);
+    expect(lerpLon(-179, 179, 0.25)).toBeCloseTo(-179.5, 9);
+    expect(Math.abs(lerpLon(179.9, -179.9, 0.5))).toBeCloseTo(180, 9);
+    expect(lerpLon(10, 20, 0.5)).toBe(15);
+  });
+
+  it('boxes overlap across 180°, past ±180° and round the world – and only there', () => {
+    const across = box(-20, -10, 170, 190);
+    expect(boxesOverlap(across, at(-15, 175))).toBe(true);
+    expect(boxesOverlap(across, at(-15, -175))).toBe(true);
+    expect(boxesOverlap(at(-15, -175), across)).toBe(true);
+    expect(boxesOverlap(across, at(-15, 0))).toBe(false);
+    expect(boxesOverlap(across, at(-15, 165))).toBe(false);
+    expect(boxesOverlap(across, at(-15, -165))).toBe(false);
+    expect(boxesOverlap(across, at(-25, 175))).toBe(false);
+    // A box grown west past -180° (from a point at -179.9°) reaches 179.95°E.
+    expect(boxesOverlap(box(-1, 1, -180.1, -179.8), at(0, 179.95))).toBe(true);
+    expect(boxesOverlap(box(-1, 1, -180.1, -179.8), at(0, 179.85))).toBe(false);
+    // A box a whole turn wide (or more, or not a number) is every longitude.
+    expect(normalBox(box(0, 1, -200, 200))).toEqual(box(0, 1, -180, 180));
+    expect(normalBox(box(0, 1, NaN, 5))).toEqual(box(0, 1, -180, 180));
+    expect(boxesOverlap(box(0, 1, -200, 200), at(0.5, 123))).toBe(true);
+    expect(boxesOverlap(box(0, 1, 100, 470), at(0.5, 20))).toBe(true);
+    // A west past ±180° is taken a turn round; the box stays as wide.
+    expect(normalBox(box(0, 1, -181, -179))).toEqual(box(0, 1, 179, 181));
+    expect(normalBox(box(0, 1, 185, 186))).toEqual(box(0, 1, -175, -174));
+    // Boxes far from 180° as they always were.
+    expect(boxesOverlap(box(0, 1, 10, 20), box(0.5, 2, 19, 30))).toBe(true);
+    expect(boxesOverlap(box(0, 1, 10, 20), box(0.5, 2, 21, 30))).toBe(false);
+  });
+
+  it('say whether a shape across 180°, or near it, can come near a box', () => {
+    const near = (lon: number) => box(-15.01, -14.99, lon, lon + 0.01);
+    // A cylinder at 179.99°E 2.1 km from a box at 179.99°W: near with a 3 km radius, not with 500 m.
+    expect(shapeNearBox({ kind: 'point', point: { lat: -15, lon: 179.99 }, radiusM: 3000 }, box(-15.01, -14.99, -179.99, -179.95))).toBe(true);
+    expect(shapeNearBox({ kind: 'point', point: { lat: -15, lon: 179.99 }, radiusM: 500 }, box(-15.01, -14.99, -179.99, -179.95))).toBe(false);
+    // A corridor across 180° comes near boxes on its way, either side – not near ones round the world.
+    const corridor: Shape = { kind: 'line', line: [{ lat: -15, lon: 179.5 }, { lat: -15, lon: -179.5 }], radiusM: 50 };
+    expect(shapeNearBox(corridor, near(179.9))).toBe(true);
+    expect(shapeNearBox(corridor, near(-179.7))).toBe(true);
+    expect(shapeNearBox(corridor, near(0))).toBe(false);
+    expect(shapeNearBox(corridor, near(179))).toBe(false);
+    // And a polygon across it, the same way.
+    const polygon: Shape = { kind: 'polygon', polygon: [{ lat: -10, lon: 170 }, { lat: -10, lon: -170 }, { lat: -20, lon: -170 }, { lat: -20, lon: 170 }] };
+    expect(shapeNearBox(polygon, near(175))).toBe(true);
+    expect(shapeNearBox(polygon, near(-175))).toBe(true);
+    expect(shapeNearBox(polygon, near(0))).toBe(false);
+    // Distances across 180° are those on the Earth.
+    expect(shapeDistanceM(corridor, { kind: 'point', point: { lat: -15, lon: -179.99 }, radiusM: 0 })).toBeLessThan(0);
+    expect(Math.abs(pointShapeDistance(polygon, 0)({ lat: -15, lon: 179.99 }))).toBe(0);
+    expect(Math.abs(pointShapeDistance(polygon, 0)({ lat: -15, lon: -175 }))).toBe(0);
+    expect(pointShapeDistance(polygon)({ lat: -15, lon: 0 })).toBeGreaterThan(1_000_000);
   });
 });

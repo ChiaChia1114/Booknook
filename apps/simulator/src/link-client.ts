@@ -45,6 +45,8 @@ export interface LinkClientOptions {
 const PHYSICS_HZ = 20;
 
 export class LinkClient {
+  /** A stalled camera: while true it sends no video frame (the drone's telemetry goes on). */
+  cameraStalled = false;
   private ws: WebSocket | null = null;
   private physics: ReturnType<typeof setInterval> | null = null;
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
@@ -243,7 +245,7 @@ export class LinkClient {
     const world = this.world;
     this.videoTimer = setInterval(() => {
       const ws = this.ws;
-      if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 2_000_000 || !this.renderer) return;
+      if (this.cameraStalled || !ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 2_000_000 || !this.renderer) return;
       const t = this.opts.drone.telemetry();
       const jpeg = this.renderer.render(t, world.anchor, world.targetsAt(t.t));
       // Taken at the time of the pose it shows – the drone's clock, as its telemetry.

@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { encodeLinkVideoFrame, decodeLiveVideoFrame } from '@athena-sky/shared';
 import { HOLD_AFTER_MS, INITIAL_LATEST_WINDOW } from '../src/realtime/flow';
-import { addMember, api, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
+import { addMember, api, runQueueWaitMs, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 /** The test drone's clock runs a minute ahead of the cloud's. */
 const SKEW_MS = 60_000;
@@ -448,12 +448,19 @@ describe('Live link: no viewer can load a drone\'s link', () => {
     // The pilot.
     const pilot = await viewer();
     const rtts: number[] = [];
+    // The time each took – less the time other processes (the other test files') kept this one from
+    // running meanwhile: the cloud, the drone, the pilot and the flooder all run in this thread, so
+    // the work of the flood is counted, a busy machine is not.
+    const waits: number[] = [];
     const command = async (i: number) => {
       const requestId = `pilot-${i}`;
       const sent = Date.now();
+      const waited = runQueueWaitMs();
       pilot.send({ type: 'command', droneId: d.id, requestId, command: 'hold', params: {} });
       await pilot.wait((m) => m.type === 'ack' && m.requestId === requestId && m.result === 'accepted', 5000);
-      rtts.push(Date.now() - sent);
+      const wait = runQueueWaitMs() - waited;
+      waits.push(wait);
+      rtts.push(Date.now() - sent - wait);
     };
     await command(0);
     // Each connection floods commands: the cloud looks at the memberships no more often than a
@@ -481,7 +488,7 @@ describe('Live link: no viewer can load a drone\'s link', () => {
       db.get = get;
     }
     // The pilot's commands went through at once (the drone answers at once)…
-    expect(Math.max(...rtts)).toBeLessThan(300);
+    expect(Math.max(...rtts), `waited for a CPU meanwhile: ${waits.map((w) => w.toFixed(0)).join(', ')} ms`).toBeLessThan(300);
     // …the flooder's were refused at once, at most as many as a member may send (the rest ignored),
     // and the drone got none of them.
     const refused = open.flatMap((c) => c.messages.filter((m) => m.type === 'ack' && String(m.requestId).startsWith('f-')));

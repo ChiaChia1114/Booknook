@@ -94,36 +94,100 @@ export function interpolateLatLon(a: LatLon, b: LatLon, f: number): LatLon {
   return { lat: a.lat + (b.lat - a.lat) * f, lon: normalizeLon(a.lon + dLon * f) };
 }
 
+/**
+ * The points with their longitudes taken the short way round from `ref` (the first point's, by
+ * default) – as `LocalProjection`, and so every check, takes them: a line across the antimeridian
+ * goes on east past 180° (or west past -180°), not back round the world. For boxes and flat maps,
+ * where longitudes 360° apart are the same place; the points within 180° of `ref` stay as they are.
+ */
+export function unwrapLons<T extends LatLon>(points: readonly T[], ref: number | undefined = points[0]?.lon): T[] {
+  if (ref === undefined) return [];
+  return points.map((p) => {
+    const lon = unwrapLon(p.lon, ref);
+    return lon === p.lon ? p : { ...p, lon };
+  });
+}
+
+/** A longitude taken the short way round from `ref` (see `unwrapLons`): within 180° of it. */
+export function unwrapLon(lon: number, ref: number): number {
+  const d = lon - ref;
+  return d >= -180 && d < 180 ? lon : ref + normalizeLon(d);
+}
+
+/**
+ * The longitude a fraction `f` of the way from `a` to `b` – the short way round: between 179.9° and
+ * -179.9° it is near 180°, not near 0°.
+ */
+export function lerpLon(a: number, b: number, f: number): number {
+  const lon = a + (unwrapLon(b, a) - a) * f;
+  return lon >= -180 && lon <= 180 ? lon : normalizeLon(lon);
+}
+
 export function polylineLengthM(points: LatLon[]): number {
   let total = 0;
   for (let i = 1; i < points.length; i++) total += haversineDistance(points[i - 1]!, points[i]!);
   return total;
 }
 
-export function bboxOf(points: LatLon[]): BBox | null {
+/**
+ * The box of points – their longitudes the short way round from the first, as every check takes a
+ * shape (`unwrapLons`): the box of one across the antimeridian is across it (its east past 180°,
+ * see `normalBox`), not the rest of the world.
+ */
+export function bboxOf(points: readonly LatLon[]): BBox | null {
   if (points.length === 0) return null;
+  const ref = points[0]!.lon;
   let minLat = Infinity;
   let minLon = Infinity;
   let maxLat = -Infinity;
   let maxLon = -Infinity;
   for (const p of points) {
+    const lon = unwrapLon(p.lon, ref);
     if (p.lat < minLat) minLat = p.lat;
     if (p.lat > maxLat) maxLat = p.lat;
-    if (p.lon < minLon) minLon = p.lon;
-    if (p.lon > maxLon) maxLon = p.lon;
+    if (lon < minLon) minLon = lon;
+    if (lon > maxLon) maxLon = lon;
   }
-  return { minLat, minLon, maxLat, maxLon };
+  return normalBox({ minLat, minLon, maxLat, maxLon });
 }
 
-export function centroidOf(points: LatLon[]): LatLon | null {
+/**
+ * A box as the checks take it: its west from -180° up to 180°, its east as far east of it as the
+ * box is wide – past 180° for one across the antimeridian – or every longitude (-180° to 180°) once
+ * it is 360° wide (or its width is not a number).
+ */
+export function normalBox(b: BBox): BBox {
+  if (!(b.maxLon - b.minLon < 360)) return { minLat: b.minLat, maxLat: b.maxLat, minLon: -180, maxLon: 180 };
+  if (b.minLon >= -180 && b.minLon < 180) return b;
+  const west = normalizeLon(b.minLon);
+  return { minLat: b.minLat, maxLat: b.maxLat, minLon: west, maxLon: b.maxLon + (west - b.minLon) };
+}
+
+/**
+ * Whether two boxes overlap – longitudes 360° apart being the same place: either may reach past
+ * ±180° (one across the antimeridian, or grown past it) or span every longitude.
+ */
+export function boxesOverlap(a: BBox, b: BBox): boolean {
+  if (!(a.minLat <= b.maxLat && a.maxLat >= b.minLat)) return false;
+  const p = normalBox(a);
+  const q = normalBox(b);
+  // Both wests from -180° up to 180°: the other box as it is, a turn east or a turn west of it.
+  for (const k of [0, 360, -360]) if (p.minLon <= q.maxLon + k && p.maxLon >= q.minLon + k) return true;
+  return false;
+}
+
+/** The mean of the points – their longitudes the short way round from the first (`unwrapLons`): the middle of a shape across the antimeridian is on it, not on the other side of the Earth. */
+export function centroidOf(points: readonly LatLon[]): LatLon | null {
   if (points.length === 0) return null;
+  const ref = points[0]!.lon;
   let lat = 0;
   let lon = 0;
   for (const p of points) {
     lat += p.lat;
-    lon += p.lon;
+    lon += unwrapLon(p.lon, ref);
   }
-  return { lat: lat / points.length, lon: lon / points.length };
+  const mean = lon / points.length;
+  return { lat: lat / points.length, lon: mean >= -180 && mean <= 180 ? mean : normalizeLon(mean) };
 }
 
 /** Local east/north metric projection around a reference point. */
@@ -464,17 +528,17 @@ function bandIndex(segs: [XY, XY][], box: { minX: number; minY: number; maxX: nu
 
 /**
  * Whether a shape (with its radius and `padM` more) can reach into a latitude/longitude box – a
- * cheap test before checking many points against the shape. Close to the antimeridian it says yes.
+ * cheap test before checking many points against the shape; across the antimeridian too (see
+ * `bboxOf`, `boxesOverlap`).
  */
 export function shapeNearBox(shape: Shape, box: BBox, padM = 0): boolean {
   if (!isValidShape(shape)) return false;
   const pts = shape.kind === 'point' ? [shape.point] : shape.kind === 'line' ? shape.line : shape.polygon;
   const b = bboxOf(pts)!;
-  if (Math.max(Math.abs(b.minLon), Math.abs(b.maxLon), Math.abs(box.minLon), Math.abs(box.maxLon)) > 179) return true;
   const m = shapeRadius(shape) + Math.max(0, padM) + 1;
   const dLat = m / 111_000;
   const dLon = m / (111_000 * Math.max(0.01, Math.cos(toRad(Math.min(89, Math.max(Math.abs(b.minLat), Math.abs(b.maxLat)) + dLat)))));
-  return b.minLat - dLat <= box.maxLat && b.maxLat + dLat >= box.minLat && b.minLon - dLon <= box.maxLon && b.maxLon + dLon >= box.minLon;
+  return boxesOverlap({ minLat: b.minLat - dLat, maxLat: b.maxLat + dLat, minLon: b.minLon - dLon, maxLon: b.maxLon + dLon }, box);
 }
 
 export function shapesOverlap(a: Shape, b: Shape): boolean {

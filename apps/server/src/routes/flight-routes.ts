@@ -120,6 +120,16 @@ export function exifInstantMs(time: unknown, offset: unknown): number | null {
   return iso === null ? null : Date.parse(iso);
 }
 
+/**
+ * The EXIF GPS altitude in metres above sea level – below it (negative) where `GPSAltitudeRef` is 1,
+ * as a byte or as a byte array, the way cameras write it; null for none.
+ */
+export function exifAltitude(alt: unknown, ref: unknown): number | null {
+  if (typeof alt !== 'number' || !Number.isFinite(alt)) return null;
+  const r = typeof ref === 'number' ? ref : ArrayBuffer.isView(ref) || Array.isArray(ref) ? Number((ref as ArrayLike<number>)[0]) : 0;
+  return r === 1 ? -Math.abs(alt) : alt;
+}
+
 const isLatLon = (lat: unknown, lon: unknown): lat is number =>
   typeof lat === 'number' && typeof lon === 'number' && Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
 
@@ -649,13 +659,15 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
             const meta = await exifr.parse(storage.abs(f.stored.storagePath), {
               gps: true,
               reviveValues: false,
-              pick: ['DateTimeOriginal', 'OffsetTimeOriginal', 'CreateDate', 'OffsetTime', 'GPSLatitude', 'GPSLatitudeRef', 'GPSLongitude', 'GPSLongitudeRef', 'GPSAltitude', 'latitude', 'longitude'],
+              pick: ['DateTimeOriginal', 'OffsetTimeOriginal', 'CreateDate', 'OffsetTimeDigitized', 'GPSLatitude', 'GPSLatitudeRef', 'GPSLongitude', 'GPSLongitudeRef', 'GPSAltitude', 'GPSAltitudeRef', 'latitude', 'longitude'],
             });
-            captured = exifInstantMs(meta?.DateTimeOriginal, meta?.OffsetTimeOriginal) ?? exifInstantMs(meta?.CreateDate, meta?.OffsetTime);
+            // When it was taken – else digitised (`CreateDate`) – each with its own offset (`OffsetTime`
+            // is that of the file's last change).
+            captured = exifInstantMs(meta?.DateTimeOriginal, meta?.OffsetTimeOriginal) ?? exifInstantMs(meta?.CreateDate, meta?.OffsetTimeDigitized);
             if (isLatLon(meta?.latitude, meta?.longitude)) {
               lat = meta.latitude;
               lon = meta.longitude;
-              alt = typeof meta.GPSAltitude === 'number' && Number.isFinite(meta.GPSAltitude) ? meta.GPSAltitude : null;
+              alt = exifAltitude(meta.GPSAltitude, meta.GPSAltitudeRef);
             }
           } catch {
             /* no EXIF */
@@ -682,7 +694,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         // Counted up to the bound – with the images recorded below, in the same turn: two uploads at once never make more.
         const had = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM (SELECT 1 FROM payload_images WHERE flight_id = ? LIMIT ?)', flight.id, MAX_FLIGHT_IMAGES)!.n;
         if (had + images.length > MAX_FLIGHT_IMAGES) {
-          throw conflict(`A flight holds at most ${MAX_FLIGHT_IMAGES.toLocaleString('en')} images – this one has ${had.toLocaleString('en')}, ${images.length.toLocaleString('en')} more do not fit`);
+          throw conflict(`A flight holds at most ${MAX_FLIGHT_IMAGES.toLocaleString('en')} images – this one has ${had.toLocaleString('en')}, ${images.length.toLocaleString('en')} more ${images.length === 1 ? 'does' : 'do'} not fit`);
         }
         const ids: string[] = [];
         db.tx(() => {

@@ -2,7 +2,7 @@
  * The box of an authorisation's volume (kept with it: see migration 28) – what the public safety
  * map finds the reservations of an area by.
  */
-import type { AuthGeometry, BBox } from '@athena-sky/shared';
+import { normalizeLon, unwrapLons, type AuthGeometry, type BBox } from '@athena-sky/shared';
 
 /** Metres a degree of latitude spans at least (110 574 m at the equator, on any model of the Earth used here). */
 const M_PER_DEG_LAT = 110_000;
@@ -13,11 +13,14 @@ const M_PER_DEG_LON = 111_000;
  * The box of an authorisation's volume in degrees – its radius or half-width included – never
  * smaller than the volume: what the public safety map finds the reservations of an area by
  * (migration 28). Its sides are straight in latitude and longitude, as the volume's are where it is
- * drawn and checked (a segment's latitudes are between its ends'). One reaching a pole, or across
- * the antimeridian, spans every longitude.
+ * drawn and checked (a segment's latitudes are between its ends'), a corridor's points the short
+ * way round from its first, as the checks take them (`unwrapLons`): one across the antimeridian
+ * has its west from -180° up to 180° and its east past 180° (179.8° to 180.2°: the longitudes
+ * 179.8° to -179.8°) – not every longitude. One reaching a pole, or round the world, spans every
+ * longitude (-180° to 180°).
  */
 export function authBox(g: AuthGeometry): BBox {
-  const points = g.kind === 'cylinder' ? [g.center] : g.line;
+  const points = g.kind === 'cylinder' ? [g.center] : unwrapLons(g.line);
   const r = g.kind === 'cylinder' ? g.radiusM : g.widthM / 2;
   let minLat = Infinity;
   let maxLat = -Infinity;
@@ -37,11 +40,20 @@ export function authBox(g: AuthGeometry): BBox {
   const dLon = cos > 0.01 ? r / (M_PER_DEG_LON * cos) : Infinity;
   minLon -= dLon;
   maxLon += dLon;
-  if (!(minLon >= -180 && maxLon <= 180)) {
-    minLon = -180;
-    maxLon = 180;
-  }
-  return { minLat, maxLat, minLon, maxLon };
+  if (!(maxLon - minLon < 360)) return { minLat, maxLat, minLon: -180, maxLon: 180 };
+  // Its west from -180° up to 180° – its east as far past it.
+  const west = minLon >= -180 && minLon < 180 ? minLon : normalizeLon(minLon);
+  return { minLat, maxLat, minLon: west, maxLon: maxLon + (west - minLon) };
+}
+
+/**
+ * The ranges of longitudes to look for boxes as `authBox` makes them in, for ranges from -180° to
+ * 180°: each, and the same 360° east of it – a box's east can be past 180° (one across the
+ * antimeridian) – and, for one reaching 180°, 360° west of it (a box's west can be -180°: the same
+ * meridian).
+ */
+export function boxLonRanges(ranges: readonly [number, number][]): [number, number][] {
+  return ranges.flatMap(([w, e]): [number, number][] => [[w, e], [w + 360, e + 360], ...(e >= 180 ? ([[w - 360, e - 360]] as [number, number][]) : [])]);
 }
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);

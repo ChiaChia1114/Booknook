@@ -9,6 +9,9 @@ import type { AirspaceZoneDto, BBox, LatLon, Shape } from '@athena-sky/shared';
 import { bboxOf, pointShapeDistance, toRad } from '@athena-sky/shared';
 import { zoneShape } from './geometry';
 
+/** Whether two boxes overlap – across the antimeridian too. */
+export { boxesOverlap } from '@athena-sky/shared';
+
 export interface ZoneInfo {
   shape: Shape;
   /** The zone's box, its radius included. */
@@ -26,7 +29,7 @@ function vertices(shape: Shape): LatLon[] {
   return shape.kind === 'point' ? [shape.point] : shape.kind === 'line' ? shape.line : shape.polygon;
 }
 
-/** A box grown by `m` metres on every side. */
+/** A box grown by `m` metres on every side (its west may then be west of -180°: see `normalBox`). */
 export function grow(b: BBox, m: number): BBox {
   const dLat = m / 111_000;
   const lat = Math.min(89, Math.max(Math.abs(b.minLat), Math.abs(b.maxLat)) + dLat);
@@ -34,13 +37,10 @@ export function grow(b: BBox, m: number): BBox {
   return { minLat: b.minLat - dLat, maxLat: b.maxLat + dLat, minLon: b.minLon - dLon, maxLon: b.maxLon + dLon };
 }
 
-/** Whether two boxes overlap (near the antimeridian: yes). */
-export function boxesOverlap(a: BBox, b: BBox): boolean {
-  if (Math.max(Math.abs(a.minLon), Math.abs(a.maxLon), Math.abs(b.minLon), Math.abs(b.maxLon)) > 179) return true;
-  return a.minLat <= b.maxLat && a.maxLat >= b.minLat && a.minLon <= b.maxLon && a.maxLon >= b.minLon;
-}
-
-/** The box of a shape, its radius included. */
+/**
+ * The box of a shape, its radius included – its points the short way round from the first, as the
+ * checks take them: the box of one across the antimeridian is across it (`bboxOf`).
+ */
 export function shapeBox(shape: Shape): BBox {
   const b = bboxOf(vertices(shape)) ?? { minLat: 0, maxLat: 0, minLon: 0, maxLon: 0 };
   const r = shape.kind === 'polygon' ? (shape.radiusM ?? 0) : shape.radiusM;

@@ -62,10 +62,12 @@ function store(t: TestServer, orgId: string, a: { ref: string; geometry: AuthGeo
 
 describe('the box of a volume', () => {
   it('is never smaller than the volume – near the poles and across the antimeridian too', () => {
+    // Its longitudes – its east past 180° for one across the antimeridian – a whole turn either way too.
     const inside = (b: ReturnType<typeof authBox>, p: LatLon) => {
-      const lonIn = (b.minLon === -180 && b.maxLon === 180) || (p.lon >= b.minLon - 1e-9 && p.lon <= b.maxLon + 1e-9);
+      const lonIn = [-360, 0, 360].some((k) => p.lon + k >= b.minLon - 1e-9 && p.lon + k <= b.maxLon + 1e-9);
       return p.lat >= b.minLat - 1e-9 && p.lat <= b.maxLat + 1e-9 && lonIn;
     };
+    let wrapped = 0;
     for (let k = 0; k < 3000; k++) {
       const lat = k % 10 === 0 ? (random() < 0.5 ? -1 : 1) * (85 + random() * 5) : random() * 170 - 85;
       const lon = k % 7 === 0 ? (random() < 0.5 ? -1 : 1) * (179 + random()) : random() * 360 - 180;
@@ -78,7 +80,11 @@ describe('the box of a volume', () => {
       expect(b.minLat).toBeGreaterThanOrEqual(-90);
       expect(b.maxLat).toBeLessThanOrEqual(90);
       expect(b.minLon).toBeGreaterThanOrEqual(-180);
-      expect(b.maxLon).toBeLessThanOrEqual(180);
+      expect(b.minLon).toBeLessThan(180);
+      expect(b.maxLon).toBeGreaterThanOrEqual(b.minLon);
+      // Every longitude (-180° to 180°), or less than a turn.
+      if (b.maxLon - b.minLon >= 360) expect([b.minLon, b.maxLon]).toEqual([-180, 180]);
+      else if (b.maxLon > 180) wrapped++;
       const r = g.kind === 'cylinder' ? g.radiusM : g.widthM / 2;
       // Its edge: every way from every point of its line (a corridor's sides and round ends).
       for (const p of g.kind === 'cylinder' ? [g.center] : g.line) {
@@ -88,12 +94,47 @@ describe('the box of a volume', () => {
         }
       }
     }
+    expect(wrapped).toBeGreaterThan(30);
     // As stored: none for what is not a volume.
     expect(storedAuthBox('{}')).toBeNull();
     expect(storedAuthBox('not json')).toBeNull();
     expect(storedAuthBox(JSON.stringify({ kind: 'corridor', line: [], widthM: 50 }))).toBeNull();
     expect(storedAuthBox(JSON.stringify({ kind: 'cylinder', center: { lat: 91, lon: 0 }, radiusM: 50 }))).toBeNull();
     expect(storedAuthBox(JSON.stringify({ kind: 'cylinder', center: { lat: 25, lon: 121 }, radiusM: 1100 }))).toEqual(authBox({ kind: 'cylinder', center: { lat: 25, lon: 121 }, radiusM: 1100 }));
+  });
+
+  it('of a volume across the antimeridian is around it there – however its line is written – not every longitude', () => {
+    const across = (g: AuthGeometry) => {
+      const b = authBox(g);
+      expect(b.maxLon - b.minLon, JSON.stringify(b)).toBeLessThan(0.5);
+      return b;
+    };
+    // The corridor of the review (about 43 km near Fiji), written east to west and west to east.
+    const east = across({ kind: 'corridor', line: [{ lat: -16.5, lon: 179.8 }, { lat: -16.5, lon: -179.8 }], widthM: 200 });
+    const west = across({ kind: 'corridor', line: [{ lat: -16.5, lon: -179.8 }, { lat: -16.5, lon: 179.8 }], widthM: 200 });
+    for (const b of [east, west]) {
+      expect(b.minLon).toBeGreaterThan(179.79);
+      expect(b.minLon).toBeLessThan(179.8);
+      expect(b.maxLon).toBeGreaterThan(180.2);
+      expect(b.maxLon).toBeLessThan(180.21);
+    }
+    expect(west.minLon).toBeCloseTo(east.minLon, 9);
+    expect(west.maxLon).toBeCloseTo(east.maxLon, 9);
+    // On it: 180° and -180° written, the same meridian.
+    const at180 = across({ kind: 'cylinder', center: { lat: 10, lon: 180 }, radiusM: 1000 });
+    const atMinus180 = across({ kind: 'cylinder', center: { lat: 10, lon: -180 }, radiusM: 1000 });
+    expect(atMinus180.minLon).toBeCloseTo(at180.minLon, 9);
+    expect(at180.minLon).toBeLessThan(180);
+    expect(at180.maxLon).toBeGreaterThan(180);
+    // A corridor that zigzags across it: every point the short way from the first, as the checks take it.
+    const zig = across({ kind: 'corridor', line: [{ lat: 5, lon: -179.9 }, { lat: 5.1, lon: 179.9 }, { lat: 5.2, lon: -179.95 }, { lat: 5.3, lon: 179.85 }], widthM: 50 });
+    expect(zig.minLon).toBeLessThan(179.85);
+    expect(zig.maxLon).toBeGreaterThan(180.1);
+    // Not across it: as before.
+    const near = authBox({ kind: 'corridor', line: [{ lat: -16.5, lon: 179.2 }, { lat: -16.5, lon: 179.7 }], widthM: 200 });
+    expect(near.maxLon).toBeLessThan(180);
+    // One reaching a pole: every longitude.
+    expect(authBox({ kind: 'cylinder', center: { lat: 89.99, lon: 179.9 }, radiusM: 5000 })).toMatchObject({ minLon: -180, maxLon: 180 });
   });
 });
 
@@ -204,6 +245,9 @@ describe('the public safety map', () => {
       expect((await ask(t, q(T, T, [190, 1, 200, 2]))).json().bbox).toEqual([-170, 1, -160, 2]);
       expect((await ask(t, q(T, T, [170, 1, -170, 2]))).json().bbox).toEqual([170, 1, 190, 2]);
       expect((await ask(t, q(T, T, [0, 1, 400, 2]))).json().bbox).toEqual([-180, 1, 180, 2]);
+      // As written – no rounding noise (-179.9, not -179.89999999999998).
+      expect((await ask(t, q(T, T, [-179.9, -16.6, -179.7, -16.4]))).json().bbox).toEqual([-179.9, -16.6, -179.7, -16.4]);
+      expect((await ask(t, q(T, T, [179.9, 0.1, -179.9, 0.3]))).json().bbox).toEqual([179.9, 0.1, 180.1, 0.3]);
       expect((await ask(t, q(T, T))).json().bbox).toBeNull();
     } finally {
       await t.close();
@@ -340,6 +384,76 @@ describe('the public safety map', () => {
     }
     // Asked for again: as it is now.
     expect((await ask(s, area)).json().reservations.map((x: { reference: string }) => x.reference)).toEqual(['MID-0', 'MID-5']);
+  });
+
+  it('sends a corridor across the antimeridian only with the answers for areas around it – from either side, panned round the world too', async () => {
+    const owner = await signup(s.app, { name: 'Fia Faraway' });
+    const call = api(s.app, owner);
+    const now = Date.now();
+    const res = await call('POST', `/api/v2/organisations/${owner.orgId}/airspace/authorizations`, {
+      geometry: { kind: 'corridor', line: [{ lat: -16.5, lon: 179.8 }, { lat: -16.5, lon: -179.8 }], widthM: 200 },
+      startAt: iso(now + 60_000),
+      endAt: iso(now + 3 * 86_400_000),
+      maxAltM: 120,
+      isPublic: true,
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    expect(res.json().status).toBe('approved');
+    const ref = res.json().reference as string;
+    const shown = async (bbox: string) => {
+      const body = (await ask(s, `?bbox=${bbox}`)).json();
+      expect(body.truncated, bbox).toBe(false);
+      return body.reservations.some((r: { reference: string }) => r.reference === ref);
+    };
+    // Far from it, in its latitudes: not sent.
+    for (const bbox of ['0,-17,10,-16', '-100,-17,100,-16', '-179.5,-17,179.5,-16', '170,-17,179.7,-16', '-179.7,-17,-170,-16']) expect(await shown(bbox), bbox).toBe(false);
+    // Around it, whichever side the map shows – and the map panned a turn or two round the world.
+    for (const bbox of ['179,-17,180,-16', '-180,-17,-179,-16', '179.9,-17,-179.9,-16', '170,-17,190,-16', '-190,-17,-179.9,-16', '539,-17,541,-16', '-541,-17,-539,-16', '-180,-17,180,-16']) {
+      expect(await shown(bbox), bbox).toBe(true);
+    }
+    // North of it: not sent.
+    expect(await shown('-180,-16.4,180,-16')).toBe(false);
+  });
+
+  it('finds the reservations across the antimeridian stored by an earlier release (every longitude) by their boxes there (migration 31)', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'athena-map-'));
+    try {
+      const first = await startServer({ dataDir });
+      const o = await signup(first.app, { name: 'Ola Older' });
+      const now = Date.now();
+      const across = { kind: 'corridor' as const, line: [{ lat: -16.5, lon: 179.8 }, { lat: -16.5, lon: -179.8 }], widthM: 200 };
+      store(first, o.orgId, { ref: 'WRAP-OK', geometry: across, start: now, end: now + 3_600_000 });
+      store(first, o.orgId, { ref: 'WRAP-PEND', geometry: across, start: now, end: now + 3_600_000, status: 'pending' });
+      store(first, o.orgId, { ref: 'WRAP-GONE', geometry: across, start: now, end: now + 3_600_000, status: 'cancelled' });
+      store(first, o.orgId, { ref: 'WRAP-POLE', geometry: { kind: 'cylinder', center: { lat: 89.99, lon: 179.9 }, radiusM: 5000 }, start: now, end: now + 3_600_000 });
+      store(first, o.orgId, { ref: 'WRAP-NEAR', geometry: { kind: 'cylinder', center: { lat: -16.5, lon: 10 }, radiusM: 500 }, start: now, end: now + 3_600_000 });
+      // As an earlier release kept them: every longitude for those across it.
+      first.ctx.db.run("UPDATE authorizations SET min_lon = -180, max_lon = 180 WHERE reference LIKE 'WRAP-%' AND reference <> 'WRAP-NEAR'");
+      const refs = async (t: TestServer, bbox: string) => (await ask(t, `?bbox=${bbox}`)).json().reservations.map((r: { reference: string }) => r.reference).sort();
+      expect(await refs(first, '0,-17,20,-16')).toEqual(['WRAP-NEAR', 'WRAP-OK']);
+      first.ctx.db.run('UPDATE schema_version SET version = 30');
+      await first.close();
+      const second = await startServer({ dataDir });
+      try {
+        expect(await refs(second, '0,-17,20,-16')).toEqual(['WRAP-NEAR']);
+        expect(await refs(second, '179,-17,-179,-16')).toEqual(['WRAP-OK']);
+        expect(await refs(second, '0,89,20,90')).toEqual(['WRAP-POLE']);
+        const lons = (ref: string) => second.ctx.db.get<{ min_lon: number; max_lon: number }>('SELECT min_lon, max_lon FROM authorizations WHERE reference = ?', ref)!;
+        expect(lons('WRAP-PEND').max_lon).toBeGreaterThan(180);
+        expect(lons('WRAP-PEND').min_lon).toBeGreaterThan(179);
+        // Those that can no longer be approved: as they were; the one reaching a pole: every longitude still.
+        expect(lons('WRAP-GONE')).toEqual({ min_lon: -180, max_lon: 180 });
+        expect(lons('WRAP-POLE')).toEqual({ min_lon: -180, max_lon: 180 });
+        // Approved later: found by its box there.
+        second.ctx.db.run("UPDATE authorizations SET status = 'approved' WHERE reference = 'WRAP-PEND'");
+        expect(await refs(second, '-180,-17,-179,-16')).toEqual(['WRAP-OK', 'WRAP-PEND']);
+        expect(await refs(second, '0,-17,20,-16')).toEqual(['WRAP-NEAR']);
+      } finally {
+        await second.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('finds the reservations stored by an earlier release (migration 28)', async () => {

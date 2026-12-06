@@ -6,7 +6,7 @@ import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { ESRI_IMAGERY_URL, SERVER_IMAGERY_URL, clientConfig } from '../lib/client-config';
-import type { MapBounds } from '../lib/map-area';
+import { fitAcross, lonCopies, worldCopies, type MapBounds } from '../lib/map-area';
 import { useAuth } from '../state/auth';
 
 /**
@@ -185,7 +185,11 @@ export function MapView(props: MapViewProps) {
     L.control.layers({ Map: base, Satellite: satellite.current }, undefined, { position: 'topright' }).addTo(m);
     L.control.scale({ imperial: false }).addTo(m);
     layer.current = L.layerGroup().addTo(m);
-    m.on('click', (e: L.LeafletMouseEvent) => onClick.current?.(e.latlng.lat, e.latlng.lng));
+    // Where it is on the Earth – its longitude from -180° to 180° – wherever round the world the map was panned.
+    m.on('click', (e: L.LeafletMouseEvent) => {
+      const at = e.latlng.wrap();
+      onClick.current?.(at.lat, at.lng);
+    });
     const moved = () => {
       const c = m.getCenter();
       const b = m.getBounds();
@@ -227,44 +231,53 @@ export function MapView(props: MapViewProps) {
         ).addTo(g);
       }
     }
+    // Lines and areas across the antimeridian drawn across it (see `worldCopies`).
     for (const p of props.polygons ?? []) {
       if (p.points.length < 3) continue;
-      const poly = L.polygon(p.points, { color: p.color ?? '#f59e0b', weight: 2, fillOpacity: p.fillOpacity ?? 0.15, dashArray: p.dashed ? '6 6' : undefined });
-      if (p.label) poly.bindTooltip(textContent(p.label));
-      poly.addTo(g);
+      for (const points of worldCopies(p.points)) {
+        const poly = L.polygon(points, { color: p.color ?? '#f59e0b', weight: 2, fillOpacity: p.fillOpacity ?? 0.15, dashArray: p.dashed ? '6 6' : undefined });
+        if (p.label) poly.bindTooltip(textContent(p.label));
+        poly.addTo(g);
+      }
     }
     for (const c of props.circles ?? []) {
-      const circle = L.circle([c.lat, c.lon], { radius: c.radiusM, color: c.color ?? '#f59e0b', weight: 2, fillOpacity: c.fillOpacity ?? 0.15 });
-      if (c.label) circle.bindTooltip(textContent(c.label));
-      circle.addTo(g);
+      for (const lon of lonCopies(c.lat, c.lon, c.radiusM)) {
+        const circle = L.circle([c.lat, lon], { radius: c.radiusM, color: c.color ?? '#f59e0b', weight: 2, fillOpacity: c.fillOpacity ?? 0.15 });
+        if (c.label) circle.bindTooltip(textContent(c.label));
+        circle.addTo(g);
+      }
     }
     for (const l of props.lines ?? []) {
       if (l.points.length < 2) continue;
-      const line = L.polyline(l.points, {
-        color: l.color ?? '#38bdf8',
-        weight: l.weight ?? 3,
-        dashArray: l.dashed ? '6 6' : undefined,
-        // e.g. "map-line map-line-route-<droneId>": lets a line be found in the page.
-        className: `map-line map-line-${l.id.replace(/[^A-Za-z0-9_-]/g, '-')}`,
-      });
-      if (l.label) line.bindTooltip(textContent(l.label));
-      line.addTo(g);
+      for (const points of worldCopies(l.points)) {
+        const line = L.polyline(points, {
+          color: l.color ?? '#38bdf8',
+          weight: l.weight ?? 3,
+          dashArray: l.dashed ? '6 6' : undefined,
+          // e.g. "map-line map-line-route-<droneId>": lets a line be found in the page.
+          className: `map-line map-line-${l.id.replace(/[^A-Za-z0-9_-]/g, '-')}`,
+        });
+        if (l.label) line.bindTooltip(textContent(l.label));
+        line.addTo(g);
+      }
     }
     for (const mk of props.markers ?? []) {
       const color = mk.color ?? '#38bdf8';
-      const marker =
-        mk.heading !== undefined
-          ? L.marker([mk.lat, mk.lon], { icon: droneIcon(color, mk.heading) })
-          : L.circleMarker([mk.lat, mk.lon], { radius: mk.radius ?? 6, color: '#0b1220', weight: 1.5, fillColor: color, fillOpacity: 0.95 });
-      if (mk.label) marker.bindTooltip(textContent(mk.label), { direction: 'top', offset: [0, -8] });
-      if (mk.popup) marker.bindPopup(textContent(mk.popup));
-      if (mk.onClick) marker.on('click', (e) => {
-        L.DomEvent.stopPropagation(e);
-        mk.onClick!();
-      });
-      marker.addTo(g);
-      // Named for assistive technology (the tooltip shows on hover only).
-      if (mk.label) marker.getElement()?.setAttribute('aria-label', mk.label);
+      for (const lon of lonCopies(mk.lat, mk.lon)) {
+        const marker =
+          mk.heading !== undefined
+            ? L.marker([mk.lat, lon], { icon: droneIcon(color, mk.heading) })
+            : L.circleMarker([mk.lat, lon], { radius: mk.radius ?? 6, color: '#0b1220', weight: 1.5, fillColor: color, fillOpacity: 0.95 });
+        if (mk.label) marker.bindTooltip(textContent(mk.label), { direction: 'top', offset: [0, -8] });
+        if (mk.popup) marker.bindPopup(textContent(mk.popup));
+        if (mk.onClick) marker.on('click', (e) => {
+          L.DomEvent.stopPropagation(e);
+          mk.onClick!();
+        });
+        marker.addTo(g);
+        // Named for assistive technology (the tooltip shows on hover only).
+        if (mk.label) marker.getElement()?.setAttribute('aria-label', mk.label);
+      }
     }
   }, [props.markers, props.lines, props.polygons, props.circles, props.heat]);
 
@@ -276,7 +289,8 @@ export function MapView(props: MapViewProps) {
     fitted.current = key;
     const pad = props.fitPadding?.() ?? { top: 30, right: 30, bottom: 30, left: 30 };
     // A single point is fitted as a small area around it, so that it too lands in the free part.
-    const bounds = props.fit.length === 1 ? L.latLng(props.fit[0]!).toBounds(400) : L.latLngBounds(props.fit);
+    const fit = fitAcross(props.fit);
+    const bounds = fit.length === 1 ? L.latLng(fit[0]!).toBounds(400) : L.latLngBounds(fit);
     m.fitBounds(bounds, { paddingTopLeft: [pad.left, pad.top], paddingBottomRight: [pad.right, pad.bottom], maxZoom: props.fit.length === 1 ? 15 : 17, animate: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.fit, props.fitKey]);

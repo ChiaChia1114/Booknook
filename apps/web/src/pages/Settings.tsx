@@ -18,7 +18,7 @@ import type {
   WebhookDto,
   WebhookEvent,
 } from '@athena-sky/shared';
-import { ROLE_LABELS, WEBHOOK_EVENTS, canManageMember, grantableRoles, hasVisibleText } from '@athena-sky/shared';
+import { AUDIT_MAX_OFFSET, ROLE_LABELS, WEBHOOK_EVENTS, canManageMember, grantableRoles, hasVisibleText } from '@athena-sky/shared';
 import { api, errorMessage } from '../api/client';
 import { useApi, useLateNotice, useLateSecret, useStillShown } from '../hooks';
 import { useAuth, useOrgId } from '../state/auth';
@@ -467,8 +467,9 @@ function TokensTab() {
           </div>
         )}
       </Card>
-      <Card title="Active tokens">
+      <Card title="Your tokens">
         <ErrorBox error={loadError('The tokens', tokens.error)} />
+        <p className="small muted">An expired token no longer works but counts toward the 100 an account can have until it is revoked.</p>
         {!tokens.data ? (
           tokens.error ? null : <Loading />
         ) : tokens.data.length === 0 ? (
@@ -485,6 +486,15 @@ function TokensTab() {
                     </td>
                     <td className="small">{t.orgId ? 'this organisation' : 'all organisations'}</td>
                     <td className="small muted">last used {timeAgo(t.lastUsedAt)}</td>
+                    <td className="small" data-testid={`token-expiry-${t.id}`}>
+                      {!t.expiresAt ? (
+                        <span className="muted">never expires</span>
+                      ) : Date.parse(t.expiresAt) <= Date.now() ? (
+                        <Badge tone="danger">expired {fmtDate(t.expiresAt)}</Badge>
+                      ) : (
+                        <span className="muted">expires {fmtDate(t.expiresAt)}</span>
+                      )}
+                    </td>
                     <td>
                       <AsyncButton className="btn small danger" aria-label={`Revoke API token ${t.name}`} onClick={() => attempt(notice, `API token "${t.name}" not revoked`, async () => { await api(`/api/v2/tokens/${t.id}`, { method: 'DELETE' }); await tokens.reload(); })}>
                         Revoke
@@ -758,12 +768,14 @@ function AuditTab() {
         <div className="notice small" data-testid="audit-partial" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 8 }}>
           <span>
             Entries {n(d.offset + 1)}–{n(d.offset + d.items.length)} of {n(d.total)} (the most recent first)
+            {/* The trail is paged back so far (the API's offset): older entries are not reached from here. */}
+            {d.offset + AUDIT_PAGE > AUDIT_MAX_OFFSET && d.offset + d.items.length < d.total ? ` – only the ${n(AUDIT_MAX_OFFSET + AUDIT_PAGE)} most recent can be paged to` : ''}
           </span>
           <span className="row" style={{ gap: 6 }}>
             <BusyButton type="button" className="btn small" busy={log.loading} disabled={d.offset === 0} onClick={() => go(Math.max(0, d.offset - AUDIT_PAGE))}>
               Newer
             </BusyButton>
-            <BusyButton type="button" className="btn small" busy={log.loading} disabled={d.offset + d.items.length >= d.total} onClick={() => go(d.offset + AUDIT_PAGE)}>
+            <BusyButton type="button" className="btn small" busy={log.loading} disabled={d.offset + d.items.length >= d.total || d.offset + AUDIT_PAGE > AUDIT_MAX_OFFSET} onClick={() => go(d.offset + AUDIT_PAGE)}>
               Older
             </BusyButton>
           </span>

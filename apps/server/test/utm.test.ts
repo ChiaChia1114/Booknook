@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { destinationPoint, type Telemetry } from '@athena-sky/shared';
 import { api, signup, startServer, type Session, type TestServer } from './helpers';
+import { authShape, checkVolume, reservedWindow } from '../src/airspace/geometry';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 
@@ -140,6 +141,10 @@ describe('UTM conformance rules', () => {
     })).json();
     expect(check.verdict).toBe('blocked');
     expect(check.conflicts[0]).toEqual({ kind: 'reservation', severity: 'blocking', name: 'Reserved airspace', message: expect.stringContaining('another operator') });
+    // Its window with its dates – the end's too when it is another day.
+    expect(check.conflicts[0].message).toMatch(/ \d{4}-\d{2}-\d{2} \d{2}:\d{2}–(\d{4}-\d{2}-\d{2} )?\d{2}:\d{2} UTC$/);
+    expect(reservedWindow(Date.parse('2026-12-06T17:18:30Z'), Date.parse('2026-12-09T17:17:00Z'))).toBe('2026-12-06 17:18–2026-12-09 17:17 UTC');
+    expect(reservedWindow(Date.parse('2026-12-06T09:00:00Z'), Date.parse('2026-12-06T10:30:00Z'))).toBe('2026-12-06 09:00–10:30 UTC');
     // Cancelling a reservation takes effect for the live monitor at once.
     expect((await api(s.app, rival)('POST', `/api/v2/organisations/${rival.orgId}/airspace/authorizations/${a.id}/cancel`)).json()).toMatchObject({ status: 'cancelled', cancellerName: 'Rival Ops', cancelledAt: expect.any(String) });
     expect(await codes(pub)).toEqual([]);
@@ -174,5 +179,60 @@ describe('UTM conformance rules', () => {
     await call('PATCH', `/api/v2/organisations/${owner.orgId}`, { settings: { maxAltitudeM: 50 } });
     expect(await codes(HOME, 60)).toEqual(['altitude_limit:warning']);
     expect(await codes(HOME, 45)).toEqual([]);
+  });
+});
+
+describe('airspace across the antimeridian', () => {
+  // A restricted area across 180°, its corners 10° either side of it.
+  const range = { kind: 'polygon', polygon: [{ lat: -10, lon: 170 }, { lat: -10, lon: -170 }, { lat: -20, lon: -170 }, { lat: -20, lon: 170 }] };
+
+  it('checks volumes against zones across 180°, and near it on the other side', () => {
+    const zone = (id: string, geometry: unknown) => ({ id, name: id, type: 'restricted', geometry, floorM: 0, ceilingM: 1000, activeFrom: null, activeTo: null, source: 'manual', notes: '', createdAt: '', readOnly: false }) as never;
+    const zones = [zone('range', range), zone('pad', { kind: 'circle', center: { lat: -15, lon: 178.8 }, radiusM: 1000 })];
+    const window = { from: Date.now(), to: Date.now() + 3_600_000 };
+    const ids = (g: unknown) => checkVolume(authShape(g as never), 0, 120, window, zones, []).map((c) => c.id);
+    expect(ids({ kind: 'cylinder', center: { lat: -15, lon: 175 }, radiusM: 100 })).toEqual(['range']);
+    expect(ids({ kind: 'cylinder', center: { lat: -15, lon: -175 }, radiusM: 100 })).toEqual(['range']);
+    expect(ids({ kind: 'cylinder', center: { lat: -15, lon: 0 }, radiusM: 100 })).toEqual([]);
+    expect(ids({ kind: 'cylinder', center: { lat: -15, lon: 165 }, radiusM: 100 })).toEqual([]);
+    // A corridor across 180° south of both; one through both.
+    expect(ids({ kind: 'corridor', line: [{ lat: -30, lon: 178.5 }, { lat: -30, lon: -178.5 }], widthM: 100 })).toEqual([]);
+    expect(ids({ kind: 'corridor', line: [{ lat: -15, lon: 178.5 }, { lat: -15, lon: -178.5 }], widthM: 100 }).sort()).toEqual(['pad', 'range']);
+    // From the west side of 180° through a zone east of it; stopping short of that zone.
+    expect(ids({ kind: 'corridor', line: [{ lat: -15, lon: -179 }, { lat: -15, lon: 178.7 }], widthM: 100 }).sort()).toEqual(['pad', 'range']);
+    expect(ids({ kind: 'corridor', line: [{ lat: -15, lon: -179 }, { lat: -15, lon: 178.9 }], widthM: 100 })).toEqual(['range']);
+  });
+
+  it("finds an organisation's zones and others' reservations across 180°, in checks and for drones in flight", async () => {
+    const now = Date.now();
+    const made = await call('POST', `/api/v2/organisations/${owner.orgId}/airspace/zones`, { name: 'Date Line Range', type: 'restricted', geometry: range, floorM: 0, ceilingM: 1000 });
+    expect(made.statusCode).toBe(201);
+    const window = { maxAltM: 40, startAt: new Date(now).toISOString(), endAt: new Date(now + 1_800_000).toISOString() };
+    const check = async (lat: number, lon: number) => (await call('POST', `/api/v2/organisations/${owner.orgId}/airspace/check`, { geometry: { kind: 'cylinder', center: { lat, lon }, radiusM: 50 }, ...window })).json();
+    for (const lon of [175, 179.99, -179.99, -175]) expect((await check(-15, lon)).conflicts.map((c: { kind: string; name: string }) => `${c.kind}:${c.name}`)).toEqual(['zone:Date Line Range']);
+    for (const lon of [165, 0, -165]) expect(await check(-15, lon)).toEqual({ verdict: 'clear', conflicts: [] });
+    expect(await codes({ lat: -15, lon: 175 })).toEqual(['zone_infringement:critical']);
+    expect(await codes({ lat: -15, lon: -175 })).toEqual(['zone_infringement:critical']);
+    expect(await codes({ lat: -15, lon: 0 })).toEqual([]);
+    // Another operator's corridor reserved across 180°, south of the range.
+    const rival = await signup(s.app, { name: 'Dateline Ops' });
+    const reserved = (await api(s.app, rival)('POST', `/api/v2/organisations/${rival.orgId}/airspace/authorizations`, {
+      geometry: { kind: 'corridor', line: [{ lat: -30, lon: 178.5 }, { lat: -30, lon: -178.5 }], widthM: 200 },
+      maxAltM: 80,
+      startAt: new Date(now - 60_000).toISOString(),
+      endAt: new Date(now + 3_600_000).toISOString(),
+      isPublic: true,
+    })).json();
+    expect(reserved.status).toBe('approved');
+    for (const lon of [178.7, 179.99, -179.99, -178.7]) {
+      const c = await check(-30, lon);
+      expect(c.verdict).toBe('blocked');
+      expect(c.conflicts.map((x: { kind: string; name: string }) => `${x.kind}:${x.name}`)).toEqual([`reservation:${reserved.reference}`]);
+    }
+    for (const lon of [178.3, 0, -178.3]) expect(await check(-30, lon)).toEqual({ verdict: 'clear', conflicts: [] });
+    s.ctx.utm.invalidate(rival.orgId);
+    expect(await codes({ lat: -30, lon: 179.5 })).toEqual(['reservation_infringement:critical']);
+    expect(await codes({ lat: -30, lon: -179.5 })).toEqual(['reservation_infringement:critical']);
+    expect(await codes({ lat: -30, lon: 0 })).toEqual([]);
   });
 });

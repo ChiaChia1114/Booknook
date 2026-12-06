@@ -196,6 +196,19 @@ describe('F6 flight logs in the cloud', () => {
       expect(noClock.capturedAt).toBe(new Date(Date.parse(mid) - 30_000).toISOString());
       expect(noClock.lat).toBeCloseTo(HOME.lat, 2);
       expect(feb30).toMatchObject({ capturedAt: null, lat: null });
+      // Digitised (no time it was taken): with the offset of that time, not the file's last change's;
+      // a GPS altitude below sea level (GPSAltitudeRef 1) is below it.
+      const mp2 = multipart({}, [
+        { field: 'files', filename: 'DIGITISED.jpg', content: jpegWithExif({ createDate: '2026:03:01 10:00:30', offsetTime: '-05:00', offsetTimeDigitized: '+09:00' }), type: 'image/jpeg' },
+        { field: 'files', filename: 'DEADSEA.jpg', content: jpegWithExif({ dateTimeOriginal: '2026:03:01 10:00:30', offsetTimeOriginal: '+02:00', lat: 31.5, lon: 35.5, alt: -430.5, altRef: 1 }), type: 'image/jpeg' },
+        { field: 'files', filename: 'ABOVE.jpg', content: jpegWithExif({ dateTimeOriginal: '2026:03:01 10:00:30', offsetTimeOriginal: '+02:00', lat: 31.5, lon: 35.5, alt: 430.5, altRef: 0 }), type: 'image/jpeg' },
+      ]);
+      const res2 = await s.app.inject({ method: 'POST', url: `/api/v2/organisations/${u.orgId}/flights/${flightId}/images`, headers: { cookie: u.cookie, 'x-csrf-token': u.csrf, 'content-type': mp2.contentType }, payload: mp2.body });
+      expect(res2.statusCode, res2.body).toBe(201);
+      const [digitised, deadSea, above] = res2.json();
+      expect(digitised.capturedAt).toBe('2026-03-01T01:00:30.000Z');
+      expect(deadSea.altMsl).toBe(-430.5);
+      expect(above.altMsl).toBe(430.5);
     } finally {
       if (zone === undefined) delete process.env.TZ;
       else process.env.TZ = zone;
@@ -509,6 +522,31 @@ describe('F4.2 compliance checks', () => {
     // Not while the reservation was not active, nor above its ceiling.
     expect(checkCompliance({ samples, maxAltitudeM: 120, zones: [], authorizations: [], reservations: [{ ...reserved, startAt: t1 + 60_000, endAt: t1 + 120_000 }], geofence: null }).compliant).toBe(true);
     expect(checkCompliance({ samples, maxAltitudeM: 120, zones: [], authorizations: [], reservations: [{ ...reserved, maxAltM: 30 }], geofence: null }).compliant).toBe(true);
+  });
+
+  it('checks a flight across the antimeridian there: between its samples, and against airspace across it', () => {
+    const AM = { lat: -15, lon: 180 };
+    // A sample a second and 50 m apart, flying east across 180°.
+    const across = Array.from({ length: 20 }, (_, i) => ({ t: i * 1000, ...destinationPoint(destinationPoint(AM, 270, 500), 90, i * 50), altRel: 40, armed: true }));
+    expect(across[0]!.lon).toBeGreaterThan(179.99);
+    expect(across[19]!.lon).toBeLessThan(-179.99);
+    // The points checked between two samples either side of 180° are on the way – not round the world, outside the fence.
+    const fence = { polygon: [315, 45, 135, 225].map((b) => destinationPoint(AM, b, 1000)), maxAlt: null, action: 'rtl' as const };
+    expect(checkCompliance({ samples: across, maxAltitudeM: 120, zones: [], authorizations: [], geofence: fence }).violations).toEqual([]);
+    // A small zone on the way just east of 180°, a corridor reserved across it, an authorised one along it.
+    const small = zone('restricted', { kind: 'circle', center: destinationPoint(AM, 90, 300), radiusM: 10 });
+    expect(checkCompliance({ samples: across, maxAltitudeM: 120, zones: [small], authorizations: [], geofence: null }).violations.map((v) => v.type)).toEqual(['zone']);
+    const corridor = { kind: 'corridor' as const, line: [{ lat: -15, lon: 179.5 }, { lat: -15, lon: -179.5 }], widthM: 100 };
+    const reserved = { label: 'Dateline Ops (ATH-7)', geometry: corridor, maxAltM: 80, startAt: -1, endAt: 60_000 };
+    expect(checkCompliance({ samples: across, maxAltitudeM: 120, zones: [], authorizations: [], reservations: [reserved], geofence: null }).violations).toEqual([{ type: 'reservation', message: 'Entered airspace reserved by Dateline Ops (ATH-7)' }]);
+    const ctr = zone('controlled', { kind: 'circle', center: AM, radiusM: 2000 });
+    const auth = { reference: 'ATH-8', geometry: corridor, maxAltM: 80, scope: 'org' as const };
+    expect(checkCompliance({ samples: across, maxAltitudeM: 120, zones: [ctr], authorizations: [auth], geofence: null }).violations).toEqual([]);
+    // A flight at 175°E (or W) inside a zone across 180° – its corners 10° either side of it – is in it; one at 165°E is not.
+    const wide = zone('restricted', { kind: 'polygon', polygon: [{ lat: -10, lon: 170 }, { lat: -10, lon: -170 }, { lat: -20, lon: -170 }, { lat: -20, lon: 170 }] });
+    const at = (lon: number) => Array.from({ length: 20 }, (_, i) => ({ t: i * 1000, ...destinationPoint({ lat: -15, lon }, 0, i * 50), altRel: 40, armed: true }));
+    for (const lon of [175, -175]) expect(checkCompliance({ samples: at(lon), maxAltitudeM: 120, zones: [wide], authorizations: [], geofence: null }).violations.map((v) => v.type)).toEqual(['zone']);
+    expect(checkCompliance({ samples: at(165), maxAltitudeM: 120, zones: [wide], authorizations: [], geofence: null }).compliant).toBe(true);
   });
 
   it('flags leaving the authorised volume or the mission geofence', () => {

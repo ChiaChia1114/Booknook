@@ -15,6 +15,7 @@ import { badRequest } from '../lib/errors';
 import { piecesOf, ROW_PIECE_CHARS } from '../lib/json-parts';
 import { runSliced, type Steps } from '../lib/slice';
 import { publicReservationDto } from './airspace-service';
+import { boxLonRanges } from './auth-box';
 
 /** Reservations an answer shows at most. */
 export const MAP_MAX_RESERVATIONS = 500;
@@ -55,8 +56,10 @@ export function parseMapArea(v: string | undefined): MapArea | null {
   if (!(south >= -90 && north <= 90 && south <= north)) throw badRequest('bbox: south and north must be latitudes from -90 to 90, south not north of north');
   const span = east >= west ? east - west : east - west + 360;
   if (span >= 360) return { bbox: [-180, south, 180, north], south, north, lons: null };
-  const w = ((((west + 180) % 360) + 360) % 360) - 180;
-  const e = w + span;
+  // Whole turns taken off (none for a west from -180 to 180: the numbers as written, no rounding).
+  const turns = Math.floor((west + 180) / 360);
+  const w = west - 360 * turns;
+  const e = east - 360 * turns + (east < west ? 360 : 0);
   return { bbox: [w, south, e, north], south, north, lons: e <= 180 ? [[w, e]] : [[w, 180], [-180, e - 360]] };
 }
 
@@ -150,7 +153,7 @@ export class PublicMap {
     const fromH = Date.parse(from) / HOUR_MS - 0.01;
     const toH = Date.parse(to) / HOUR_MS + 0.01;
     const out = new Map<number, Found>();
-    for (const lons of area?.lons ?? [null]) {
+    for (const lons of area?.lons ? boxLonRanges(area.lons) : [null]) {
       const limit = MAP_MAX_RESERVATIONS + 1 + out.size;
       const rows = this.db.all<Found>(
         `SELECT id, start_at, end_at, points, chars FROM public_reservations
@@ -192,12 +195,13 @@ export class PublicMap {
     let chars = 0;
     let first = true;
     // Each as it still is: approved, public, in effect then, in the area (a rowid taken by another meanwhile: only if that one is too).
+    const lons = area?.lons ? boxLonRanges(area.lons) : null;
     const where = [
       "a.rowid = ? AND a.status = 'approved' AND a.is_public = 1 AND a.end_at >= ? AND a.start_at <= ?",
       ...(area ? ['COALESCE(a.max_lat, 90) >= ? AND COALESCE(a.min_lat, -90) <= ?'] : []),
-      ...(area?.lons ? [`(${area.lons.map(() => '(COALESCE(a.max_lon, 180) >= ? AND COALESCE(a.min_lon, -180) <= ?)').join(' OR ')})`] : []),
+      ...(lons ? [`(${lons.map(() => '(COALESCE(a.max_lon, 180) >= ? AND COALESCE(a.min_lon, -180) <= ?)').join(' OR ')})`] : []),
     ].join(' AND ');
-    const args = [from, to, ...(area ? [area.south, area.north] : []), ...(area?.lons?.flat() ?? [])];
+    const args = [from, to, ...(area ? [area.south, area.north] : []), ...(lons?.flat() ?? [])];
     for (const f of shown) {
       const r = this.db.get<PublicRow>(
         `SELECT a.reference, json_valid(a.geometry) AS valid, a.geometry, a.max_alt_m, a.start_at, a.end_at, o.name AS org_name

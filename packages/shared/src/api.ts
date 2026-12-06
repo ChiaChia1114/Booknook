@@ -775,6 +775,9 @@ export interface WeatherDto {
   source: string;
 }
 
+/** The farthest an audit trail is paged back (`offset`, entries from the most recent). */
+export const AUDIT_MAX_OFFSET = 1_000_000;
+
 export interface AuditEntryDto {
   id: string;
   userId: string | null;

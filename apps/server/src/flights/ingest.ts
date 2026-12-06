@@ -780,6 +780,10 @@ function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
   let valid = 0;
   const events: FlightEventDto[] = [];
   let moreEvents = 0;
+  // Events that cannot be read (no time that is a number, or no message): how many, the first.
+  let eventNo = 0;
+  let unread = 0;
+  let firstUnread = 0;
   let doc: Record<string, unknown>;
   try {
     doc = yield* readJsonObjectSteps(buf, (key, v) => {
@@ -791,7 +795,11 @@ function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
         }
       } else if (key === 'events') {
         const e = v as any;
-        if (!e || typeof e !== 'object' || !Number.isFinite(e.t) || typeof e.message !== 'string') return;
+        eventNo++;
+        if (!e || typeof e !== 'object' || !Number.isFinite(e.t) || typeof e.message !== 'string') {
+          if (unread++ === 0) firstUnread = eventNo;
+          return;
+        }
         if (events.length >= MAX_LOG_EVENTS) moreEvents++;
         else events.push({ t: e.t, level: LEVELS.has(e.level) ? e.level : 'info', code: typeof e.code === 'string' ? e.code.slice(0, 64) : null, message: e.message.slice(0, 500) });
       }
@@ -813,13 +821,23 @@ function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
   if (doc.format !== 'athena-sky-flight' || !Array.isArray(doc.samples)) throw new LogFormatError('Not an Athena-sky flight export');
   if (valid === 0) throw new LogFormatError('Export contains no samples');
   const samples = yield* thin.finish();
+  const kept = capEvents(events, moreEvents, samples[0]!.t);
+  if (unread > 0) {
+    kept.push({
+      t: samples[0]!.t,
+      level: 'warning',
+      code: 'log_events_unread',
+      message: `${unread.toLocaleString('en')} log ${unread === 1 ? 'message' : 'messages'} of the export not imported – each needs a time (t, a number) and a message (text): ${unread === 1 ? 'event' : 'the first, event'} ${firstUnread.toLocaleString('en')}`,
+    });
+    kept.sort((a, b) => a.t - b.t);
+  }
   return {
     kind: 'json',
     startedAt: samples[0]!.t,
     endedAt: samples[samples.length - 1]!.t,
     absoluteTime: true,
     samples,
-    events: capEvents(events, moreEvents, samples[0]!.t),
+    events: kept,
     vehicle: {},
   };
 }

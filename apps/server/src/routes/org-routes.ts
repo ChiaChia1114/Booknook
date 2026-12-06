@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { Type, type Static } from '@sinclair/typebox';
 import { Nullable } from '../lib/schema';
 import type { AuditEntryDto, FleetDto, InvitationDto, MemberDto } from '@athena-sky/shared';
-import { ROLES, canManageMember, grantableRoles, isRole, type Role } from '@athena-sky/shared';
+import { AUDIT_MAX_OFFSET, ROLES, canManageMember, grantableRoles, isRole, type Role } from '@athena-sky/shared';
 import type { AppContext } from '../context';
 import { orgAccess, requireAuth } from '../auth/auth';
 import { parseJson } from '../db/database';
@@ -71,7 +71,7 @@ const LocateParams = Type.Object({
 /** A page of the audit trail: a malformed one is refused (400), not corrected silently. */
 const AuditQuery = Type.Object({
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })),
-  offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 1_000_000 })),
+  offset: Type.Optional(Type.Integer({ minimum: 0, maximum: AUDIT_MAX_OFFSET })),
 });
 
 export function registerOrgRoutes(app: FastifyInstance, ctx: AppContext): void {

@@ -1,8 +1,19 @@
 /**
- * A small JPEG with an EXIF segment (little-endian TIFF) – DateTimeOriginal, OffsetTimeOriginal and a
- * GPS position – as cameras write them, for the payload image tests.
+ * A small JPEG with an EXIF segment (little-endian TIFF) – DateTimeOriginal, CreateDate (the time it
+ * was digitised), their offsets and the file's (OffsetTime) and a GPS position, its altitude above or
+ * below sea level (GPSAltitudeRef 1) – as cameras write them, for the payload image tests.
  */
-export function jpegWithExif(o: { dateTimeOriginal?: string; offsetTimeOriginal?: string; lat?: number; lon?: number; alt?: number }): Buffer {
+export function jpegWithExif(o: {
+  dateTimeOriginal?: string;
+  offsetTimeOriginal?: string;
+  createDate?: string;
+  offsetTime?: string;
+  offsetTimeDigitized?: string;
+  lat?: number;
+  lon?: number;
+  alt?: number;
+  altRef?: 0 | 1;
+}): Buffer {
   type Entry = { tag: number; type: number; count: number; data: Buffer | null; value: number };
   const ascii = (s: string) => Buffer.from(`${s}\0`, 'latin1');
   const rationals = (vals: [number, number][]) => {
@@ -21,13 +32,18 @@ export function jpegWithExif(o: { dateTimeOriginal?: string; offsetTimeOriginal?
   };
   const text = (tag: number, s: string): Entry => ({ tag, type: 2, count: s.length + 1, data: ascii(s), value: 0 });
   const exif: Entry[] = [];
+  // In the order of their tags.
   if (o.dateTimeOriginal !== undefined) exif.push(text(0x9003, o.dateTimeOriginal));
+  if (o.createDate !== undefined) exif.push(text(0x9004, o.createDate));
+  if (o.offsetTime !== undefined) exif.push(text(0x9010, o.offsetTime));
   if (o.offsetTimeOriginal !== undefined) exif.push(text(0x9011, o.offsetTimeOriginal));
+  if (o.offsetTimeDigitized !== undefined) exif.push(text(0x9012, o.offsetTimeDigitized));
   const gps: Entry[] = [];
   if (o.lat !== undefined && o.lon !== undefined) {
     gps.push(text(0x0001, o.lat < 0 ? 'S' : 'N'), { tag: 0x0002, type: 5, count: 3, data: rationals(dms(o.lat)), value: 0 });
     gps.push(text(0x0003, o.lon < 0 ? 'W' : 'E'), { tag: 0x0004, type: 5, count: 3, data: rationals(dms(o.lon)), value: 0 });
-    if (o.alt !== undefined) gps.push({ tag: 0x0006, type: 5, count: 1, data: rationals([[Math.round(o.alt * 100), 100]]), value: 0 });
+    if (o.altRef !== undefined) gps.push({ tag: 0x0005, type: 1, count: 1, data: Buffer.from([o.altRef]), value: 0 });
+    if (o.alt !== undefined) gps.push({ tag: 0x0006, type: 5, count: 1, data: rationals([[Math.round(Math.abs(o.alt) * 100), 100]]), value: 0 });
   }
   const size = (n: number) => 2 + n * 12 + 4;
   const ifd0: Entry[] = [];

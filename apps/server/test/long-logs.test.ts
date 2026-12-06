@@ -400,7 +400,13 @@ describe('reading logs', () => {
     const log = normalizeJson(Buffer.from(`\uFEFF${JSON.stringify(doc)}`));
     expect(log.samples.map((x) => x.t - t)).toEqual([0, 100, 200]);
     expect(log.samples[0]).toMatchObject({ altMsl: 0, mode: 'UNKNOWN', motors: [0.5, 0], vibration: null, armed: true });
-    expect(log.events).toEqual([{ t: t + 10, level: 'info', code: null, message: 'Odd level' }]);
+    // One that cannot be read is said to be – which one.
+    expect(log.events).toEqual([
+      { t, level: 'warning', code: 'log_events_unread', message: '1 log message of the export not imported – each needs a time (t, a number) and a message (text): event 2' },
+      { t: t + 10, level: 'info', code: null, message: 'Odd level' },
+    ]);
+    const unread = normalizeJson(JSON.stringify({ ...doc, events: [{ t: 'soon', message: 'a' }, { t: t + 10, message: 'kept' }, null, { t: t - 5, message: 'earlier' }, { t: t + 30 }] }));
+    expect(unread.events.map((e) => e.message)).toEqual(['earlier', '3 log messages of the export not imported – each needs a time (t, a number) and a message (text): the first, event 1', 'kept']);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(() => normalizeJson('{"format": "athena-sky-flight", "samples": [1, 2')).toThrow(LogFormatError);
     expect(() => normalizeJson('{"format": "athena-sky-flight", "samples": [1, 2')).toThrow('Invalid JSON');

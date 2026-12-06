@@ -4,7 +4,7 @@ import { Logo } from '../components/Layout';
 import { MapView } from '../components/MapView';
 import { AsyncButton, Card, Empty, ErrorBox, Loading, fmtDate, loadError } from '../components/ui';
 import { usePublicMap } from '../lib/use-public-map';
-import { authLayers } from './Airspace';
+import { authLayers, flatPoints } from './Airspace';
 
 /**
  * Public (no login) drone safety map with approved airspace reservations: all of them when one
@@ -21,9 +21,9 @@ export function SafetyMapPage() {
     return authLayers(list.map((r) => ({ id: r.reference, geometry: r.geometry, color: Date.parse(r.startAt) <= now ? '#ef4444' : '#f97316', label: `${r.reference} – ${r.operator}, ≤${r.maxAltM} m, ${fmtDate(r.startAt)} → ${fmtDate(r.endAt)}` })));
   }, [list]);
   // The map is fitted to the answer for all the map once per window (its end moving on with the hour
-  // is the same window) – not to the areas of it.
+  // is the same window) – not to the areas of it; a corridor across the antimeridian as drawn, across it.
   const fit = useMemo(
-    () => (world.data?.reservations ?? []).flatMap((r) => (r.geometry.kind === 'cylinder' ? [[r.geometry.center.lat, r.geometry.center.lon] as [number, number]] : r.geometry.line.map((p) => [p.lat, p.lon] as [number, number]))),
+    () => (world.data?.reservations ?? []).flatMap((r) => (r.geometry.kind === 'cylinder' ? [[r.geometry.center.lat, r.geometry.center.lon] as [number, number]] : flatPoints(r.geometry.line))),
     [world.data],
   );
   const now = Date.now();

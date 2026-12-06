@@ -6,7 +6,7 @@
  * notifications. Conditions are de-duplicated while they last and resolved when they end.
  */
 import type { AirspaceZoneDto, AuthGeometry, BBox, NotificationCategory, NotificationLevel, Telemetry } from '@athena-sky/shared';
-import { haversineDistance, shapeDistanceM, type Shape } from '@athena-sky/shared';
+import { haversineDistance, lerpLon, shapeDistanceM, type Shape } from '@athena-sky/shared';
 import { runSliced, type Steps } from '../lib/slice';
 import { MONITOR_WORK, workOwner } from '../lib/turns';
 import type { Db } from '../db/database';
@@ -81,7 +81,7 @@ function fixAt(track: Fix[], s: number): Fix {
     if (s <= b.t) {
       const a = track[i - 1]!;
       const f = b.t > a.t ? (s - a.t) / (b.t - a.t) : 1;
-      return { t: s, lat: a.lat + (b.lat - a.lat) * f, lon: a.lon + (b.lon - a.lon) * f, altMsl: a.altMsl + (b.altMsl - a.altMsl) * f };
+      return { t: s, lat: a.lat + (b.lat - a.lat) * f, lon: lerpLon(a.lon, b.lon, f), altMsl: a.altMsl + (b.altMsl - a.altMsl) * f };
     }
   }
   return track[track.length - 1]!;

@@ -3401,9 +3401,33 @@ test.describe('Athena-sky end-to-end', () => {
     await expect(page.getByText(/^No missions yet/)).toBeVisible();
     await expect.poll(focusOnControl).toBe(true);
 
-    // The last API token revoked with the keyboard: likewise.
-    expect((await page.request.post('/api/v2/tokens', { headers, data: { name: `Only token ${stamp}`, orgId: null } })).ok()).toBe(true);
+    // The last API token revoked with the keyboard: likewise. Its expiry is shown – as it reads once
+    // past it (it still counts toward the account's tokens until revoked), and as one that never
+    // expires reads (its listing answered so).
+    const only = await page.request.post('/api/v2/tokens', { headers, data: { name: `Only token ${stamp}`, orgId: null, expiresInDays: 30 } });
+    expect(only.ok()).toBe(true);
+    const onlyId = ((await only.json()) as { id: string }).id;
+    let listedAs: string | null | undefined;
+    await page.route('**/api/v2/tokens', async (route) => {
+      if (route.request().method() !== 'GET' || listedAs === undefined) return route.fallback();
+      const res = await route.fetch();
+      const list = (await res.json()) as { expiresAt: string | null }[];
+      await route.fulfill({ response: res, json: list.map((t) => ({ ...t, expiresAt: listedAs })) });
+    });
     await page.goto('/settings?tab=tokens');
+    const expiry = page.getByTestId(`token-expiry-${onlyId}`);
+    await expect(expiry).toHaveText(/^expires \S/);
+    await expect(page.getByText('An expired token no longer works but counts toward the 100 an account can have until it is revoked.')).toBeVisible();
+    listedAs = '2020-01-02T03:04:05.000Z';
+    await page.reload();
+    await expect(expiry.locator('.badge')).toHaveText(/^expired \S/);
+    listedAs = null;
+    await page.reload();
+    await expect(expiry).toHaveText('never expires');
+    listedAs = undefined;
+    await page.unroute('**/api/v2/tokens');
+    await page.reload();
+    await expect(expiry).toHaveText(/^expires \S/);
     const revoke = page.getByRole('button', { name: 'Revoke' });
     await expect(revoke).toHaveCount(1);
     await revoke.focus();
@@ -4203,11 +4227,11 @@ test.describe('Athena-sky end-to-end', () => {
 
   test('F9t late data is put down to the link or to the drone, as it is; a frame too old stops being live at once; no group command for a drone with no new data; narrow screens tell delayed from lost', async ({ page, consoleErrors }) => {
     test.setTimeout(240_000);
-    // The real-time connection goes through here: the telemetry or the video frames the cloud sends
-    // can be held back while everything else passes (they follow once released), or everything
-    // (passed on in order once released); the connection can be dropped.
-    let holdTelemetry = false;
-    let holdVideo = false;
+    // The real-time connection goes through here: the page's acknowledgements of what it received
+    // can be held back (the cloud's flow control then holds the drones' data for it); what the cloud
+    // sends can be held back (passed on in order once released – a WebSocket delivers in order: the
+    // page acknowledges by count); the connection can be dropped.
+    let holdAcks = false;
     let holdAll = false;
     let refuse = false;
     const made: WebSocketRoute[] = [];
@@ -4216,8 +4240,8 @@ test.describe('Athena-sky end-to-end', () => {
       made.push(ws);
       const server = ws.connectToServer();
       const all: (string | Buffer)[] = [];
-      const kept: (string | Buffer)[] = [];
-      const keep = (m: string | Buffer) => (typeof m === 'string' ? holdTelemetry && m.startsWith('{"type":"telemetry"') : holdVideo);
+      // The page's latest acknowledgement held back: each tells all it received.
+      let ack: string | null = null;
       const pass = (m: string | Buffer) => {
         try {
           ws.send(m);
@@ -4225,14 +4249,27 @@ test.describe('Athena-sky end-to-end', () => {
           // The page has gone meanwhile.
         }
       };
+      const up = (m: string | Buffer) => {
+        try {
+          server.send(m);
+        } catch {
+          // The cloud has gone meanwhile.
+        }
+      };
       const release = setInterval(() => {
         if (!holdAll) while (all.length) pass(all.shift()!);
-        if (!holdAll && !holdTelemetry && !holdVideo) while (kept.length) pass(kept.shift()!);
+        if (!holdAcks && ack !== null) {
+          up(ack);
+          ack = null;
+        }
       }, 20);
       server.onMessage((m) => {
         if (holdAll || all.length) all.push(m);
-        else if (keep(m)) kept.push(m);
         else pass(m);
+      });
+      ws.onMessage((m) => {
+        if (holdAcks && typeof m === 'string' && m.startsWith('{"type":"ack"')) ack = m;
+        else up(m);
       });
       ws.onClose(() => clearInterval(release));
       server.onClose(() => clearInterval(release));
@@ -4303,16 +4340,16 @@ test.describe('Athena-sky end-to-end', () => {
       await expect(quietTile.getByText('Disarmed', { exact: true })).toBeVisible();
       await expect(video.getByRole('img', { name: 'Pace-1 live video' })).toBeVisible({ timeout: 20_000 });
 
-      // The page's own link holds back the telemetry while everything else (its probes' answers
-      // too) comes in time: the cloud has newer data than the page – so it is the link that is
-      // late, not the drones.
-      holdTelemetry = true;
+      // The page's acknowledgements are held back: the cloud's flow control holds the drones' data
+      // for it, while what it does send (its probes' answers) comes in time – the cloud has newer
+      // data than the page: it is the link that is late, not the drones.
+      holdAcks = true;
       await expect(chip).toHaveText(/^\s*Real-time link delayed since .+ – waiting for it to catch up…/, { timeout: 15_000 });
       await expect(tile.getByText('link delayed', { exact: true })).toBeVisible();
       await expect(quietTile.getByText('link delayed', { exact: true })).toBeVisible();
       await expect(quietTile.getByText('no new data', { exact: true })).toHaveCount(0);
       await expect(pill).toHaveAttribute('data-link', 'slow');
-      holdTelemetry = false;
+      holdAcks = false;
       await expect(chip).toHaveCount(0, { timeout: 15_000 });
       await expect(tile.getByText('Disarmed', { exact: true })).toBeVisible();
 
@@ -4342,15 +4379,15 @@ test.describe('Athena-sky end-to-end', () => {
       quietSending = true;
       await expect(quietTile.getByText('Disarmed', { exact: true })).toBeVisible({ timeout: 10_000 });
 
-      // Video frames stop coming (the telemetry keeps coming): the last frame is live video for no
+      // The drone's camera stalls (its telemetry keeps coming): the last frame is live video for no
       // longer than 3 s after it was taken.
       await expect(video.getByRole('img', { name: 'Pace-1 live video' })).toBeVisible();
-      holdVideo = true;
+      client.cameraStalled = true;
       const stoppedAt = Date.now();
       await expect(video.getByRole('img')).toHaveCount(0, { timeout: 3600 });
       expect(Date.now() - stoppedAt).toBeLessThan(3600);
       await expect(video).toHaveText('Waiting for video…');
-      holdVideo = false;
+      client.cameraStalled = false;
       await expect(video.getByRole('img', { name: 'Pace-1 live video' })).toBeVisible({ timeout: 10_000 });
 
       // A narrow screen shows only the link's dot: amber while delayed, red once lost – and says

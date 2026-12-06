@@ -60,6 +60,8 @@ const UploadBody = Type.Object({
 export const MAX_LISTED_SCHEDULES = 10_000;
 /** … and how many unless it says otherwise. */
 const SCHEDULES_LISTED = 1000;
+/** The order of a list is read this many operations at a time: no long statement however many it lists. */
+const SCHEDULE_IDS_PAGE = 1000;
 const ScheduleListQuery = Type.Object({
   from: Type.Optional(Type.String({ description: 'Start of the period (ISO 8601; default: 7 days ago)' })),
   to: Type.Optional(Type.String({ description: 'End of the period (ISO 8601; default: in 90 days)' })),
@@ -494,27 +496,42 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
       const droneId = req.query.droneId || null;
       const limit = req.query.limit ?? SCHEDULES_LISTED;
       // The order first – the ids, from the index of the organisation's (or the drone's) operations
-      // by time, from where the period begins – then each operation by itself, written as it goes
-      // (see json-parts.ts): an organisation flying many operations a day never holds the server
-      // with its list.
-      const ids = (
-        droneId === null
-          ? db.all<{ id: string }>(
-              'SELECT s.id FROM schedules s INDEXED BY schedules_org WHERE s.org_id = ? AND s.planned_at BETWEEN ? AND ? ORDER BY s.planned_at, s.rowid LIMIT ?',
-              a.orgId,
-              from,
-              to,
-              limit,
-            )
-          : db.all<{ id: string }>(
-              'SELECT s.id FROM schedules s INDEXED BY schedules_drone WHERE s.drone_id = ? AND s.planned_at BETWEEN ? AND ? AND s.org_id = ? ORDER BY s.planned_at, s.rowid LIMIT ?',
-              droneId,
-              from,
-              to,
-              a.orgId,
-              limit,
-            )
-      ).map((r) => r.id);
+      // by time, from where the period begins, a page at a time (each from where the one before
+      // ended: no statement reads more than SCHEDULE_IDS_PAGE, however many are listed – all in this
+      // turn, so the order is that of one moment) – then each operation by itself, written as it
+      // goes (see json-parts.ts): an organisation flying many operations a day never holds the
+      // server with its list.
+      const ids: string[] = [];
+      let after: { at: string; rid: number } | null = null;
+      while (ids.length < limit) {
+        const n = Math.min(SCHEDULE_IDS_PAGE, limit - ids.length);
+        // From the last one read on: later in time, or at the same time and after it.
+        const since = after ? ' AND (s.planned_at > ? OR s.rowid > ?)' : '';
+        const rest = after ? [after.at, after.rid] : [];
+        const page: { id: string; at: string; rid: number }[] =
+          droneId === null
+            ? db.all<{ id: string; at: string; rid: number }>(
+                `SELECT s.id, s.planned_at AS at, s.rowid AS rid FROM schedules s INDEXED BY schedules_org WHERE s.org_id = ? AND s.planned_at BETWEEN ? AND ?${since} ORDER BY s.planned_at, s.rowid LIMIT ?`,
+                a.orgId,
+                after?.at ?? from,
+                to,
+                ...rest,
+                n,
+              )
+            : db.all<{ id: string; at: string; rid: number }>(
+                `SELECT s.id, s.planned_at AS at, s.rowid AS rid FROM schedules s INDEXED BY schedules_drone WHERE s.drone_id = ? AND s.planned_at BETWEEN ? AND ?${since} AND s.org_id = ? ORDER BY s.planned_at, s.rowid LIMIT ?`,
+                droneId,
+                after?.at ?? from,
+                to,
+                ...rest,
+                a.orgId,
+                n,
+              );
+        for (const r of page) ids.push(r.id);
+        if (page.length < n) break;
+        const last = page[page.length - 1]!;
+        after = { at: last.at, rid: last.rid };
+      }
       // Each read as it is then – left out if deleted or moved out of the period meanwhile.
       const body = rowsInParts(
         ownerOfWork(),

@@ -1,7 +1,9 @@
 /**
  * The area of the public safety map asked for around the map's view – when the map has more
- * reservations than one answer shows (see SafetyMap.tsx).
+ * reservations than one answer shows (see SafetyMap.tsx) – and how the maps draw and fit places
+ * near the antimeridian (see MapView.tsx).
  */
+import { unwrapLon } from '@athena-sky/shared';
 
 /** Edges of a map's view or of an area, in degrees: west and east may lie beyond ±180 (a map panned around the world). */
 export interface MapBounds {
@@ -42,4 +44,48 @@ export function holds(area: MapBounds, view: MapBounds): boolean {
 /** The area as the API's `bbox` takes it: west,south,east,north. */
 export function bboxParam(a: MapBounds): string {
   return [a.west, a.south, a.east, a.north].map((n) => String(n + 0)).join(',');
+}
+
+/**
+ * Longitudes this close to the antimeridian are drawn on both sides of it (see `worldCopies`): a view
+ * of places on both sides is fitted across it, and shows them all.
+ */
+const NEAR_ANTIMERIDIAN = 150;
+
+/**
+ * A line's or polygon's points the short way round from its first, as the checks take a shape – one
+ * across the antimeridian is drawn across it, not round the world – and, for one near ±180°, the
+ * same a turn the other way too: it shows whichever side of the antimeridian the map shows.
+ */
+export function worldCopies(points: [number, number][]): [number, number][][] {
+  if (points.length === 0) return [];
+  const ref = points[0]![1];
+  let min = Infinity;
+  let max = -Infinity;
+  const flat = points.map(([lat, lon]): [number, number] => {
+    const u = unwrapLon(lon, ref);
+    if (u < min) min = u;
+    if (u > max) max = u;
+    return [lat, u];
+  });
+  const out = [flat];
+  if (max > NEAR_ANTIMERIDIAN) out.push(flat.map(([lat, lon]): [number, number] => [lat, lon - 360]));
+  if (min < -NEAR_ANTIMERIDIAN) out.push(flat.map(([lat, lon]): [number, number] => [lat, lon + 360]));
+  return out;
+}
+
+/** The longitudes a circle (or, with no radius, a marker) is drawn at: its own – and, near ±180°, a turn the other way too (see `worldCopies`). */
+export function lonCopies(lat: number, lon: number, radiusM = 0): number[] {
+  const dLon = radiusM / (111_000 * Math.max(0.01, Math.cos((Math.min(89, Math.abs(lat)) * Math.PI) / 180)));
+  return [lon, ...(lon + dLon > NEAR_ANTIMERIDIAN ? [lon - 360] : []), ...(lon - dLon < -NEAR_ANTIMERIDIAN ? [lon + 360] : [])];
+}
+
+/**
+ * The points a map is fitted to – those of places on both sides of the antimeridian, all near it,
+ * taken east of it (a view across it, not round the world: what is near it is drawn on both sides).
+ */
+export function fitAcross(points: [number, number][]): [number, number][] {
+  const near = points.every(([, lon]) => Math.abs(lon) >= NEAR_ANTIMERIDIAN);
+  if (!near || !points.some(([, lon]) => lon < 0) || !points.some(([, lon]) => lon > 0)) return points;
+  return points.map(([lat, lon]) => [lat, lon < 0 ? lon + 360 : lon]);
 }

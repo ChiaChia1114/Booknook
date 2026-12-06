@@ -5,7 +5,7 @@
  * the link is used (a far-away link gets everything, a slow one as much video as it carries).
  */
 import { describe, expect, it } from 'vitest';
-import { MAX_FRAME_MS, MAX_PROBE_MS } from '../src/realtime/flow';
+import { FlowControl, MAX_FRAME_MS, MAX_PROBE_MS } from '../src/realtime/flow';
 import { FRAME_BYTES, KiB, simulate, TELEMETRY_HZ } from './flow-sim';
 describe('Flow control: what a viewer shows stays as new as its link allows', () => {
   it('a fast link gets everything at once', () => {
@@ -289,6 +289,65 @@ describe('Flow control: what a viewer shows stays as new as its link allows', ()
       expect(r.telemetryShare).toBeGreaterThan(0.99);
       expect(r.max).toBeLessThan(ms + 1100);
     }
+  });
+
+  it('a slow link whose page is busy now and then (a loaded computer), or whose delay varies, is never taken for faster than it is: nothing builds up in front of it', () => {
+    // Acknowledgements that came at once after a busy page, and messages measured from one that had
+    // waited in the link's queue, made a link of 2 KiB/s look up to six times as fast: what was sent
+    // then waited seconds in front of the viewer, and the link was taken as congested again and again.
+    for (const [down, jitter, busyMs] of [
+      [10, 0, 250],
+      [150, 0, 250],
+      [300, 0, 250],
+      [10, 100, 0],
+    ] as const) {
+      for (let seed = 1; seed <= 6; seed++) {
+        // The page busy now and then: up to `busyMs` at a time, about every 0.8 s.
+        let state = seed * 7919;
+        const random = () => {
+          state = (state * 1103515245 + 12345) & 0x7fffffff;
+          return state / 0x7fffffff;
+        };
+        const busy: [number, number][] = [];
+        if (busyMs) for (let t = 3000; t < 75_000; t += 800 * (0.5 + random())) busy.push([Math.round(t), Math.round(t + busyMs * random())]);
+        const r = simulate({ down, up: 10, rate: () => 2 * KiB, jitter, seed, busy }, { seconds: 75, warmup: 15_000, telemetryBytes: 660, frameBytes: 14_000 });
+        const name = `${down} ms out, jitter ${jitter} ms, busy ${busyMs} ms, seed ${seed}`;
+        for (const { t, rate } of r.rates) if (t >= 5000) expect(rate, name).toBeLessThan(1.3 * 2 * KiB);
+        expect(r.congestedAt.filter((t) => t >= 15_000), name).toEqual([]);
+        // Each drone's telemetry about once a second (the link carries three messages a second), as
+        // new as the link and the busy page let it be; the page's probes answered within a second.
+        expect(r.max, name).toBeLessThan(down + 2300);
+        expect(r.otherMaxWait, name).toBeLessThan(down + 1100);
+      }
+    }
+  });
+
+  it('after a congestion, the round trip seen meanwhile is waited for – not taken for the link\'s: what may be in flight stays as it was', () => {
+    const flow = FlowControl.fromConnection(0);
+    let n = 0;
+    const pending: { n: number; at: number }[] = [];
+    // A link 100 ms away, each message acknowledged a round trip after it was sent.
+    let t = 0;
+    for (; t < 5000; t += 50) {
+      flow.sent(++n, 600, t, 'latest');
+      pending.push({ n, at: t });
+      while (pending.length && pending[0]!.at + 100 <= t) flow.ack(pending.shift()!.n, t);
+    }
+    expect(flow.rttMin).toBe(100);
+    const window = flow.window();
+    // The page takes nothing for 3 s (nothing more is sent meanwhile): congested.
+    let congested = false;
+    for (; t < 8000; t += 50) congested ||= flow.congested(t);
+    expect(congested).toBe(true);
+    flow.ack(n, 8000);
+    // What it was acknowledged after (3 s) is not the link's round trip: what may be in flight is as before…
+    expect(flow.rttMin).toBe(100);
+    expect(flow.window()).toBeLessThan(1.2 * window);
+    // …but a message is waited for that long at least until the round trip is measured again (a
+    // link that became farther is not taken for congested again meanwhile).
+    flow.sent(++n, 600, 8000, 'latest');
+    expect(flow.congested(10_000)).toBe(false);
+    expect(flow.congested(12_000)).toBe(true);
   });
 
   it('a page that takes long to show each frame gets as many as it shows – and every telemetry sample, new', () => {

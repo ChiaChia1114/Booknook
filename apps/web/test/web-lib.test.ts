@@ -10,7 +10,7 @@ import { isChunkLoadError, reloadForUpdate } from '../src/lib/update';
 import { calendarBounds, customProblem, daysIncluded, periodProblem, plausibleDay, shiftDay } from '../src/lib/period';
 import { requestOutcome } from '../src/lib/authorization';
 import { liveCounts } from '../src/lib/live-counts';
-import { areaAround, bboxParam, holds, type MapBounds } from '../src/lib/map-area';
+import { areaAround, bboxParam, fitAcross, holds, lonCopies, worldCopies, type MapBounds } from '../src/lib/map-area';
 import type { AuthorizationDto } from '@athena-sky/shared';
 import { VISIBLE_NAME_PATTERN, cleanName, hasVisibleText, invisibleCodePoints } from '@athena-sky/shared';
 
@@ -240,6 +240,29 @@ describe('the area of the safety map asked for around the view', () => {
     expect(across).toEqual({ west: 160, south: -16, east: 200, north: 16 });
     expect(holds(across, { west: 150, south: -10, east: 165, north: 10 })).toBe(false);
     expect(holds(across, { west: 165, south: -10, east: 195, north: 10 })).toBe(true);
+  });
+});
+
+describe('places near the antimeridian on the maps', () => {
+  it('are drawn across it (not round the world) and on both sides of it; a view of places either side is fitted across it', () => {
+    // A line or area across 180° the short way round from its first point – and a turn the other way too.
+    expect(worldCopies([[-15, 179], [-15, -179]])).toEqual([[[-15, 179], [-15, 181]], [[-15, -181], [-15, -179]]]);
+    expect(worldCopies([[-15, -179], [-15, 179]])).toEqual([[[-15, -179], [-15, -181]], [[-15, 181], [-15, 179]]]);
+    expect(worldCopies([[-15, 170], [-15, 175]])).toEqual([[[-15, 170], [-15, 175]], [[-15, -190], [-15, -185]]]);
+    // Far from it, as it is.
+    expect(worldCopies([[25, 121], [25.1, 121.2]])).toEqual([[[25, 121], [25.1, 121.2]]]);
+    expect(worldCopies([])).toEqual([]);
+    // Markers and circles near it on both sides; a circle reaching that near too.
+    expect(lonCopies(-15, 179.99)).toEqual([179.99, 179.99 - 360]);
+    expect(lonCopies(-15, -179.99)).toEqual([-179.99, -179.99 + 360]);
+    expect(lonCopies(25, 121, 5000)).toEqual([121]);
+    expect(lonCopies(0, 149.9, 50_000)).toEqual([149.9, 149.9 - 360]);
+    expect(lonCopies(0, 149.9, 5_000)).toEqual([149.9]);
+    // Places on both sides of 180°, all near it: the view is across it. Otherwise as they are.
+    expect(fitAcross([[-15, 179], [-15, -179]])).toEqual([[-15, 179], [-15, 181]]);
+    expect(fitAcross([[-15, -179.5]])).toEqual([[-15, -179.5]]);
+    expect(fitAcross([[25, 121], [-15, -179]])).toEqual([[25, 121], [-15, -179]]);
+    expect(fitAcross([[-15, 179], [-15, 178]])).toEqual([[-15, 179], [-15, 178]]);
   });
 });
 

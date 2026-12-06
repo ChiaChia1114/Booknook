@@ -5,12 +5,16 @@ import { scheduleWindow } from '../lib/schedule-window';
 import { MAX_LOG_EVENTS } from './ingest';
 
 /**
- * Most events stored for one live flight – as many as are kept of an uploaded log: the drone's and
- * those the cloud raises for it (AI detections, traffic advisories …). Later ones are still shown
- * live and sent to webhooks; the server's own (take-off, link lost and restored, the end) are always
- * stored, and one says from when on the others were not.
+ * Most events stored for one live flight – as many as are kept of an uploaded log, the server's own
+ * included: the drone's, those the cloud raises for it (AI detections, traffic advisories …) and the
+ * server's (take-off, link lost and restored – however often the link drops –, recording resumed
+ * after a restart). Later ones are still shown live and sent to webhooks; one event says from when
+ * on they were not stored. Kept for the end: that event, the one saying the same of the payload
+ * records and the flight's end (`RESERVED_EVENTS`).
  */
 export const MAX_LIVE_EVENTS = MAX_LOG_EVENTS;
+/** Of `MAX_LIVE_EVENTS`, those kept for the two events saying what was left out and for the flight's end. */
+const RESERVED_EVENTS = 3;
 /** Most payload records stored for one live flight (later ones are still sent to webhooks; an event says from when on they were not stored). */
 export const MAX_LIVE_PAYLOAD_RECORDS = 10_000;
 /** The codes of the events saying that later events, or payload records, of a live flight are not stored. */
@@ -208,9 +212,9 @@ export class FlightRecorder {
       buffer: [],
       events: [],
       eventsKept,
-      eventsCapped: eventsKept >= MAX_LIVE_EVENTS - 1 && said(EVENTS_LEFT_OUT),
+      eventsCapped: said(EVENTS_LEFT_OUT),
       payloadKept,
-      payloadCapped: payloadKept >= MAX_LIVE_PAYLOAD_RECORDS && said(PAYLOAD_LEFT_OUT),
+      payloadCapped: said(PAYLOAD_LEFT_OUT),
       distanceM: r.distance_m ?? 0,
       maxAltM: r.max_alt_m ?? 0,
       maxSpeed: r.max_speed_ms ?? 0,
@@ -227,7 +231,7 @@ export class FlightRecorder {
       geofences: parseJson<GeofencePeriod[]>(r.geofence, []),
       fenceRef: undefined,
     };
-    this.keepEvent(f, { t: now, level: 'warning', code: 'server_restart', message: `Recording resumed after a server restart${gap !== null ? ` (no telemetry for ${gap} s)` : ''}` });
+    this.addEvent(f, { t: now, level: 'warning', code: 'server_restart', message: `Recording resumed after a server restart${gap !== null ? ` (no telemetry for ${gap} s)` : ''}` });
     this.active.set(ctx.droneId, f);
     this.deps.onFlightState(f.orgId, f.droneId, f.flightId, 'resumed');
     return f;
@@ -348,26 +352,33 @@ export class FlightRecorder {
     f.lastInAir = tel.inAir;
   }
 
-  /** An event to store with the flight at the next flush – the server's own, never left out. */
+  /** An event to store with the flight at the next flush – one of those `RESERVED_EVENTS` are kept for. */
   private keepEvent(f: ActiveFlight, e: ActiveFlight['events'][number]): void {
     f.events.push(e);
     f.eventsKept++;
   }
 
   /**
+   * An event of the flight – the drone's, one the cloud raises for it, or the server's (the link
+   * lost and restored, recording resumed): stored up to `MAX_LIVE_EVENTS` less those kept for the
+   * end (`RESERVED_EVENTS`), then one saying that later ones are not.
+   */
+  private addEvent(f: ActiveFlight, e: ActiveFlight['events'][number]): void {
+    if (f.eventsKept < MAX_LIVE_EVENTS - RESERVED_EVENTS) this.keepEvent(f, e);
+    else if (!f.eventsCapped) {
+      f.eventsCapped = true;
+      this.keepEvent(f, { t: e.t, level: 'warning', code: EVENTS_LEFT_OUT, message: `Later events of this flight are not stored (at most ${MAX_LIVE_EVENTS.toLocaleString('en')} a flight)` });
+    }
+  }
+
+  /**
    * An event of the drone (or raised by the cloud for it) during its flight: stored up to
-   * `MAX_LIVE_EVENTS` (the last of them saying that later ones are not). The flight's id – the
-   * event is the flight's, stored or not.
+   * `MAX_LIVE_EVENTS` (see `addEvent`). The flight's id – the event is the flight's, stored or not.
    */
   onEvent(droneId: string, ev: { t?: number; level: EventLevel; code?: string; message: string }): string | null {
     const f = this.active.get(droneId);
     if (!f) return null;
-    const now = Date.now();
-    if (f.eventsKept < MAX_LIVE_EVENTS - 1) this.keepEvent(f, { t: now, level: ev.level, code: ev.code ?? null, message: ev.message.slice(0, 500) });
-    else if (!f.eventsCapped) {
-      f.eventsCapped = true;
-      this.keepEvent(f, { t: now, level: 'warning', code: EVENTS_LEFT_OUT, message: `Later events of this flight are not stored (at most ${MAX_LIVE_EVENTS.toLocaleString('en')} a flight)` });
-    }
+    this.addEvent(f, { t: Date.now(), level: ev.level, code: ev.code ?? null, message: ev.message.slice(0, 500) });
     return f.flightId;
   }
 
@@ -392,7 +403,7 @@ export class FlightRecorder {
   onDisconnect(droneId: string): void {
     const f = this.active.get(droneId);
     if (!f || f.graceTimer) return;
-    this.keepEvent(f, { t: Date.now(), level: 'warning', code: 'link_lost', message: 'Telemetry link lost' });
+    this.addEvent(f, { t: Date.now(), level: 'warning', code: 'link_lost', message: 'Telemetry link lost' });
     f.graceTimer = setTimeout(() => {
       f.graceTimer = null;
       if (this.active.get(droneId) !== f) return;
@@ -406,7 +417,7 @@ export class FlightRecorder {
     if (f?.graceTimer) {
       clearTimeout(f.graceTimer);
       f.graceTimer = null;
-      this.keepEvent(f, { t: Date.now(), level: 'info', code: 'link_restored', message: 'Telemetry link restored' });
+      this.addEvent(f, { t: Date.now(), level: 'info', code: 'link_restored', message: 'Telemetry link restored' });
     }
   }
 

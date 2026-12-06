@@ -4,7 +4,7 @@
  * reserved by other operators and mission geofence.
  */
 import type { AirspaceZoneDto, AuthGeometry, ComplianceDto, ComplianceViolation, FlightSampleDto, Geofence } from '@athena-sky/shared';
-import { bboxOf, haversineDistance, pointShapeDistance, shapeNearBox } from '@athena-sky/shared';
+import { bboxOf, haversineDistance, lerpLon, normalBox, pointShapeDistance, shapeNearBox, unwrapLon } from '@athena-sky/shared';
 import { authShape } from '../airspace/geometry';
 import { boxesOverlap, grow, shapeBox, zoneActiveIn, zoneDistance, zoneInfo } from '../airspace/zone-index';
 import { runAtOnce, runSliced, SLICE_MS, type Steps } from '../lib/slice';
@@ -82,7 +82,7 @@ function* findOnTrack(flown: readonly TrackPoint[], test: PointTest, work?: Work
         for (let k = 1; k < n; k++) {
           if (pause()) yield;
           const f = k / n;
-          const q = { t: p.t + dt * f, lat: p.lat + (s.lat - p.lat) * f, lon: p.lon + (s.lon - p.lon) * f, altRel: p.altRel + (s.altRel - p.altRel) * f };
+          const q = { t: p.t + dt * f, lat: p.lat + (s.lat - p.lat) * f, lon: lerpLon(p.lon, s.lon, f), altRel: p.altRel + (s.altRel - p.altRel) * f };
           const r = test(q);
           if (r === true || (r !== false && (yield* r))) return q;
         }
@@ -156,17 +156,21 @@ export function* complianceSteps(input: ComplianceInput): Steps<ComplianceDto> {
   const from = flown[0]!.t;
   const to = flown[flown.length - 1]!.t;
   // Zones and reservations nowhere near the flight are not tested point by point. (The points
-  // between samples lie between them: the samples' box holds them all.)
+  // between samples lie between them: the samples' box holds them all – their longitudes the short
+  // way round from the first, as `bboxOf` takes them: a flight across the antimeridian is boxed
+  // across it.)
+  const ref = flown[0]!.lon;
   let box = bboxOf(flown.slice(0, 1))!;
   for (let i = 1; i < flown.length; i++) {
     if ((i & 8191) === 8191) yield;
     const p = flown[i]!;
+    const lon = unwrapLon(p.lon, ref);
     if (p.lat < box.minLat) box = { ...box, minLat: p.lat };
     if (p.lat > box.maxLat) box = { ...box, maxLat: p.lat };
-    if (p.lon < box.minLon) box = { ...box, minLon: p.lon };
-    if (p.lon > box.maxLon) box = { ...box, maxLon: p.lon };
+    if (lon < box.minLon) box = { ...box, minLon: lon };
+    if (lon > box.maxLon) box = { ...box, maxLon: lon };
   }
-  const near = grow(box, 1);
+  const near = grow(normalBox(box), 1);
   yield;
 
   if (maxAlt > input.maxAltitudeM + 1) {
