@@ -43,6 +43,13 @@ const TokenBody = Type.Object({
 const InviteAcceptBody = Type.Object({ token: Type.String({ minLength: 10, maxLength: 200 }) });
 
 const tag = { tags: ['auth'] };
+/**
+ * Password reset links open at once for an account (each sent by e-mail, each valid an hour): asked
+ * for again past them, none is added – nor sent – until one ends.
+ */
+export const OPEN_RESETS_KEPT = 5;
+/** API tokens an account keeps at most (expired ones too, until revoked). */
+export const MAX_USER_TOKENS = 100;
 
 interface InvitationRow {
   id: string;
@@ -57,6 +64,13 @@ interface InvitationRow {
 export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db, config } = ctx;
   const authLimit = { rateLimit: { max: config.authRateLimitPerMin, timeWindow: '1 minute' } };
+
+  /** Logs the account in: a new session – the sessions it ends (see `createSession`) lose their live connections. */
+  const startSession = (userId: string, req: Parameters<typeof createSession>[3]) => {
+    const session = createSession(db, config, userId, req);
+    for (const id of session.ended) ctx.hub.closeAuth(id);
+    return session;
+  };
 
   const findInvitation = (token: string): InvitationRow | undefined =>
     db.get<InvitationRow>(
@@ -110,7 +124,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
           createOrganisation(db, organisationName?.trim() || `${name.trim()}'s organisation`, userId);
         }
       });
-      const session = createSession(db, config, userId, req);
+      const session = startSession(userId, req);
       setSessionCookies(reply, config, session);
       reply.code(201);
       return { ...buildMe(db, userId), csrfToken: session.csrf };
@@ -201,7 +215,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
         createOrganisation(db, p.organisation_name || `${p.name}'s organisation`, userId);
         db.run('DELETE FROM pending_signups WHERE email = ?', p.email);
       });
-      const session = createSession(db, config, userId, req);
+      const session = startSession(userId, req);
       setSessionCookies(reply, config, session);
       reply.code(201);
       return { ...buildMe(db, userId), csrfToken: session.csrf };
@@ -216,7 +230,7 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
       // Always run a hash to keep timing similar for unknown accounts.
       const ok = row ? await verifyPassword(req.body.password, row.password_hash) : (await hashPassword(req.body.password), false);
       if (!row || !ok) throw unauthorized('Invalid e-mail or password');
-      const session = createSession(db, config, row.id, req);
+      const session = startSession(row.id, req);
       setSessionCookies(reply, config, session);
       return { ...buildMe(db, row.id), csrfToken: session.csrf };
     },
@@ -258,10 +272,15 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
       const auth = requireAuth(req);
       const row = db.get<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = ?', auth.user.id)!;
       if (!(await verifyPassword(req.body.currentPassword, row.password_hash))) throw badRequest('Current password is incorrect');
-      db.run('UPDATE users SET password_hash = ? WHERE id = ?', await hashPassword(req.body.newPassword), auth.user.id);
-      // End every other session (and their live sockets).
-      const others = db.all<{ id: string }>('SELECT id FROM sessions WHERE user_id = ? AND id != ?', auth.user.id, auth.sessionId ?? '');
-      db.run('DELETE FROM sessions WHERE user_id = ? AND id != ?', auth.user.id, auth.sessionId ?? '');
+      const hash = await hashPassword(req.body.newPassword);
+      // End every other session (and their live sockets) and every reset link sent before.
+      const others = db.tx(() => {
+        db.run('UPDATE users SET password_hash = ? WHERE id = ?', hash, auth.user.id);
+        db.run('DELETE FROM password_resets WHERE user_id = ?', auth.user.id);
+        const ids = db.all<{ id: string }>('SELECT id FROM sessions WHERE user_id = ? AND id != ?', auth.user.id, auth.sessionId ?? '');
+        db.run('DELETE FROM sessions WHERE user_id = ? AND id != ?', auth.user.id, auth.sessionId ?? '');
+        return ids;
+      });
       for (const o of others) ctx.hub.closeAuth(o.id);
       return { ok: true };
     },
@@ -278,12 +297,15 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
         const user = db.get<{ id: string; email: string; name: string }>('SELECT id, email, name FROM users WHERE email = ?', email);
         if (!user) return;
         const token = randomToken('', 32);
-        db.run(
-          'INSERT INTO password_resets (id, user_id, expires_at) VALUES (?, ?, ?)',
-          sha256Hex(token),
-          user.id,
-          new Date(Date.now() + 3_600_000).toISOString(),
-        );
+        // The account's links used or expired end; at most OPEN_RESETS_KEPT open at once (asked for
+        // more often, no more e-mails are sent until one ends).
+        const added = db.tx(() => {
+          db.run('DELETE FROM password_resets WHERE user_id = ? AND (used_at IS NOT NULL OR expires_at <= ?)', user.id, nowIso());
+          if (db.get<{ n: number }>('SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ?', user.id)!.n >= OPEN_RESETS_KEPT) return false;
+          db.run('INSERT INTO password_resets (id, user_id, expires_at) VALUES (?, ?, ?)', sha256Hex(token), user.id, new Date(Date.now() + 3_600_000).toISOString());
+          return true;
+        });
+        if (!added) return;
         const link = `${config.publicUrl}/reset-password?token=${encodeURIComponent(token)}`;
         await ctx.mailer.send(
           user.email,
@@ -304,13 +326,18 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
         'SELECT user_id, expires_at, used_at FROM password_resets WHERE id = ?',
         id,
       );
-      if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) throw badRequest('Reset link is invalid or has expired');
+      const invalid = () => badRequest('Reset link is invalid or has expired');
+      if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) throw invalid();
       const hash = await hashPassword(req.body.password);
-      const sessions = db.all<{ id: string }>('SELECT id FROM sessions WHERE user_id = ?', row.user_id);
-      db.tx(() => {
+      // Used once: checked again (another use of the link may have ended it meanwhile). It and the
+      // account's other links end with the account's sessions.
+      const sessions = db.tx(() => {
+        if (db.run('DELETE FROM password_resets WHERE id = ? AND used_at IS NULL', id).changes === 0) throw invalid();
         db.run('UPDATE users SET password_hash = ? WHERE id = ?', hash, row.user_id);
-        db.run('UPDATE password_resets SET used_at = ? WHERE id = ?', nowIso(), id);
+        db.run('DELETE FROM password_resets WHERE user_id = ?', row.user_id);
+        const ids = db.all<{ id: string }>('SELECT id FROM sessions WHERE user_id = ?', row.user_id);
         db.run('DELETE FROM sessions WHERE user_id = ?', row.user_id);
+        return ids;
       });
       for (const sess of sessions) ctx.hub.closeAuth(sess.id);
       return { ok: true };
@@ -380,6 +407,9 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AppContext): void 
       if (auth.via === 'token') throw forbidden('API tokens cannot create other API tokens');
       const orgId = req.body.orgId ?? null;
       if (orgId) orgAccess(db, req, orgId);
+      if (db.get<{ n: number }>('SELECT COUNT(*) AS n FROM api_tokens WHERE user_id = ?', auth.user.id)!.n >= MAX_USER_TOKENS) {
+        throw conflict(`An account keeps at most ${MAX_USER_TOKENS} API tokens – revoke one it no longer needs (an expired one too) first`);
+      }
       const token = randomToken('ast_', 32);
       const id = uuid();
       const expires = req.body.expiresInDays ? new Date(Date.now() + req.body.expiresInDays * 86_400_000).toISOString() : null;

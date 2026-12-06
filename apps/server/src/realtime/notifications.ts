@@ -4,7 +4,7 @@
  * webhooks. Live conditions ("inside a restricted area") are resolved when they end. Read state
  * is a per-user cursor ("read until").
  */
-import type { NotificationCategory, NotificationDto, NotificationLevel, NotificationListDto } from '@athena-sky/shared';
+import { UNREAD_COUNTED, type NotificationCategory, type NotificationDto, type NotificationLevel, type NotificationListDto } from '@athena-sky/shared';
 import type { Db } from '../db/database';
 import { parseJson } from '../db/database';
 import { deleteInBatches } from '../db/batches';
@@ -124,18 +124,25 @@ export class NotificationService {
     return until !== null && until > now ? now : until;
   }
 
+  /**
+   * The latest notifications (those made before `before`; only the conditions still going on:
+   * `active`), each read from an index of its own – the organisation's by time, its unresolved ones
+   * by time (migration 30) – from where the page begins: however many are kept (UTM alerts two
+   * years), however few still go on. The unread ones are counted up to `UNREAD_COUNTED`.
+   */
   list(orgId: string, userId: string, opts: { limit?: number; before?: string | null; active?: boolean } = {}): NotificationListDto {
     const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
-    const rows = this.deps.db.all(
-      `${SELECT} WHERE n.org_id = ? AND (? IS NULL OR n.created_at < ?) AND (? = 0 OR n.resolved_at IS NULL) ORDER BY n.created_at DESC, n.id DESC LIMIT ?`,
-      orgId,
-      opts.before ?? null,
-      opts.before ?? null,
-      opts.active ? 1 : 0,
-      limit,
-    );
+    const args: (string | number)[] = [orgId];
+    let where = 'n.org_id = ?';
+    if (opts.active) where += ' AND n.resolved_at IS NULL';
+    if (opts.before) {
+      where += ' AND n.created_at < ?';
+      args.push(opts.before);
+    }
+    const from = opts.active ? 'notifications n INDEXED BY notifications_unresolved' : 'notifications n INDEXED BY idx_notifications_org';
+    const rows = this.deps.db.all(`SELECT n.*, d.name AS drone_name FROM ${from} LEFT JOIN drones d ON d.id = n.drone_id WHERE ${where} ORDER BY n.created_at DESC, n.id DESC LIMIT ?`, ...args, limit);
     const readUntil = this.readUntil(orgId, userId);
-    const unread = this.deps.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM notifications WHERE org_id = ? AND created_at > ?', orgId, readUntil ?? '')!.n;
+    const unread = this.deps.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM (SELECT 1 FROM notifications WHERE org_id = ? AND created_at > ? LIMIT ?)', orgId, readUntil ?? '', UNREAD_COUNTED)!.n;
     return { items: rows.map(dto), unread, readUntil };
   }
 

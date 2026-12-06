@@ -71,6 +71,17 @@ describe('F9 real-time flights over the Athena Link / Live WebSockets', () => {
     const bad = new WebSocket(`${s.wsBase}/api/v2/link`, { headers: { authorization: 'Bearer adk_wrong' } });
     const code = await new Promise<number>((r) => bad.on('close', (c) => r(c)));
     expect(code).toBe(4403);
+    // Without the header, the first message authenticates – or the link is closed, saying why.
+    const first = async (data: string | Buffer, key?: string) => {
+      const ws = new WebSocket(`${s.wsBase}/api/v2/link`);
+      await new Promise((r) => ws.once('open', r));
+      ws.send(data);
+      return new Promise<[number, string]>((r) => ws.once('close', (c, reason) => r([c, String(reason)])));
+    };
+    expect(await first('not json')).toEqual([4400, 'invalid message']);
+    expect(await first(Buffer.from([1, 2, 3]))).toEqual([4401, 'authentication required']);
+    expect(await first(JSON.stringify({ type: 'hello' }))).toEqual([4401, 'authentication required']);
+    expect(await first(JSON.stringify({ type: 'auth', key: 'adk_wrong' }))).toEqual([4403, 'invalid drone key']);
     const anon = new Viewer(`${s.wsBase}/api/v2/live?org=${owner.orgId}`, {});
     await expect(anon.opened).rejects.toThrow(/401/);
     const csrf = new Viewer(`${s.wsBase}/api/v2/live?org=${owner.orgId}`, { cookie: owner.cookie, origin: 'https://evil.example.com' });

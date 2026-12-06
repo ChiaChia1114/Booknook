@@ -513,7 +513,24 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId);
       const droneId = req.query.droneId || null;
-      return db.all(`${UPDATE_SELECT} WHERE u.org_id = ? AND (? IS NULL OR u.drone_id = ?) ORDER BY u.created_at DESC LIMIT 200`, a.orgId, droneId, droneId).map(updateDto);
+      // The latest 200, read from the latest in the index of the organisation's or the drone's
+      // updates by time (migration 30): not all of them sorted (each request adds one).
+      const rows =
+        droneId === null
+          ? db.all(
+              `SELECT u.*, d.name AS drone_name, p.version FROM firmware_updates u INDEXED BY firmware_updates_org
+                JOIN drones d ON d.id = u.drone_id JOIN firmware_packages p ON p.id = u.package_id
+                WHERE u.org_id = ? ORDER BY u.created_at DESC, u.rowid DESC LIMIT 200`,
+              a.orgId,
+            )
+          : db.all(
+              `SELECT u.*, d.name AS drone_name, p.version FROM firmware_updates u INDEXED BY firmware_updates_drone_time
+                JOIN drones d ON d.id = u.drone_id JOIN firmware_packages p ON p.id = u.package_id
+                WHERE u.drone_id = ? AND u.org_id = ? ORDER BY u.created_at DESC, u.rowid DESC LIMIT 200`,
+              droneId,
+              a.orgId,
+            );
+      return rows.map(updateDto);
     },
   );
 

@@ -16,7 +16,7 @@ import { authShape } from '../airspace/geometry';
 import { inEffectRow, inEffectSteps } from '../airspace/in-effect';
 import { boxesOverlap, grow, shapeBox } from '../airspace/zone-index';
 import { getOrgSettings } from '../orgs/org-service';
-import { MAX_ANALYSIS_SAMPLES, analyzeFlight } from './analysis';
+import { MAX_ANALYSIS_SAMPLES, addEvent, analyzeFlight, emptyEventSummary, type EventSummary } from './analysis';
 import { flownFrom, missionPath, normalizePlan, routeDeviationSteps, type AnalysisFinding } from '@athena-sky/shared';
 import { checkCompliance, checkComplianceAsync, type ComplianceInput } from './compliance';
 import type { GeofencePeriod } from './recorder';
@@ -200,13 +200,63 @@ export function loadSampleSpreadAsync(db: Db, flightId: string, max: number): Pr
   );
 }
 
-export function loadEvents(db: Db, flightId: string): FlightEventDto[] {
-  return db.all<any>('SELECT t, level, code, message FROM flight_events WHERE flight_id = ? ORDER BY t, id', flightId).map((e) => ({
-    t: e.t,
-    level: e.level,
-    code: e.code,
-    message: e.message,
-  }));
+/** Events read per query (each at most 500 characters of message). */
+export const EVENT_PAGE = 1000;
+
+/** A stored event of a flight, with its id (the order among those of the same time). */
+export interface EventRow {
+  id: number;
+  t: number;
+  level: FlightEventDto['level'];
+  code: string | null;
+  message: string;
+}
+
+export const eventDto = (e: EventRow): FlightEventDto => ({ t: e.t, level: e.level, code: e.code, message: e.message });
+
+/**
+ * The next `limit` events of a flight after `after` (none: from the first) in order of time, then
+ * as stored – one short query on the index of its events by time, from where the last page ended.
+ */
+export function eventPage(db: Db, flightId: string, after: Pick<EventRow, 't' | 'id'> | null, limit = EVENT_PAGE): EventRow[] {
+  return db.all<EventRow>(
+    'SELECT id, t, level, code, message FROM flight_events WHERE flight_id = ? AND (t, id) > (?, ?) ORDER BY t, id LIMIT ?',
+    flightId,
+    after?.t ?? -Infinity,
+    after?.id ?? -Infinity,
+    limit,
+  );
+}
+
+/**
+ * The events of a flight in order of time, a page at a time (`each` is given every one; at most
+ * `max`), yielding between pages (see `runSliced`): a flight recorded by an earlier release may
+ * have any number of them.
+ */
+export function* eventPagesSteps(db: Db, flightId: string, each: (e: EventRow) => void, max = Infinity): Steps<void> {
+  let after: EventRow | null = null;
+  let n = 0;
+  for (;;) {
+    const rows = eventPage(db, flightId, after, Math.min(EVENT_PAGE, max - n));
+    for (const r of rows) each(r);
+    n += rows.length;
+    if (rows.length < EVENT_PAGE || n >= max) return;
+    after = rows[rows.length - 1]!;
+    yield;
+  }
+}
+
+/** The first `max` events of a flight (all: none given), read a page at a time. */
+export function loadEventsAsync(db: Db, flightId: string, max = Infinity): Promise<FlightEventDto[]> {
+  const out: FlightEventDto[] = [];
+  return runSliced(eventPagesSteps(db, flightId, (e) => out.push(eventDto(e)), max)).then(() => out);
+}
+
+/** What the analysis takes of a flight's events (see `EventSummary`), read a page at a time. */
+export async function eventSummaryAsync(db: Db, flightId: string): Promise<EventSummary> {
+  const s = emptyEventSummary();
+  await runSliced(eventPagesSteps(db, flightId, (e) => addEvent(s, e)));
+  return s;
 }
 
 /** Rows stored per transaction while a log is imported. */
@@ -358,7 +408,7 @@ export async function runAnalysis(
     .map((r) => parseJson<Record<string, number>>(r.metrics, {}));
   // As many samples as the analysis looks at, evenly spread over the flight (as it would pick them).
   const spread = loaded.spread ?? (await loadSampleSpreadAsync(db, flightId, MAX_ANALYSIS_SAMPLES));
-  const res = analyzeFlight({ samples: spread, events: loadEvents(db, flightId), history });
+  const res = analyzeFlight({ samples: spread, events: await eventSummaryAsync(db, flightId), history });
   // Mission flights: route conformance (reported, not part of the vehicle health score).
   const mission = flownPlanJson(db, f);
   if (mission) {

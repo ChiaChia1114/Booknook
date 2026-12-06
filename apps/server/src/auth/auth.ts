@@ -34,21 +34,50 @@ declare module 'fastify' {
 
 const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-export function createSession(db: Db, config: Config, userId: string, req: FastifyRequest): { token: string; csrf: string; expires: Date } {
+/**
+ * Sessions an account keeps at most: logging in again past them ends the oldest (as an expired one
+ * ends) – what each login adds stays bounded however often someone logs in.
+ */
+export const MAX_USER_SESSIONS = 100;
+
+/**
+ * A new session of the account – and those it ends: the account's expired ones and the oldest beyond
+ * the newest `MAX_USER_SESSIONS` (their live connections are the caller's to close).
+ */
+export function createSession(db: Db, config: Config, userId: string, req: FastifyRequest): { token: string; csrf: string; expires: Date; ended: string[] } {
   const token = randomToken('', 32);
   const csrf = randomToken('', 24);
+  const id = sha256Hex(token);
+  const now = nowIso();
   const expires = new Date(Date.now() + config.sessionTtlDays * 86_400_000);
-  db.run(
-    'INSERT INTO sessions (id, user_id, csrf, created_at, expires_at, user_agent, ip) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    sha256Hex(token),
-    userId,
-    csrf,
-    nowIso(),
-    expires.toISOString(),
-    String(req.headers['user-agent'] ?? '').slice(0, 200),
-    req.ip,
-  );
-  return { token, csrf, expires };
+  const ended = db.tx(() => {
+    db.run(
+      'INSERT INTO sessions (id, user_id, csrf, created_at, expires_at, user_agent, ip) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      id,
+      userId,
+      csrf,
+      now,
+      expires.toISOString(),
+      String(req.headers['user-agent'] ?? '').slice(0, 200),
+      req.ip,
+    );
+    // An account has at most MAX_USER_SESSIONS + 1 here: a few rows read.
+    const gone = db
+      .all<{ id: string }>(
+        `SELECT id FROM sessions WHERE user_id = ? AND id != ?
+            AND (expires_at <= ? OR rowid NOT IN (SELECT rowid FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC, rowid DESC LIMIT ?))`,
+        userId,
+        id,
+        now,
+        userId,
+        now,
+        MAX_USER_SESSIONS,
+      )
+      .map((r) => r.id);
+    for (const g of gone) db.run('DELETE FROM sessions WHERE id = ?', g);
+    return gone;
+  });
+  return { token, csrf, expires, ended };
 }
 
 export function setSessionCookies(reply: FastifyReply, config: Config, session: { token: string; csrf: string; expires: Date }): void {

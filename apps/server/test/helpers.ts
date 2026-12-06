@@ -6,7 +6,7 @@ import WebSocket from 'ws';
 import { loadConfig, type Config } from '../src/config';
 import { buildApp, type BuildOptions } from '../src/app';
 import type { AppContext } from '../src/context';
-import type { Db } from '../src/db/database';
+import { Db, type Param } from '../src/db/database';
 import { MIGRATIONS } from '../src/db/schema';
 import type { FastifyInstance } from 'fastify';
 
@@ -26,8 +26,28 @@ export interface TestServer {
 /** The indexes migration 26 creates – dropped to make a database as it was before it. */
 const MIGRATION_26_INDEXES = [...(MIGRATIONS[25] as string).matchAll(/CREATE INDEX (\w+)/g)].map((m) => m[1]!);
 
+/**
+ * Makes the database as it was before migration 30: notifications without the indexes of the
+ * unresolved ones and of a category, a drone's by the drone alone; a flight's images by the flight
+ * alone; an organisation's firmware updates by the organisation alone (and a drone's not by time).
+ */
+export function undoMigration30(db: Db): void {
+  db.run('DROP INDEX notifications_unresolved');
+  db.run('DROP INDEX notifications_org_category');
+  db.run('DROP INDEX notifications_drone');
+  db.run('CREATE INDEX notifications_drone ON notifications(drone_id) WHERE drone_id IS NOT NULL');
+  db.run('DROP INDEX payload_images_flight');
+  db.run('CREATE INDEX payload_images_flight ON payload_images(flight_id)');
+  db.run('DROP INDEX firmware_updates_drone_time');
+  db.run('DROP INDEX firmware_updates_org');
+  db.run('CREATE INDEX firmware_updates_org ON firmware_updates(org_id)');
+  db.run('DROP INDEX api_tokens_user');
+  db.run('DROP INDEX password_resets_user');
+}
+
 /** Makes the database as it was before migration 29: without the counts of the lists, their triggers and the index of the authorisations of a status. */
 export function undoMigration29(db: Db): void {
+  undoMigration30(db);
   for (const trigger of ['audit_log_counted', 'audit_log_uncounted', 'authorizations_counted', 'authorizations_recounted', 'authorizations_uncounted']) db.run(`DROP TRIGGER ${trigger}`);
   db.run('DROP TABLE list_counts');
   db.run('DROP INDEX authorizations_org_status_list');
@@ -79,10 +99,15 @@ export async function startServer(opts: BuildOptions & { config?: Partial<Config
   };
 }
 
-/** The CPU time of this thread so far (ms; of the process where Node cannot tell). */
+/**
+ * The CPU time of this process so far (ms) – exact for the calling thread (the server's event loop:
+ * the kernel brings its time up to date when asked), the process's other threads (the collector's
+ * helpers, the checkpoint worker) counted as their scheduler ticks come, which can only add to it.
+ * (A thread's own clock, `process.threadCpuUsage`, is brought up to date at its ticks alone, 4 ms
+ * apart here: a 1 ms stretch reads 0 or 4 ms.) Tests run in a process of their own.
+ */
 export const threadCpuMs = (): number => {
-  const p = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
-  const u = p.threadCpuUsage ? p.threadCpuUsage() : process.cpuUsage();
+  const u = process.cpuUsage();
   return (u.user + u.system) / 1000;
 };
 
@@ -117,6 +142,54 @@ export async function blockedWhile<T>(f: () => Promise<T>): Promise<{ value: T; 
   } finally {
     on = false;
   }
+}
+
+/** A statement run through a database: its time (ms of CPU, bounded by the wall time) and the rows it gave. */
+export interface Ran {
+  sql: string;
+  ms: number;
+  rows: number;
+}
+
+/**
+ * Runs `f` (a request) watching the statements run through `db` meanwhile – how long each took, the
+ * rows it gave – and how long the event loop was held at most (see blockedWhile).
+ */
+export async function watched<T>(db: Db, f: () => Promise<T>): Promise<{ value: T; blocked: number; ran: Ran[]; longest: number }> {
+  const ran: Ran[] = [];
+  const own = db as unknown as Record<string, unknown>;
+  for (const k of ['get', 'all', 'run'] as const) {
+    const orig = Db.prototype[k] as (this: Db, sql: string, ...args: Param[]) => unknown;
+    own[k] = (sql: string, ...args: Param[]) => {
+      const wall = performance.now();
+      const cpu = threadCpuMs();
+      const out = orig.call(db, sql, ...args);
+      ran.push({ sql, ms: Math.min(performance.now() - wall, threadCpuMs() - cpu), rows: Array.isArray(out) ? out.length : out ? 1 : 0 });
+      return out;
+    };
+  }
+  try {
+    const { value, blocked } = await blockedWhile(f);
+    return { value, blocked, ran, longest: Math.max(0, ...ran.map((r) => r.ms)) };
+  } finally {
+    for (const k of ['get', 'all', 'run'] as const) delete own[k];
+  }
+}
+
+/**
+ * `watched`, tried again (up to three times) while the event loop was held `bounds.blocked` or more
+ * or a statement took `bounds.statement` or more – the try that held it least: a busy machine
+ * (another process on the core, a collection) lengthens one now and then; work done in one long
+ * statement is long every time. For requests that change nothing.
+ */
+export async function watchedLeast<T>(db: Db, f: () => Promise<T>, bounds: { blocked: number; statement: number }): Promise<{ value: T; blocked: number; ran: Ran[]; longest: number }> {
+  const over = (r: { blocked: number; longest: number }) => Math.max(r.blocked / bounds.blocked, r.longest / bounds.statement);
+  let least: { value: T; blocked: number; ran: Ran[]; longest: number } | null = null;
+  for (let i = 0; i < 3 && !(least && over(least) < 1); i++) {
+    const r = await watched(db, f);
+    if (!least || over(r) < over(least)) least = r;
+  }
+  return least!;
 }
 
 export interface Session {

@@ -12,7 +12,7 @@ import { OverdueLookup } from '../src/maintenance/maintenance-service';
 import { REPORT_MAX_FLIGHTS } from '../src/reports/report';
 import { runAtOnce } from '../src/lib/slice';
 import { flightsByRowid, flightsInWindows, periodPageSteps, windows } from '../src/flights/windows';
-import { api, signup, startServer, type Session, type TestServer } from './helpers';
+import { api, blockedWhile, signup, startServer, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 const DAY = 86_400_000;
@@ -23,41 +23,6 @@ const BLOCK_MS = 100;
  * statement, it is ~45 ms; a window of them at a time, a few ms.
  */
 const SPARSE_BLOCK_MS = 20;
-
-const threadCpuMs = (): number => {
-  const p = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
-  const u = p.threadCpuUsage ? p.threadCpuUsage() : process.cpuUsage();
-  return (u.user + u.system) / 1000;
-};
-
-/** The longest stretch of the event loop's work (CPU time of its thread, bounded by the wall time) while `f` runs. */
-async function blockedWhile<T>(f: () => Promise<T>): Promise<{ value: T; blocked: number }> {
-  (globalThis as { gc?: () => void }).gc?.();
-  await new Promise((r) => setTimeout(r, 20));
-  let blocked = 0;
-  let last = performance.now();
-  let lastCpu = threadCpuMs();
-  const gap = () => {
-    const now = performance.now();
-    const cpu = threadCpuMs();
-    blocked = Math.max(blocked, Math.min(now - last, cpu - lastCpu));
-    last = now;
-    lastCpu = cpu;
-  };
-  let on = true;
-  const tick = () => {
-    gap();
-    if (on) setImmediate(tick);
-  };
-  setImmediate(tick);
-  try {
-    const value = await f();
-    gap();
-    return { value, blocked };
-  } finally {
-    on = false;
-  }
-}
 
 /**
  * `blockedWhile`, tried again (up to three times, `reset` before each) while the longest stretch is

@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { LinkClient, ULogWriter, VirtualDrone } from '@athena-sky/simulator';
 import { destinationPoint, normalizePlan, type FlightSampleDto } from '@athena-sky/shared';
 import { parseULog, ULogError } from '../src/flights/ulog';
-import { LogFormatError, normalizeCsv } from '../src/flights/ingest';
+import { LogFormatError, normalizeCsv, normalizeLog } from '../src/flights/ingest';
 import { analyzeFlight } from '../src/flights/analysis';
 import { assertPublicTarget, isPrivateAddress, safeFetch } from '../src/lib/net';
 import { loadConfig, parseAirspaceFeeds, trustProxyOf } from '../src/config';
@@ -249,6 +249,73 @@ describe('long high-rate CSV logs (review defects 4 and 6)', () => {
     expect(() => normalizeCsv(csv, 0)).toThrow(LogFormatError);
     expect(() => normalizeCsv(csv, 0)).toThrow(/Row 7: cannot parse time value "n\/a"/);
   });
+
+  it('reads a time as the instant it is – never a day that does not exist, the server’s time zone, nor beyond the years 0000–9999 (400, never a failure)', async () => {
+    const t0 = Date.UTC(2026, 2, 1, 10, 0, 0);
+    const log = (timeOf: (ms: number) => string, header = 'timestamp') => csvFlight(10, 1000, header, timeOf);
+    const iso = (ms: number) => new Date(t0 + ms).toISOString();
+    // A day that does not exist is not rolled over to another.
+    expect(() => normalizeCsv(log((ms) => (ms === 3000 ? '2026-02-30T10:00:03Z' : iso(ms))), 0)).toThrow(
+      /^Row 5: cannot parse time value "2026-02-30T10:00:03Z" – it is not a day and time that exists$/,
+    );
+    // Written without its time zone, a time is UTC in a column that says so – and no time otherwise.
+    const zoneless = (ms: number) => iso(ms).slice(0, 19).replace('T', ' ');
+    expect(() => normalizeCsv(log(zoneless), 0)).toThrow(/^Row 2: cannot parse time value "2026-03-01 10:00:00" – it has no time zone/);
+    expect(() => normalizeCsv(log(zoneless, 'gps_time'), 0)).toThrow(/^Row 2: cannot parse time value "2026-03-01 10:00:00" – it has no time zone/);
+    for (const header of ['datetime(utc)', 'Time (UTC)', 'time_utc']) {
+      const n = normalizeCsv(log(zoneless, header), 0);
+      expect([n.startedAt, n.endedAt, n.kind]).toEqual([t0, t0 + 9000, 'csv']);
+    }
+    expect(normalizeCsv(log((ms) => iso(ms).replace('Z', '+08:00')), 0).startedAt).toBe(t0 - 8 * 3_600_000);
+    // A time zone in a UTC column is the one written.
+    expect(normalizeCsv(log((ms) => iso(ms).replace('Z', '+08:00'), 'datetime(utc)'), 0).startedAt).toBe(t0 - 8 * 3_600_000);
+    // Text that is no ISO 8601 date and time – nor one without seconds – is no time.
+    expect(() => normalizeCsv(log(() => '"March 1, 2026 10:00:30"'), 0)).toThrow(/^Row 2: cannot parse time value "March 1, 2026 10:00:30" – it is not an ISO 8601 date, or a date and time \(to the second\) with its time zone$/);
+    expect(() => normalizeCsv(log((ms) => iso(ms).slice(0, 16) + 'Z'), 0)).toThrow(/^Row 2: cannot parse time value "2026-03-01T10:00Z" – it is not an ISO 8601 date/);
+    // An epoch beyond the year 9999 (a clock never set, or a unit other than the column says) is no time.
+    expect(() => normalizeCsv(log((ms) => String(2.6e14 + ms), 'time(ms)'), 0)).toThrow(/^Row 2: cannot parse time value "260000000000000" – it is beyond the years 0000–9999 \(UTC\)$/);
+    expect(() => normalizeCsv(log(() => '1e400', 'time(ms)'), 0)).toThrow(/^Row 2: cannot parse time value "1e400" – it is too large a number$/);
+    expect(() => normalizeCsv(log((ms) => iso(ms).replace('2026', '+275760'), 'timestamp'), 0)).toThrow(/^Row 2: cannot parse time value/);
+
+    // Uploaded: 400 with the reason – nothing stored, nothing listed.
+    const before = (await api(s.app, owner)('GET', `/api/v2/organisations/${owner.orgId}/flights?droneId=${droneId}`)).json();
+    for (const [name, content, reason] of [
+      ['far.csv', log((ms) => String(8.7e15 + ms), 'time(ms)'), /Row 2: cannot parse time value "8700000000000000" – it is beyond the years 0000–9999 \(UTC\)/],
+      ['epoch.csv', log((ms) => String(2.6e14 + ms), 'time(ms)'), /beyond the years 0000–9999/],
+      ['rolled.csv', log((ms) => (ms === 3000 ? '2026-02-30T10:00:03Z' : iso(ms))), /is not a day and time that exists/],
+      ['local.csv', log(zoneless), /has no time zone/],
+      [
+        'far.json',
+        JSON.stringify({ format: 'athena-sky-flight', samples: [0, 1000, 2000].map((ms) => ({ t: 2.6e14 + ms, lat: HOME.lat, lon: HOME.lon })) }),
+        /^Its times are beyond the years 0000–9999 \(UTC\)/,
+      ],
+      [
+        'before.json',
+        JSON.stringify({ format: 'athena-sky-flight', samples: [0, 1000, 2000].map((ms) => ({ t: -6.3e13 + ms, lat: HOME.lat, lon: HOME.lon })) }),
+        /^Its times are beyond the years 0000–9999 \(UTC\)/,
+      ],
+    ] as const) {
+      const r = await upload(pilot, name, content);
+      expect(r.statusCode, name).toBe(400);
+      expect(r.json().message, name).toMatch(reason);
+    }
+    const after = (await api(s.app, owner)('GET', `/api/v2/organisations/${owner.orgId}/flights?droneId=${droneId}`)).json();
+    expect(after).toEqual(before);
+
+    // A message of the log at such a time is left out, and said to be; the flight is kept.
+    const json = (events: { t: number; message: string }[]) =>
+      Buffer.from(JSON.stringify({ format: 'athena-sky-flight', samples: [0, 1000, 2000].map((ms) => ({ t: t0 + ms, lat: HOME.lat, lon: HOME.lon })), events }));
+    const kept = normalizeLog(json([{ t: t0 + 500, message: 'Takeoff' }, { t: 9e15, message: 'Broken entry' }, { t: -1e15, message: 'Another' }]), 'x.json');
+    expect(kept.events.map((e) => [e.t, e.code, e.message])).toEqual([
+      [t0, 'log_event_times', '2 log messages at times beyond the years 0000–9999 (UTC) not imported'],
+      [t0 + 500, null, 'Takeoff'],
+    ]);
+    expect(normalizeLog(json([{ t: t0 + 500, message: 'Takeoff' }]), 'x.json').events.map((e) => e.message)).toEqual(['Takeoff']);
+    const r = await upload(pilot, 'events.json', json([{ t: t0 + 500, message: 'Takeoff' }, { t: 9e15, message: 'Broken entry' }]));
+    expect(r.statusCode).toBe(201);
+    const events = (await api(s.app, owner)('GET', `/api/v2/organisations/${owner.orgId}/flights/${r.json().id}/events`)).json();
+    expect(events.map((e: { message: string }) => e.message)).toEqual(['1 log message at times beyond the years 0000–9999 (UTC) not imported', 'Takeoff']);
+  });
 });
 
 describe('anomaly detection against history (review defect 7)', () => {
@@ -416,6 +483,8 @@ describe('live sockets follow membership, role, session and token changes (revie
   let client: LinkClient;
   let liveDroneId: string;
   const closeCode = (v: Viewer) => new Promise<number>((r) => v.ws.on('close', (code) => r(code)));
+  /** Code and reason: "session ended" when what ended the session closed it (the periodic check says "authentication expired"). */
+  const closedWith = (v: Viewer) => new Promise<[number, string]>((r) => v.ws.on('close', (code: number, reason: Buffer) => r([code, reason.toString()])));
 
   beforeAll(async () => {
     const created = (await api(s.app, owner)('POST', `/api/v2/organisations/${owner.orgId}/drones`, { name: 'Live-1' })).json();
@@ -466,17 +535,17 @@ describe('live sockets follow membership, role, session and token changes (revie
     const second = { cookie: cookieHeader(login.headers['set-cookie']), csrf: login.json().csrfToken };
     const bySession = new Viewer(`${s.wsBase}/api/v2/live?org=${owner.orgId}`, { cookie: second.cookie, origin: s.baseUrl });
     await bySession.opened;
-    const sessionClosed = closeCode(bySession);
+    const sessionClosed = closedWith(bySession);
     await s.app.inject({ method: 'POST', url: '/api/v2/auth/logout', headers: { cookie: second.cookie, 'x-csrf-token': second.csrf } });
-    expect(await sessionClosed).toBe(4401);
+    expect(await sessionClosed).toEqual([4401, 'session ended']);
 
     const token = (await api(s.app, owner)('POST', '/api/v2/tokens', { name: 'ops', orgId: owner.orgId })).json();
     const byToken = new Viewer(`${s.wsBase}/api/v2/live?org=${owner.orgId}`, { authorization: `Bearer ${token.token}` });
     await byToken.opened;
     await byToken.wait((m) => m.type === 'hello');
-    const tokenClosed = closeCode(byToken);
+    const tokenClosed = closedWith(byToken);
     await api(s.app, owner)('DELETE', `/api/v2/tokens/${token.id}`);
-    expect(await tokenClosed).toBe(4401);
+    expect(await tokenClosed).toEqual([4401, 'session ended']);
   });
 });
 
@@ -677,7 +746,7 @@ describe('the write-ahead log is checkpointed in a thread of its own', () => {
 describe('dates as they are written, and lists as they were when asked for (round 51)', () => {
   it('takes a date, or a date and time with its time zone, however it is written – never a day or a time that does not exist (400, never rolled over nor a failure)', async () => {
     // The same instant however it is written.
-    for (const text of ['2026-03-01T10:00:00Z', '2026-03-01T10:00:00.000Z', '2026-03-01T18:00:00+08:00', '2026-03-01T18:00:00+0800', '2026-03-01T18:00:00+08', '2026-03-01t10:00:00z', '2026-03-01 10:00:00Z', '2026-03-01T05:30-04:30', '2026-03-01T10:00:00.000000000Z']) {
+    for (const text of ['2026-03-01T10:00:00Z', '2026-03-01T10:00:00.000Z', '2026-03-01T18:00:00+08:00', '2026-03-01T18:00:00+0800', '2026-03-01T18:00:00+08', '2026-03-01t10:00:00z', '2026-03-01 10:00:00Z', '2026-03-01T05:30:00-04:30', '2026-03-01T10:00:00.000000000Z']) {
       expect(isoInstant(text), text).toBe('2026-03-01T10:00:00.000Z');
     }
     expect(isoInstant('2024-02-29')).toBe('2024-02-29T00:00:00.000Z');
@@ -688,8 +757,9 @@ describe('dates as they are written, and lists as they were when asked for (roun
     expect(isoInstant('0000-01-01T01:00:00+01:00')).toBe('0000-01-01T00:00:00.000Z');
     expect(isoInstant('9999-12-31T23:59:59.999Z')).toBe('9999-12-31T23:59:59.999Z');
     expect(isoInstant('9999-12-31T09:59:59.999-14:00')).toBe('9999-12-31T23:59:59.999Z');
-    // Days and times that do not exist, a time without its zone (the server's own would be taken), and other text.
-    for (const text of ['2026-02-29', '2026-02-30T00:00:00Z', '2026-04-31', '2100-02-29', '0050-02-29', '2026-13-01', '2026-00-10', '2026-03-00', '2026-03-01T24:00:00Z', '2026-03-01T10:60:00Z', '2026-03-01T10:00:60Z', '2026-03-01T23:59:60Z', '2026-03-01T10:00:00', '2026-03-01T10:00:00+15:00', '2026-03-01T10:00:00+08:60', 'March 1, 2026', '1772359200000', '']) {
+    // Days and times that do not exist, a time without its zone (the server's own would be taken) or
+    // its seconds (a body's `date-time` has them), and other text.
+    for (const text of ['2026-02-29', '2026-02-30T00:00:00Z', '2026-04-31', '2100-02-29', '0050-02-29', '2026-13-01', '2026-00-10', '2026-03-00', '2026-03-01T24:00:00Z', '2026-03-01T10:60:00Z', '2026-03-01T10:00:60Z', '2026-03-01T23:59:60Z', '2026-03-01T10:00:00', '2026-03-01T10:00Z', '2026-03-01T05:30-04:30', '2026-03-01T10:00:00+15:00', '2026-03-01T10:00:00+08:60', 'March 1, 2026', '1772359200000', '']) {
       expect(isoInstant(text), text).toBeNull();
     }
     // Days that exist, at an instant beyond the years 0000–9999 in UTC (as text, '+010000-…' and
@@ -700,7 +770,8 @@ describe('dates as they are written, and lists as they were when asked for (roun
     const call = api(s.app, owner);
     const org = `/api/v2/organisations/${owner.orgId}`;
     for (const p of ['analytics/dashboard', 'flights', 'reports/flights/count']) {
-      for (const q of ['from=2026-02-30', 'from=2026-02-29&to=2026-03-02', 'to=2026-04-31T10:00:00Z', `to=${encodeURIComponent('2026-03-01T24:00:00Z')}`, 'to=2026-03-01T10:00:00']) {
+      // (A time to the second, as a body's `date-time` is: not 10:00Z.)
+      for (const q of ['from=2026-02-30', 'from=2026-02-29&to=2026-03-02', 'to=2026-04-31T10:00:00Z', `to=${encodeURIComponent('2026-03-01T24:00:00Z')}`, 'to=2026-03-01T10:00:00', 'to=2026-03-01T10:00Z', `to=${encodeURIComponent('2026-03-01T05:30-04:30')}`]) {
         const res = await call('GET', `${org}/${p}?${q}`);
         expect(res.statusCode, `${p}?${q}`).toBe(400);
         expect(res.json().message, `${p}?${q}`).toMatch(/must be an ISO 8601 date/);

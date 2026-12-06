@@ -1,12 +1,21 @@
 import { FileUp, Plus } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import type { MissionDto, ScheduleDto } from '@athena-sky/shared';
 import { emptyPlan, cleanName, hasVisibleText } from '@athena-sky/shared';
 import { api, errorMessage } from '../api/client';
 import { useApi, useLateNotice, useStillShown } from '../hooks';
 import { useAuth, useOrgId } from '../state/auth';
-import { AsyncButton, Badge, Card, Empty, ErrorBox, Loading, Modal, PageHead, fmtDate, fmtDistance, fmtDuration, loadError, useToast } from '../components/ui';
+import { AsyncButton, Badge, BusyButton, Card, Empty, ErrorBox, Loading, Modal, PageHead, fmtDate, fmtDistance, fmtDuration, loadError, useToast } from '../components/ui';
+
+/** Scheduled operations listed at first, and added by each "Show more" … */
+const SCHEDULE_PAGE = 200;
+/** … up to this many (the earliest of the period). */
+const SCHEDULE_LIST_MAX = 5000;
+/** Two paths of the same list (they differ in how much of it they ask for). */
+const sameList = (a: string, b: string) => a.split('?')[0] === b.split('?')[0];
+/** How many operations a list path shows (it asks for one more, to know whether later ones are left out). */
+const shownBy = (path: string) => Number(new URLSearchParams(path.split('?')[1] ?? '').get('limit') ?? SCHEDULE_PAGE + 1) - 1;
 
 /**
  * What a mission dialog's action does with its answer: in the dialog while it is shown – the new
@@ -111,7 +120,29 @@ export function MissionsPage() {
   // A mission created or imported after the page was left (e.g. for another organisation) is not opened.
   const stillShown = useStillShown();
   const missions = useApi<MissionDto[]>(`/api/v2/organisations/${orgId}/missions`);
-  const schedules = useApi<ScheduleDto[]>(`/api/v2/organisations/${orgId}/schedules`);
+  // The operations of the period (a week ago to 90 days ahead), the earliest first: 200 more at a time
+  // on request – one more is asked for than shown, to know whether later ones are left out (the
+  // page then says so). While a longer part loads, and if it fails (its error shown, "Show more"
+  // tries again), the part loaded stays.
+  const [listed, setListed] = useState(SCHEDULE_PAGE);
+  const schedulePath = `/api/v2/organisations/${orgId}/schedules?limit=${listed + 1}`;
+  const scheduleList = useApi<ScheduleDto[]>(schedulePath, [], { keepOnError: sameList });
+  const shown = scheduleList.dataPath ? shownBy(scheduleList.dataPath) : listed;
+  const laterLeftOut = (scheduleList.data?.length ?? 0) > shown;
+  const shownSchedules = useMemo(() => (scheduleList.data ? scheduleList.data.slice(0, shown) : null), [scheduleList.data, shown]);
+  const showMore = () => {
+    const next = Math.min(shown + SCHEDULE_PAGE, SCHEDULE_LIST_MAX);
+    if (next === listed) void scheduleList.reload();
+    else setListed(next);
+  };
+  const schedules = { ...scheduleList, data: shownSchedules };
+  const scheduleError = !scheduleList.error
+    ? null
+    : !shownSchedules
+      ? loadError('The scheduled operations', scheduleList.error)
+      : scheduleList.dataPath !== schedulePath
+        ? `More operations could not be loaded: ${scheduleList.error}`
+        : `The scheduled operations could not be refreshed: ${scheduleList.error} – shown as last loaded`;
   const [dialog, setDialog] = useState<'create' | 'import' | null>(null);
   const edit = can('mission.edit');
   return (
@@ -210,7 +241,7 @@ export function MissionsPage() {
           )}
         </Card>
         <Card title="Upcoming operations">
-          <ErrorBox error={loadError('The scheduled operations', schedules.error)} />
+          <ErrorBox error={scheduleError} />
           {!schedules.data ? (
             schedules.error ? null : <Loading />
           ) : schedules.data.length === 0 ? (
@@ -262,6 +293,16 @@ export function MissionsPage() {
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+          {laterLeftOut && (
+            <div className="notice small" data-testid="schedules-partial" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', marginTop: 8 }}>
+              <span>Showing the first {shown.toLocaleString('en')} operations from a week ago – later ones are not listed here.</span>
+              {shown < SCHEDULE_LIST_MAX && (
+                <BusyButton type="button" className="btn small" busy={scheduleList.loading} onClick={showMore}>
+                  {scheduleList.loading ? 'Loading…' : `Show ${Math.min(SCHEDULE_PAGE, SCHEDULE_LIST_MAX - shown).toLocaleString('en')} more`}
+                </BusyButton>
+              )}
             </div>
           )}
         </Card>

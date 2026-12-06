@@ -378,8 +378,16 @@ export interface NotificationDto {
   resolvedAt: string | null;
 }
 
+/**
+ * The unread notifications are counted up to this many: `unread` equal to it means that many or
+ * more (UTM alerts are kept two years – a member who never read them is not counted all of them at
+ * each look).
+ */
+export const UNREAD_COUNTED = 1000;
+
 export interface NotificationListDto {
   items: NotificationDto[];
+  /** How many are unread – counted up to `UNREAD_COUNTED` (that many: at least that many). */
   unread: number;
   readUntil: string | null;
 }

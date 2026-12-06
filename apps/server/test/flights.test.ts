@@ -208,7 +208,7 @@ describe('F6 flight logs in the cloud', () => {
     const files = () => readdirSync(s.ctx.storage.abs('payload')).length;
     const [n0, f0] = [images(), files()];
     const outOfYears = (field: string) => `${field} must be a date of the years 0000 to 9999 (UTC)`;
-    const notADate = (field: string) => `${field} must be an ISO 8601 date, or a date and time with its time zone – one that exists`;
+    const notADate = (field: string) => `${field} must be an ISO 8601 date, or a date and time (to the second) with its time zone – one that exists`;
     const offset = 'timeOffsetS must be a number of seconds from -172800 to 172800';
     for (const [fields, message] of [
       [{ capturedAt_1: '2026-02-30T10:00:30Z' }, notADate('capturedAt_1')],

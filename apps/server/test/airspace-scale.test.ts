@@ -17,7 +17,7 @@ import { inEffectRow, inEffectSteps, inEffectWindows } from '../src/airspace/in-
 import { runAtOnce } from '../src/lib/slice';
 import { JOBS_PER_OWNER, JOBS_WAITING_PER_MEMBER, jobSlots, workOwner } from '../src/lib/turns';
 import { START_WAITING_MAX } from '../src/realtime/hub';
-import { api, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
+import { api, signup, startServer, threadCpuMs, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 
@@ -55,13 +55,6 @@ function storeZones(orgId: string, zones: { name: string; type?: string; polygon
   });
   s.ctx.airspace.invalidate(orgId);
 }
-
-/** CPU time used by this thread – the server's event loop – in ms (by the process where Node cannot tell; tests run in their own process). */
-const threadCpuMs = (): number => {
-  const p = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
-  const u = p.threadCpuUsage ? p.threadCpuUsage() : process.cpuUsage();
-  return (u.user + u.system) / 1000;
-};
 
 /**
  * The event loop's longest stretch of work of its own while `f` runs: between two turns, the CPU

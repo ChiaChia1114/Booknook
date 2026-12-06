@@ -2,6 +2,20 @@ import { flownFrom, haversineDistance, type EventLevel, type Geofence, type Miss
 import { parseJson, type Db } from '../db/database';
 import { nowIso, uuid } from '../lib/util';
 import { scheduleWindow } from '../lib/schedule-window';
+import { MAX_LOG_EVENTS } from './ingest';
+
+/**
+ * Most events stored for one live flight – as many as are kept of an uploaded log: the drone's and
+ * those the cloud raises for it (AI detections, traffic advisories …). Later ones are still shown
+ * live and sent to webhooks; the server's own (take-off, link lost and restored, the end) are always
+ * stored, and one says from when on the others were not.
+ */
+export const MAX_LIVE_EVENTS = MAX_LOG_EVENTS;
+/** Most payload records stored for one live flight (later ones are still sent to webhooks; an event says from when on they were not stored). */
+export const MAX_LIVE_PAYLOAD_RECORDS = 10_000;
+/** The codes of the events saying that later events, or payload records, of a live flight are not stored. */
+const EVENTS_LEFT_OUT = 'events_not_stored';
+const PAYLOAD_LEFT_OUT = 'payload_not_stored';
 
 export interface RecorderDeps {
   db: Db;
@@ -45,7 +59,14 @@ interface ActiveFlight {
   startedAt: number;
   lastSampleAt: number;
   buffer: SampleRow[];
+  /** Events to store at the next flush (see `keepEvent`). */
   events: { t: number; level: EventLevel; code: string | null; message: string }[];
+  /** Events stored or to be stored for the flight, and whether those beyond `MAX_LIVE_EVENTS` were said to be left out. */
+  eventsKept: number;
+  eventsCapped: boolean;
+  /** Payload records stored for the flight, and whether those beyond `MAX_LIVE_PAYLOAD_RECORDS` were said to be left out. */
+  payloadKept: number;
+  payloadCapped: boolean;
   distanceM: number;
   maxAltM: number;
   maxSpeed: number;
@@ -172,6 +193,12 @@ export class FlightRecorder {
     if (!r) return null;
     const last = this.deps.db.get<{ t: number; lat: number; lon: number }>('SELECT t, lat, lon FROM flight_samples WHERE flight_id = ? ORDER BY t DESC LIMIT 1', open.flightId);
     const gap = last ? Math.max(0, Math.round((now - last.t) / 1000)) : null;
+    // What was stored before the restart counts – up to the bounds (never all of a long flight's).
+    const kept = (table: 'flight_events' | 'payload_records', max: number) =>
+      this.deps.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${table} WHERE flight_id = ? LIMIT ?)`, open.flightId, max + 1)!.n;
+    const said = (code: string) => !!this.deps.db.get('SELECT 1 FROM flight_events WHERE flight_id = ? AND code = ? LIMIT 1', open.flightId, code);
+    const eventsKept = kept('flight_events', MAX_LIVE_EVENTS);
+    const payloadKept = kept('payload_records', MAX_LIVE_PAYLOAD_RECORDS);
     const f: ActiveFlight = {
       flightId: open.flightId,
       orgId: r.org_id,
@@ -179,7 +206,11 @@ export class FlightRecorder {
       startedAt: new Date(r.started_at).getTime(),
       lastSampleAt: 0,
       buffer: [],
-      events: [{ t: now, level: 'warning', code: 'server_restart', message: `Recording resumed after a server restart${gap !== null ? ` (no telemetry for ${gap} s)` : ''}` }],
+      events: [],
+      eventsKept,
+      eventsCapped: eventsKept >= MAX_LIVE_EVENTS - 1 && said(EVENTS_LEFT_OUT),
+      payloadKept,
+      payloadCapped: payloadKept >= MAX_LIVE_PAYLOAD_RECORDS && said(PAYLOAD_LEFT_OUT),
       distanceM: r.distance_m ?? 0,
       maxAltM: r.max_alt_m ?? 0,
       maxSpeed: r.max_speed_ms ?? 0,
@@ -196,6 +227,7 @@ export class FlightRecorder {
       geofences: parseJson<GeofencePeriod[]>(r.geofence, []),
       fenceRef: undefined,
     };
+    this.keepEvent(f, { t: now, level: 'warning', code: 'server_restart', message: `Recording resumed after a server restart${gap !== null ? ` (no telemetry for ${gap} s)` : ''}` });
     this.active.set(ctx.droneId, f);
     this.deps.onFlightState(f.orgId, f.droneId, f.flightId, 'resumed');
     return f;
@@ -316,24 +348,43 @@ export class FlightRecorder {
     f.lastInAir = tel.inAir;
   }
 
+  /** An event to store with the flight at the next flush – the server's own, never left out. */
+  private keepEvent(f: ActiveFlight, e: ActiveFlight['events'][number]): void {
+    f.events.push(e);
+    f.eventsKept++;
+  }
+
+  /**
+   * An event of the drone (or raised by the cloud for it) during its flight: stored up to
+   * `MAX_LIVE_EVENTS` (the last of them saying that later ones are not). The flight's id – the
+   * event is the flight's, stored or not.
+   */
   onEvent(droneId: string, ev: { t?: number; level: EventLevel; code?: string; message: string }): string | null {
     const f = this.active.get(droneId);
     if (!f) return null;
-    f.events.push({ t: Date.now(), level: ev.level, code: ev.code ?? null, message: ev.message.slice(0, 500) });
+    const now = Date.now();
+    if (f.eventsKept < MAX_LIVE_EVENTS - 1) this.keepEvent(f, { t: now, level: ev.level, code: ev.code ?? null, message: ev.message.slice(0, 500) });
+    else if (!f.eventsCapped) {
+      f.eventsCapped = true;
+      this.keepEvent(f, { t: now, level: 'warning', code: EVENTS_LEFT_OUT, message: `Later events of this flight are not stored (at most ${MAX_LIVE_EVENTS.toLocaleString('en')} a flight)` });
+    }
     return f.flightId;
   }
 
+  /** A payload record of the drone during its flight: stored up to `MAX_LIVE_PAYLOAD_RECORDS` (an event says from when on they are not). */
   onPayload(droneId: string, kind: string, data: Record<string, unknown>): string | null {
     const f = this.active.get(droneId);
     if (!f) return null;
-    this.deps.db.run(
-      'INSERT INTO payload_records (id, flight_id, t, kind, data) VALUES (?, ?, ?, ?, ?)',
-      uuid(),
-      f.flightId,
-      Date.now(),
-      kind.slice(0, 64),
-      JSON.stringify(data).slice(0, 16_384),
-    );
+    const now = Date.now();
+    if (f.payloadKept >= MAX_LIVE_PAYLOAD_RECORDS) {
+      if (!f.payloadCapped) {
+        f.payloadCapped = true;
+        this.keepEvent(f, { t: now, level: 'warning', code: PAYLOAD_LEFT_OUT, message: `Later payload records of this flight are not stored (at most ${MAX_LIVE_PAYLOAD_RECORDS.toLocaleString('en')} a flight)` });
+      }
+      return f.flightId;
+    }
+    this.deps.db.run('INSERT INTO payload_records (id, flight_id, t, kind, data) VALUES (?, ?, ?, ?, ?)', uuid(), f.flightId, now, kind.slice(0, 64), JSON.stringify(data).slice(0, 16_384));
+    f.payloadKept++;
     return f.flightId;
   }
 
@@ -341,7 +392,7 @@ export class FlightRecorder {
   onDisconnect(droneId: string): void {
     const f = this.active.get(droneId);
     if (!f || f.graceTimer) return;
-    f.events.push({ t: Date.now(), level: 'warning', code: 'link_lost', message: 'Telemetry link lost' });
+    this.keepEvent(f, { t: Date.now(), level: 'warning', code: 'link_lost', message: 'Telemetry link lost' });
     f.graceTimer = setTimeout(() => {
       f.graceTimer = null;
       if (this.active.get(droneId) !== f) return;
@@ -355,7 +406,7 @@ export class FlightRecorder {
     if (f?.graceTimer) {
       clearTimeout(f.graceTimer);
       f.graceTimer = null;
-      f.events.push({ t: Date.now(), level: 'info', code: 'link_restored', message: 'Telemetry link restored' });
+      this.keepEvent(f, { t: Date.now(), level: 'info', code: 'link_restored', message: 'Telemetry link restored' });
     }
   }
 
@@ -411,6 +462,10 @@ export class FlightRecorder {
       lastSampleAt: 0,
       buffer: [],
       events: [{ t: now, level: 'info', code: 'takeoff', message: 'Take-off detected' }],
+      eventsKept: 1,
+      eventsCapped: false,
+      payloadKept: 0,
+      payloadCapped: false,
       distanceM: 0,
       maxAltM: 0,
       maxSpeed: 0,
@@ -507,7 +562,7 @@ export class FlightRecorder {
   private end(f: ActiveFlight, now: number, status: 'completed' | 'aborted', reason: string): void {
     this.active.delete(f.droneId);
     if (f.graceTimer) clearTimeout(f.graceTimer);
-    f.events.push({ t: now, level: status === 'aborted' ? 'warning' : 'info', code: 'flight_end', message: reason });
+    this.keepEvent(f, { t: now, level: status === 'aborted' ? 'warning' : 'info', code: 'flight_end', message: reason });
     this.flush(f);
     this.deps.db.run(
       `UPDATE flights SET status = ?, ended_at = ?, duration_s = ?, distance_m = ?, max_alt_m = ?, max_speed_ms = ?,

@@ -12,7 +12,7 @@ import { insertLogSteps, loadTrackAsync, runCompliance, runComplianceAsync } fro
 import { checkComplianceAsync } from '../src/flights/compliance';
 import { LogFormatError, MAX_LOG_EVENTS, normalizeCsv, normalizeJson, normalizeLog } from '../src/flights/ingest';
 import { runAtOnce } from '../src/lib/slice';
-import { api, multipart, signup, startServer, type Session, type TestServer } from './helpers';
+import { api, multipart, signup, startServer, threadCpuMs, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 /**
@@ -35,13 +35,6 @@ const BLOCK_MS = 100;
 
 /** The garbage of a test's own set-up (large logs built in memory) collected before measuring. */
 const collectGarbage = () => (globalThis as { gc?: () => void }).gc?.();
-
-/** CPU time used by this thread – the server's event loop – in ms (by the process where Node cannot tell; tests run in their own process). */
-const threadCpuMs = (): number => {
-  const p = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
-  const u = p.threadCpuUsage ? p.threadCpuUsage() : process.cpuUsage();
-  return (u.user + u.system) / 1000;
-};
 
 /**
  * Runs `work` while the server is asked how it is every 20 ms: the longest time it could not

@@ -1,5 +1,24 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { addMember, api, cookieHeader, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { MAX_USER_SESSIONS } from '../src/auth/auth';
+import { MAX_USER_TOKENS, OPEN_RESETS_KEPT } from '../src/routes/auth-routes';
+import { MAX_ORG_WEBHOOKS } from '../src/routes/integration-routes';
+import { addMember, api, cookieHeader, signup, startServer, undoMigration30, Viewer, waitFor, type Session, type TestServer } from './helpers';
+
+/** How long the server's look-ups of a name take here at least (ms) – as long as they may take on a real network – and how many it made. */
+const dns = vi.hoisted(() => ({ delayMs: 0, lookups: 0 }));
+vi.mock('node:dns/promises', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:dns/promises')>();
+  const lookup = (async (...args: Parameters<typeof real.lookup>) => {
+    dns.lookups++;
+    if (dns.delayMs) await new Promise((r) => setTimeout(r, dns.delayMs));
+    return real.lookup(...args);
+  }) as typeof real.lookup;
+  return { ...real, lookup, default: { ...real, lookup } };
+});
 
 let s: TestServer;
 beforeAll(async () => {
@@ -114,6 +133,231 @@ describe('F1 sign up, log in, password reset', () => {
     expect((await call('POST', '/api/v2/auth/password/change', { currentPassword: 'wrong-one', newPassword: 'brand-new-pass' })).statusCode).toBe(400);
     expect((await call('POST', '/api/v2/auth/password/change', { currentPassword: 'correct-horse-battery', newPassword: 'brand-new-pass' })).statusCode).toBe(200);
     expect((await call('GET', '/api/v2/auth/me')).statusCode).toBe(200);
+  });
+});
+
+describe("F1 an account's sessions, reset links, API tokens and an organisation's webhooks are bounded", () => {
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const sessionsOf = (userId: string) => s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?', userId)!.n;
+  /** Sessions stored as a login stores them (their tokens unknown), `created` ms ago, expiring in `expires` ms. */
+  const storeSessions = (userId: string, n: number, created: number, expires: number) => {
+    for (let i = 0; i < n; i++) {
+      s.ctx.db.run(
+        'INSERT INTO sessions (id, user_id, csrf, created_at, expires_at, user_agent, ip) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        randomUUID(),
+        userId,
+        'c',
+        iso(Date.now() - created + i),
+        iso(Date.now() + expires),
+        'test',
+        '127.0.0.1',
+      );
+    }
+  };
+  const login = (email: string, password = 'correct-horse-battery') => s.app.inject({ method: 'POST', url: '/api/v2/auth/login', payload: { email, password } });
+  /** The code and reason a live connection is closed with: "session ended" when what ended its session closed it (the live connections' own periodic check says "authentication expired"). */
+  const closedWith = (v: Viewer) => new Promise<[number, string]>((r) => v.ws.on('close', (code: number, reason: Buffer) => r([code, reason.toString()])));
+
+  it(`keeps an account's newest ${MAX_USER_SESSIONS} sessions: logging in past them ends the oldest (its live connection too) and the expired ones`, async () => {
+    const u = await signup(s.app, { email: 'many-logins@example.com' });
+    // The sign-up's session (the oldest, from two hours ago) watches live.
+    s.ctx.db.run('UPDATE sessions SET created_at = ? WHERE user_id = ?', iso(Date.now() - 7_200_000), u.userId);
+    const watching = new Viewer(`${s.wsBase}/api/v2/live?org=${u.orgId}`, { cookie: u.cookie, origin: s.baseUrl });
+    await watching.opened;
+    await watching.wait((m) => m.type === 'hello');
+    const closed = closedWith(watching);
+    // Newer ones (as logins on other devices stored them), and expired ones.
+    storeSessions(u.userId, MAX_USER_SESSIONS - 1, 60_000, 86_400_000);
+    storeSessions(u.userId, 3, 1_000, -1_000);
+    expect(sessionsOf(u.userId)).toBe(MAX_USER_SESSIONS + 3);
+    const res = await login('many-logins@example.com');
+    expect(res.statusCode).toBe(200);
+    // Closed by the login that ended its session (not later, by the live connections' own checks).
+    expect(await closed).toEqual([4401, 'session ended']);
+    expect(sessionsOf(u.userId)).toBe(MAX_USER_SESSIONS);
+    expect((await api(s.app, u)('GET', '/api/v2/auth/me')).statusCode).toBe(401);
+    expect(s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at <= ?', u.userId, iso(Date.now()))!.n).toBe(0);
+    const latest = { cookie: cookieHeader(res.headers['set-cookie']), csrf: res.json().csrfToken };
+    expect((await api(s.app, { ...u, ...latest })('GET', '/api/v2/auth/me')).statusCode).toBe(200);
+    // Again: still the newest of them, this login's kept.
+    const oldest = () => s.ctx.db.get<{ id: string }>('SELECT id FROM sessions WHERE user_id = ? ORDER BY created_at, rowid LIMIT 1', u.userId)!.id;
+    const before = oldest();
+    expect((await login('many-logins@example.com')).statusCode).toBe(200);
+    expect(sessionsOf(u.userId)).toBe(MAX_USER_SESSIONS);
+    expect(s.ctx.db.get('SELECT 1 FROM sessions WHERE id = ?', before)).toBeUndefined();
+    expect((await api(s.app, { ...u, ...latest })('GET', '/api/v2/auth/me')).statusCode).toBe(200);
+    // Another account's are not touched.
+    const other = await signup(s.app);
+    storeSessions(other.userId, 5, 1_000, -1_000);
+    expect((await login('many-logins@example.com')).statusCode).toBe(200);
+    expect(sessionsOf(other.userId)).toBe(6);
+  });
+
+  it(`sends at most ${OPEN_RESETS_KEPT} reset links open at once; a link works once and ends the others, as a password change does`, async () => {
+    const email = 'reset-often@example.com';
+    const u = await signup(s.app, { email });
+    const mails = () => s.ctx.db.all<{ body: string }>('SELECT body FROM outbox WHERE to_addr = ? ORDER BY created_at, rowid', email);
+    const links = () => s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ?', u.userId)!.n;
+    const ask = () => s.app.inject({ method: 'POST', url: '/api/v2/auth/password/reset', payload: { email } });
+    const tokenOf = (body: string) => decodeURIComponent(/token=([^\s]+)/.exec(body)![1]!);
+    const confirm = (token: string, password: string) => s.app.inject({ method: 'POST', url: '/api/v2/auth/password/reset/confirm', payload: { token, password } });
+    for (let i = 0; i < OPEN_RESETS_KEPT + 3; i++) expect((await ask()).statusCode).toBe(200);
+    // The asks past them are answered the same, but nothing is added or sent.
+    await waitFor(() => mails().length >= OPEN_RESETS_KEPT || undefined);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(mails()).toHaveLength(OPEN_RESETS_KEPT);
+    expect(links()).toBe(OPEN_RESETS_KEPT);
+    // One expires: another can be sent (the expired one ends).
+    s.ctx.db.run('UPDATE password_resets SET expires_at = ? WHERE rowid = (SELECT MIN(rowid) FROM password_resets WHERE user_id = ?)', iso(Date.now() - 1), u.userId);
+    expect((await ask()).statusCode).toBe(200);
+    await waitFor(() => mails().length === OPEN_RESETS_KEPT + 1 || undefined);
+    expect(links()).toBe(OPEN_RESETS_KEPT);
+    // Two uses of one link at once: one sets the password.
+    const tokens = mails().map((m) => tokenOf(m.body));
+    const both = await Promise.all([confirm(tokens[1]!, 'first-new-pass'), confirm(tokens[1]!, 'second-new-pass')]);
+    expect(both.map((r) => r.statusCode).sort()).toEqual([200, 400]);
+    const winner = both[0]!.statusCode === 200 ? 'first-new-pass' : 'second-new-pass';
+    expect((await login(email, winner)).statusCode).toBe(200);
+    expect((await login(email, winner === 'first-new-pass' ? 'second-new-pass' : 'first-new-pass')).statusCode).toBe(401);
+    // The others sent before end with it.
+    expect(links()).toBe(0);
+    for (const t of tokens) expect((await confirm(t, 'third-new-pass')).statusCode).toBe(400);
+    // A password changed ends those sent before it too.
+    const res = await login(email, winner);
+    const session = { ...u, cookie: cookieHeader(res.headers['set-cookie']), csrf: res.json().csrfToken };
+    expect((await ask()).statusCode).toBe(200);
+    await waitFor(() => links() === 1 || undefined);
+    const sent = tokenOf(mails().at(-1)!.body);
+    expect((await api(s.app, session)('POST', '/api/v2/auth/password/change', { currentPassword: winner, newPassword: 'changed-pass-4' })).statusCode).toBe(200);
+    expect(links()).toBe(0);
+    expect((await confirm(sent, 'fifth-new-pass')).statusCode).toBe(400);
+    expect((await login(email, 'changed-pass-4')).statusCode).toBe(200);
+  });
+
+  it('a password change closes the live connections of the sessions it ends at once – its own stays open; a reset link used closes them all', async () => {
+    const email = 'live-sessions@example.com';
+    const u = await signup(s.app, { email });
+    const res = await login(email);
+    const other: Session = { ...u, cookie: cookieHeader(res.headers['set-cookie']), csrf: res.json().csrfToken };
+    const watch = async (who: Session) => {
+      const v = new Viewer(`${s.wsBase}/api/v2/live?org=${u.orgId}`, { cookie: who.cookie, origin: s.baseUrl });
+      await v.opened;
+      await v.wait((m) => m.type === 'hello');
+      return v;
+    };
+    const own = await watch(u);
+    const others = await watch(other);
+    const othersClosed = closedWith(others);
+    expect((await api(s.app, u)('POST', '/api/v2/auth/password/change', { currentPassword: 'correct-horse-battery', newPassword: 'changed-live-pass' })).statusCode).toBe(200);
+    expect(await othersClosed).toEqual([4401, 'session ended']);
+    expect((await api(s.app, other)('GET', '/api/v2/auth/me')).statusCode).toBe(401);
+    expect(own.ws.readyState).toBe(own.ws.OPEN);
+    expect((await api(s.app, u)('GET', '/api/v2/auth/me')).statusCode).toBe(200);
+    // A reset link used: every session of the account ends, the one that asked for nothing too.
+    const ownClosed = closedWith(own);
+    expect((await s.app.inject({ method: 'POST', url: '/api/v2/auth/password/reset', payload: { email } })).statusCode).toBe(200);
+    const mail = await waitFor(() => s.ctx.db.get<{ body: string }>('SELECT body FROM outbox WHERE to_addr = ? ORDER BY created_at DESC, rowid DESC LIMIT 1', email));
+    const token = decodeURIComponent(/token=([^\s]+)/.exec(mail.body)![1]!);
+    expect((await s.app.inject({ method: 'POST', url: '/api/v2/auth/password/reset/confirm', payload: { token, password: 'reset-live-pass' } })).statusCode).toBe(200);
+    expect(await ownClosed).toEqual([4401, 'session ended']);
+    expect((await api(s.app, u)('GET', '/api/v2/auth/me')).statusCode).toBe(401);
+    expect((await login(email, 'reset-live-pass')).statusCode).toBe(200);
+  });
+
+  it(`keeps at most ${MAX_USER_TOKENS} API tokens an account (expired ones too, until revoked)`, async () => {
+    const u = await signup(s.app);
+    const call = api(s.app, u);
+    for (let i = 0; i < MAX_USER_TOKENS; i++) expect((await call('POST', '/api/v2/tokens', { name: `t${i}`, ...(i === 0 ? { expiresInDays: 1 } : {}) })).statusCode).toBe(201);
+    // The first one expired: still counted (and listed) until revoked.
+    s.ctx.db.run("UPDATE api_tokens SET expires_at = ? WHERE user_id = ? AND name = 't0'", iso(Date.now() - 1), u.userId);
+    const refused = await call('POST', '/api/v2/tokens', { name: 'one too many' });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().message).toBe(`An account keeps at most ${MAX_USER_TOKENS} API tokens – revoke one it no longer needs (an expired one too) first`);
+    const listed = (await call('GET', '/api/v2/tokens')).json() as { id: string; name: string }[];
+    expect(listed).toHaveLength(MAX_USER_TOKENS);
+    expect((await call('DELETE', `/api/v2/tokens/${listed.find((t) => t.name === 't0')!.id}`)).statusCode).toBe(200);
+    expect((await call('POST', '/api/v2/tokens', { name: 'in its place' })).statusCode).toBe(201);
+    // Another account's are its own.
+    expect((await api(s.app, await signup(s.app))('POST', '/api/v2/tokens', { name: 'first' })).statusCode).toBe(201);
+  });
+
+  it(`keeps at most ${MAX_ORG_WEBHOOKS} webhooks an organisation – counted with the address checked, however many are added at once`, async () => {
+    const u = await signup(s.app);
+    const call = api(s.app, u);
+    const add = (i: number, host = '8.8.8.8') => call('POST', `/api/v2/organisations/${u.orgId}/webhooks`, { url: `https://${host}/hook-${i}`, events: ['flight.ended'] });
+    for (let i = 0; i < MAX_ORG_WEBHOOKS - 5; i++) expect((await add(i)).statusCode).toBe(201);
+    // Added at once by name: each waits for its address to be looked up and checked (a name never found –
+    // RFC 2606 – looked up as slowly as on a real network), all of them counted before any was added.
+    s.ctx.allowPrivateTargets = false;
+    dns.delayMs = 300;
+    const at = await Promise.all(Array.from({ length: 12 }, (_, i) => add(100 + i, `hooks-${i}.athena.invalid`))).finally(() => {
+      dns.delayMs = 0;
+      s.ctx.allowPrivateTargets = true;
+    });
+    expect(at.filter((r) => r.statusCode === 201)).toHaveLength(5);
+    const refused = at.filter((r) => r.statusCode === 409);
+    expect(refused).toHaveLength(7);
+    expect(refused[0]!.json().message).toBe(`An organisation keeps at most ${MAX_ORG_WEBHOOKS} webhooks – delete one it no longer needs first`);
+    const hooks = (await call('GET', `/api/v2/organisations/${u.orgId}/webhooks`)).json() as { id: string }[];
+    expect(hooks).toHaveLength(MAX_ORG_WEBHOOKS);
+    expect((await call('DELETE', `/api/v2/organisations/${u.orgId}/webhooks/${hooks[0]!.id}`)).statusCode).toBe(200);
+    expect((await add(200)).statusCode).toBe(201);
+    expect((await add(201)).statusCode).toBe(409);
+    // Refused before its address is looked up.
+    s.ctx.allowPrivateTargets = false;
+    const lookups = dns.lookups;
+    try {
+      expect((await add(202, 'one-more.athena.invalid')).statusCode).toBe(409);
+    } finally {
+      s.ctx.allowPrivateTargets = true;
+    }
+    expect(dns.lookups).toBe(lookups);
+  });
+
+  it('ends what an earlier release kept without bound (migration 30): expired sessions, those beyond the newest of an account, used or expired reset links', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'athena-accounts-'));
+    try {
+      const first = await startServer({ dataDir });
+      const a = await signup(first.app, { email: 'old-a@example.com' });
+      const b = await signup(first.app, { email: 'old-b@example.com' });
+      undoMigration30(first.ctx.db);
+      first.ctx.db.run('UPDATE schema_version SET version = 29');
+      // As an earlier release kept them: every login's session, expired ones, every reset link.
+      const store = (userId: string, n: number, created: number, expires: number) => {
+        for (let i = 0; i < n; i++) {
+          first.ctx.db.run('INSERT INTO sessions (id, user_id, csrf, created_at, expires_at) VALUES (?, ?, ?, ?, ?)', randomUUID(), userId, 'c', iso(Date.now() - created + i), iso(Date.now() + expires));
+        }
+      };
+      store(a.userId, 150, 3_600_000, 86_400_000);
+      store(a.userId, 20, 60_000, -1_000);
+      store(b.userId, 30, 3_600_000, 86_400_000);
+      const reset = (userId: string, expires: number, used: string | null) =>
+        first.ctx.db.run('INSERT INTO password_resets (id, user_id, expires_at, used_at) VALUES (?, ?, ?, ?)', randomUUID(), userId, iso(Date.now() + expires), used);
+      for (let i = 0; i < 40; i++) reset(a.userId, i % 2 ? -1_000 : 3_600_000, i % 4 === 0 ? iso(Date.now()) : null);
+      // Its newest sessions: the sign-up's (now) and the newest stored.
+      const newest = first.ctx.db.all<{ id: string }>('SELECT id FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC, rowid DESC LIMIT 100', a.userId, iso(Date.now())).map((r) => r.id);
+      await first.close();
+      const second = await startServer({ dataDir });
+      try {
+        const kept = second.ctx.db.all<{ id: string }>('SELECT id FROM sessions WHERE user_id = ? ORDER BY created_at DESC, rowid DESC', a.userId).map((r) => r.id);
+        expect(kept).toEqual(newest);
+        expect(second.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?', b.userId)!.n).toBe(31);
+        // Reset links: those open (neither used nor expired) only.
+        expect(second.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ?', a.userId)!.n).toBe(10);
+        expect(second.ctx.db.get('SELECT 1 FROM password_resets WHERE used_at IS NOT NULL OR expires_at <= ?', iso(Date.now()))).toBeUndefined();
+        // The sign-up's sessions are among those kept: they work.
+        expect((await api(second.app, a)('GET', '/api/v2/auth/me')).statusCode).toBe(200);
+        expect((await api(second.app, b)('GET', '/api/v2/auth/me')).statusCode).toBe(200);
+        // Read by the account: the indexes of migration 30.
+        const plan = (sql: string, ...args: string[]) => second.ctx.db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...args).map((r) => r.detail).join(' | ');
+        expect(plan('SELECT id FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC', a.userId)).toMatch(/api_tokens_user/);
+        expect(plan('SELECT COUNT(*) FROM password_resets WHERE user_id = ?', a.userId)).toMatch(/password_resets_user/);
+      } finally {
+        await second.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });
 

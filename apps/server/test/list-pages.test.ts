@@ -10,10 +10,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Db, type Param } from '../src/db/database';
+import { Db } from '../src/db/database';
 import { audit } from '../src/lib/audit';
 import { afterWhere, SKIP_PER_STEP, skipSteps, type After, type IndexedList } from '../src/lib/keyset';
-import { api, blockedWhile, signup, startServer, threadCpuMs, undoMigration29, type Session, type TestServer } from './helpers';
+import { api, signup, startServer, undoMigration29, watchedLeast as watchedWithin, type Ran, type Session, type TestServer } from './helpers';
 
 /**
  * The longest a list request may hold the event loop (ms of CPU time). Read in one statement each,
@@ -78,37 +78,8 @@ function openRequest(s: TestServer, orgId: string, reference: string, status: 'p
   );
 }
 
-/** A statement run through a database: its time (ms of CPU, bounded by the wall time) and the rows it gave. */
-interface Ran {
-  sql: string;
-  ms: number;
-  rows: number;
-}
-
-/**
- * Runs `f` (a request) watching the statements run through `db` meanwhile – how long each took, the
- * rows it gave – and how long the event loop was held at most (see blockedWhile).
- */
-async function watched<T>(db: Db, f: () => Promise<T>): Promise<{ value: T; blocked: number; ran: Ran[]; longest: number }> {
-  const ran: Ran[] = [];
-  const own = db as unknown as Record<string, unknown>;
-  for (const k of ['get', 'all', 'run'] as const) {
-    const orig = Db.prototype[k] as (this: Db, sql: string, ...args: Param[]) => unknown;
-    own[k] = (sql: string, ...args: Param[]) => {
-      const wall = performance.now();
-      const cpu = threadCpuMs();
-      const out = orig.call(db, sql, ...args);
-      ran.push({ sql, ms: Math.min(performance.now() - wall, threadCpuMs() - cpu), rows: Array.isArray(out) ? out.length : out ? 1 : 0 });
-      return out;
-    };
-  }
-  try {
-    const { value, blocked } = await blockedWhile(f);
-    return { value, blocked, ran, longest: Math.max(0, ...ran.map((r) => r.ms)) };
-  } finally {
-    for (const k of ['get', 'all', 'run'] as const) delete own[k];
-  }
-}
+/** `watchedLeast` (see helpers.ts) with this file's bounds. */
+const watchedLeast = <T>(db: Db, f: () => Promise<T>) => watchedWithin(db, f, { blocked: BLOCK_MS, statement: STATEMENT_MS });
 
 /** The statements of `ran` that counted the rows of a list (the counts are kept: none should). */
 const countsOf = (ran: Ran[]) => ran.filter((r) => /COUNT\s*\(/i.test(r.sql) && /\b(audit_log|authorizations)\b/.test(r.sql)).map((r) => r.sql);
@@ -155,7 +126,7 @@ describe('long lists a page at a time', () => {
     const total = auditOrder.length;
     expect(total).toBe(LONG + 3);
     const page = async (offset: number, limit: number) => {
-      const r = await watched(s.ctx.db, () => call('GET', `${org}/audit?limit=${limit}&offset=${offset}`));
+      const r = await watchedLeast(s.ctx.db, () => call('GET', `${org}/audit?limit=${limit}&offset=${offset}`));
       expect(r.value.statusCode).toBe(200);
       expect(r.blocked, `offset ${offset}`).toBeLessThan(BLOCK_MS);
       expect(r.longest, `offset ${offset}`).toBeLessThan(STATEMENT_MS);
@@ -187,7 +158,7 @@ describe('long lists a page at a time', () => {
 
   it("the authorisation requests: any page of all of them or of a status, how many in X-Total-Count, without holding the server", async () => {
     const list = async (query: string) => {
-      const r = await watched(s.ctx.db, () => call('GET', `${org}/airspace/authorizations?${query}`));
+      const r = await watchedLeast(s.ctx.db, () => call('GET', `${org}/airspace/authorizations?${query}`));
       expect(r.value.statusCode).toBe(200);
       expect(r.blocked, query).toBeLessThan(BLOCK_MS);
       expect(r.longest, query).toBeLessThan(STATEMENT_MS);
@@ -214,7 +185,7 @@ describe('long lists a page at a time', () => {
     expect(open).toHaveLength(32);
     // Made at the same time: the last written first.
     expect(open.indexOf('OPEN-TWIN-B')).toBe(open.indexOf('OPEN-TWIN-A') - 1);
-    const r = await watched(s.ctx.db, () => call('GET', `${org}/airspace/authorizations?active=true&limit=500`));
+    const r = await watchedLeast(s.ctx.db, () => call('GET', `${org}/airspace/authorizations?active=true&limit=500`));
     expect(r.value.statusCode).toBe(200);
     expect(r.blocked).toBeLessThan(BLOCK_MS);
     expect(r.value.headers['x-total-count']).toBe('32');

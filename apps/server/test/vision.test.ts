@@ -188,6 +188,25 @@ describe('live AI vision: detection, tracking and follow-me', () => {
       .filter((t) => t.kind === kind)
       .map((t) => ({ t, d: haversineDistance({ lat, lon }, world.positionOf(t)) }))
       .sort((a, b) => a.d - b.d)[0]!;
+  const geolocatedPerson = () => s.ctx.vision.objects(droneId).find((o) => o.cls === 'person' && o.lat !== null);
+  /**
+   * Flies (with `goto`) to face the nearest person from 14 m away until the AI, switched on,
+   * geolocates a person – aiming again at the nearest one every few seconds: the people walk on
+   * (where they are is a function of the clock, so each run finds them elsewhere), and one may be
+   * out of view by the time the drone gets to where it was.
+   */
+  const findPerson = async (goto: (params: Record<string, unknown>) => Promise<unknown>, opts: { aimFirst: boolean } = { aimFirst: true }) => {
+    for (let attempt = 1; ; attempt++) {
+      if (attempt > 1 || opts.aimFirst) {
+        const tel = s.ctx.hub.telemetryOf(droneId)!;
+        const at = world.positionOf(nearestTarget(tel.lat, tel.lon, 'person').t);
+        await goto({ ...destinationPoint(at, initialBearing(at, tel), 14), alt: 14, yaw: initialBearing(tel, at) });
+      }
+      const found = await waitFor(geolocatedPerson, 8_000).catch(() => undefined);
+      if (found) return found;
+      if (attempt === 5) throw new Error(`No person geolocated after ${attempt} tries: ${JSON.stringify({ stats: s.ctx.vision.stats(droneId), status: s.ctx.vision.status(droneId), seen: s.ctx.vision.objects(droneId).map((o) => o.cls) })}`);
+    }
+  };
 
   it('detects and geolocates objects in the live video (worker thread)', async () => {
     expect((await cmd('takeoff', { alt: 14 })).result).toBe('accepted');
@@ -256,11 +275,8 @@ describe('live AI vision: detection, tracking and follow-me', () => {
     const command = (c: string, params: Record<string, unknown> = {}) => pc('POST', `${org}/drones/${droneId}/commands`, { command: c, params });
     expect((await command('takeoff', { alt: 14 })).statusCode).toBe(200);
     await waitFor(() => (s.ctx.hub.telemetryOf(droneId)?.altRel ?? 0) > 12, 20_000);
-    const tel = s.ctx.hub.telemetryOf(droneId)!;
-    const p = nearestTarget(tel.lat, tel.lon, 'person');
-    await command('goto', { ...destinationPoint(world.positionOf(p.t), initialBearing(world.positionOf(p.t), tel), 14), alt: 14, yaw: initialBearing(tel, world.positionOf(p.t)) });
     expect((await pc('POST', `${org}/drones/${droneId}/ai`, { enabled: true })).statusCode).toBe(200);
-    const obj = await waitFor(() => s.ctx.vision.objects(droneId).find((o) => o.cls === 'person' && o.lat !== null), 30_000);
+    const obj = await findPerson((params) => command('goto', params));
     const rec = recordCommands(s.ctx);
     expect((await pc('POST', `${org}/drones/${droneId}/ai/follow`, { trackId: obj.trackId, altM: 14 })).statusCode).toBe(200);
     const sentFor = (since: number) => rec.log.filter((c) => c.userId === pia.userId && c.delivered && c.at > since);
@@ -291,11 +307,8 @@ describe('live AI vision: detection, tracking and follow-me', () => {
     await waitFor(() => s.ctx.hub.telemetryOf(droneId)?.inAir === false, 40_000);
     expect((await cmd('takeoff', { alt: 14 })).result).toBe('accepted');
     await waitFor(() => (s.ctx.hub.telemetryOf(droneId)?.altRel ?? 0) > 12, 20_000);
-    const tel = s.ctx.hub.telemetryOf(droneId)!;
-    const p = nearestTarget(tel.lat, tel.lon, 'person');
-    await cmd('goto', { ...destinationPoint(world.positionOf(p.t), initialBearing(world.positionOf(p.t), tel), 14), alt: 14, yaw: initialBearing(tel, world.positionOf(p.t)) });
     expect((await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai`, { enabled: true })).statusCode).toBe(200);
-    const obj = await waitFor(() => s.ctx.vision.objects(droneId).find((o) => o.cls === 'person' && o.lat !== null), 30_000);
+    const obj = await findPerson((params) => cmd('goto', params));
     const rec = recordCommands(s.ctx);
     try {
       expect((await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai/follow`, { trackId: obj.trackId, altM: 14 })).statusCode).toBe(200);
@@ -332,8 +345,8 @@ describe('live AI vision: detection, tracking and follow-me', () => {
       expect(s.ctx.vision.status(droneId)?.following).toBeNull();
       await new Promise((r) => setTimeout(r, 2500));
       expect(rec.log.filter((c) => c.command === 'goto' && c.at > held.at)).toHaveLength(0);
-      // Asked for after the hold: it follows.
-      const now = await waitFor(() => s.ctx.vision.objects(droneId).find((o) => o.cls === 'person' && o.lat !== null), 10_000);
+      // Asked for after the hold: it follows (a person in view – the one seen may have walked out of it meanwhile).
+      const now = await findPerson((params) => cmd('goto', params), { aimFirst: false });
       expect((await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai/follow`, { trackId: now.trackId, altM: 14 })).statusCode).toBe(200);
       expect(s.ctx.vision.status(droneId)?.following).not.toBeNull();
       expect((await call('DELETE', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai/follow`)).statusCode).toBe(200);

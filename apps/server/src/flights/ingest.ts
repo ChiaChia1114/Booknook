@@ -8,6 +8,7 @@
 import type { FlightEventDto, FlightSampleDto } from '@athena-sky/shared';
 import { haversineDistance } from '@athena-sky/shared';
 import { runAtOnce, sortSteps, type Steps } from '../lib/slice';
+import { FIRST_INSTANT_MS, LAST_INSTANT_MS, instantProblem, isoInstant } from '../lib/util';
 import { isULog, parseULogSteps, topic, type ULogFile, type ULogTopic } from './ulog';
 import { motorChannels } from './ulog-motors';
 
@@ -373,6 +374,8 @@ function unitFrom(u: string | undefined): TimeUnit | null {
 interface CsvColumn {
   base: string;
   unit: TimeUnit | null;
+  /** The header says its times are in UTC ("datetime(utc)", "time_utc"): a time written without its time zone is one of UTC. */
+  utc: boolean;
 }
 
 /** Normalises a header: "Time (ms)" -> { base: 'time', unit: 'ms' }, "time_boot_ms" -> unit ms. */
@@ -385,27 +388,40 @@ export function parseCsvHeader(raw: string): CsvColumn {
     .replace(/[\s-]+/g, '_')
     .replace(/^_+|_+$/g, '');
   const suffix = /_(ms|msec|millis|us|usec|micros|s|sec)$/.exec(base);
-  return { base, unit: unitFrom(bracket?.[1]) ?? unitFrom(suffix?.[1]) };
+  return { base, unit: unitFrom(bracket?.[1]) ?? unitFrom(suffix?.[1]), utc: /(^|[^a-z])utc([^a-z]|$)/.test(lower) };
 }
 
 type ParsedTime = { abs: number } | { rel: number };
 
-/** Parses one time value. Relative values are returned in the given unit converted to ms (unit-less = seconds). */
-export function parseCsvTime(v: string, unit: TimeUnit | null): ParsedTime | null {
+/** A date and time written without its time zone (as logs in UTC often are). */
+const ZONELESS_TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?$/i;
+
+/**
+ * Parses one time value: an instant (`abs`, ms since 1970) of the years 0000–9999 in UTC, or a time
+ * since the log began (`rel`: in the column's unit converted to ms; unit-less, seconds). A text is
+ * an ISO 8601 date and time with its time zone (never the server's local time, nor a day that does
+ * not exist rolled over to another) – without one only in a column that says it is UTC (`utc`).
+ * Null for an empty value; for a value that is no time, why (as it follows the value in a message).
+ */
+export function parseCsvTime(v: string, unit: TimeUnit | null, utc = false): ParsedTime | string | null {
   const text = v.trim();
   if (!text) return null;
+  const instant = (ms: number): ParsedTime | string => (ms >= FIRST_INSTANT_MS && ms <= LAST_INSTANT_MS ? { abs: Math.round(ms) } : 'is beyond the years 0000–9999 (UTC)');
   if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(text)) {
     const n = Number(text);
+    if (!Number.isFinite(n)) return 'is too large a number';
     const ms = unit === 'us' ? n / 1000 : unit === 'ms' ? n : unit === 's' ? n * 1000 : null;
-    if (ms !== null) return ms > 1e11 ? { abs: Math.round(ms) } : { rel: ms };
+    if (ms !== null) return ms > 1e11 ? instant(ms) : { rel: ms };
     // No unit: recognise epoch timestamps by magnitude, otherwise relative seconds.
-    if (n > 1e14) return { abs: Math.round(n / 1000) };
-    if (n > 1e11) return { abs: Math.round(n) };
-    if (n > 1e8) return { abs: Math.round(n * 1000) };
+    if (n > 1e14) return instant(n / 1000);
+    if (n > 1e11) return instant(n);
+    if (n > 1e8) return instant(n * 1000);
     return { rel: n * 1000 };
   }
-  const d = Date.parse(text);
-  return Number.isNaN(d) ? null : { abs: d };
+  const zoneless = ZONELESS_TIME.test(text);
+  if (zoneless && !utc) return 'has no time zone (write it with Z or an offset such as +08:00 – or name the column as one of UTC, e.g. "datetime(utc)")';
+  const iso = isoInstant(zoneless ? `${text}Z` : text);
+  return iso === null ? (instantProblem(zoneless ? `${text}Z` : text) ?? 'is no time') : { abs: Date.parse(iso) };
 }
 
 /** Minimum spacing between stored samples of high-rate CSV logs (5 Hz). */
@@ -504,14 +520,17 @@ function* normalizeCsvSteps(buf: Buffer, fallbackStart: number): Steps<Normalize
   const idx = Object.fromEntries((Object.keys(ALIASES) as ValueKey[]).map((k) => [k, col(k)])) as Record<ValueKey, number>;
   const timeIdx = header.findIndex((h) => TIME_NAMES.has(h.base));
   const timeUnit = timeIdx >= 0 ? header[timeIdx]!.unit : null;
+  const timeUtc = timeIdx >= 0 && header[timeIdx]!.utc;
   if (idx.lat < 0 || idx.lon < 0) throw new LogFormatError('CSV must contain latitude and longitude columns');
   // Rows are split as far as the last column read.
   const used = Math.max(timeIdx, ...Object.values(idx)) + 1;
   const events: FlightEventDto[] = [];
   const timeOf = (fields: string[], row: number): ParsedTime | null => {
     if (timeIdx < 0) return null;
-    const time = parseCsvTime(fields[timeIdx] ?? '', timeUnit);
-    if (!time) throw new LogFormatError(`Row ${row}: cannot parse time value "${(fields[timeIdx] ?? '').slice(0, 40)}"`);
+    const value = fields[timeIdx] ?? '';
+    const time = parseCsvTime(value, timeUnit, timeUtc);
+    if (typeof time === 'string') throw new LogFormatError(`Row ${row}: cannot parse time value "${value.slice(0, 40)}" – it ${time}`);
+    if (!time) throw new LogFormatError(`Row ${row}: cannot parse time value "${value.slice(0, 40)}"`);
     return time;
   };
 
@@ -826,6 +845,24 @@ export function* normalizeLogSteps(buf: Buffer, filename: string, receivedAt = D
       log.samples[i]!.t += ms;
     }
     for (const e of log.events) e.t += ms;
+  }
+  // Every time of the log is an instant of the years 0000–9999 in UTC: as `toISOString()` writes
+  // those, they can be written and ordered as text (a log whose clock was never set, or whose times
+  // are in another unit than it says, is refused – not stored as '+010209-…', nor a failure later).
+  for (let i = 0; i < log.samples.length; i++) {
+    if ((i & 8191) === 8191) yield;
+    const t = log.samples[i]!.t;
+    if (!(t >= FIRST_INSTANT_MS && t <= LAST_INSTANT_MS)) {
+      throw new LogFormatError('Its times are beyond the years 0000–9999 (UTC): a clock that was never set, or times in another unit than the log says');
+    }
+  }
+  // A message of the log at such a time (a broken entry) is left out – and said to be.
+  const events = log.events.filter((e) => e.t >= FIRST_INSTANT_MS && e.t <= LAST_INSTANT_MS);
+  if (events.length < log.events.length) {
+    const left = log.events.length - events.length;
+    events.push({ t: log.startedAt, level: 'warning', code: 'log_event_times', message: `${left.toLocaleString('en')} log ${left === 1 ? 'message' : 'messages'} at times beyond the years 0000–9999 (UTC) not imported` });
+    events.sort((x, y) => x.t - y.t);
+    log.events = events;
   }
   return log;
 }

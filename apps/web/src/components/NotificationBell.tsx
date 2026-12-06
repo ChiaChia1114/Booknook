@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Bell, BellOff, CheckCheck } from 'lucide-react';
-import type { NotificationDto, NotificationListDto } from '@athena-sky/shared';
+import { UNREAD_COUNTED, type NotificationDto, type NotificationListDto } from '@athena-sky/shared';
 import { api, errorMessage } from '../api/client';
 import { useLateNotice } from '../hooks';
 import { useOrgId } from '../state/auth';
@@ -122,6 +122,8 @@ export function NotificationBell() {
     await load();
   };
   const unread = list?.unread ?? 0;
+  // Counted up to UNREAD_COUNTED: that many means at least that many.
+  const unreadText = unread >= UNREAD_COUNTED ? `${UNREAD_COUNTED.toLocaleString('en')} or more` : String(unread);
   const isUnread = (n: NotificationDto) => !list?.readUntil || n.createdAt > list.readUntil;
 
   return (
@@ -129,7 +131,7 @@ export function NotificationBell() {
       <button
         ref={button}
         className="top-icon"
-        aria-label={!list && loadError ? 'Notifications (could not be loaded)' : `Notifications (${unread} unread)`}
+        aria-label={!list && loadError ? 'Notifications (could not be loaded)' : `Notifications (${unreadText} unread)`}
         title={!list && loadError ? `Notifications could not be loaded: ${loadError}` : 'Notifications'}
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}

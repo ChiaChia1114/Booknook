@@ -19,25 +19,29 @@ import {
   analysisDto,
   flightDto,
   flownPlanJson,
+  EVENT_PAGE,
+  eventDto,
+  eventPage,
   getFlight,
-  loadEvents,
   loadSampleSpreadAsync,
   loadSamplesAsync,
   runAnalysis,
   sameFlightAs,
   sampleDto,
   samplePagesSteps,
+  type EventRow,
 } from '../flights/flight-service';
 import { LogFormatError, normalizeLogSteps } from '../flights/ingest';
 import { DuplicateLogError, ImportGoneError, NO_LOG_WHILE_DELETED, importFlight } from '../flights/import';
 import { finalizeFlight } from '../flights/finalize';
+import { MAX_LIVE_PAYLOAD_RECORDS } from '../flights/recorder';
 import { clearFlightRows } from '../flights/cleanup';
 import { assertPilot } from '../orgs/org-service';
 import { ULogError } from '../flights/ulog';
 import { ulogFields, ulogTopics } from '../flights/ulog-cache';
 import { runSliced } from '../lib/slice';
 import { flightsByRowid, periodPageSteps } from '../flights/windows';
-import { sendJsonInParts } from '../lib/json-parts';
+import { indexPages, rowsInParts, sendJsonInParts } from '../lib/json-parts';
 import { ownerOfWork, turns } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
@@ -86,6 +90,11 @@ export function positionAt(samples: FlightSampleDto[], t: number, toleranceMs = 
 
 /** How far a camera's clock may be set off the flight log's (timeOffsetS, seconds): two days either way. */
 export const MAX_CAMERA_OFFSET_S = 172_800;
+
+/** Most payload images of one flight (a long mapping flight takes a few thousand). */
+export const MAX_FLIGHT_IMAGES = 10_000;
+/** Most payload records listed for one flight: as many as a live flight stores (see recorder.ts). */
+const MAX_LISTED_RECORDS = MAX_LIVE_PAYLOAD_RECORDS;
 
 /** The camera clock offset of an image upload (`timeOffsetS`, seconds; none: 0) in ms – 400 if it is not a number within the limit. */
 export function cameraOffsetMs(v: string | undefined): number {
@@ -217,10 +226,13 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
     },
   );
 
-  app.get<{ Params: FlightP }>('/api/v2/organisations/:orgId/flights/:flightId/events', { schema: { ...tag, params: FlightParams } }, async (req) => {
+  app.get<{ Params: FlightP }>('/api/v2/organisations/:orgId/flights/:flightId/events', { schema: { ...tag, params: FlightParams } }, async (req, reply) => {
     const a = orgAccess(db, req, req.params.orgId);
-    loadFlight(a.orgId, req.params.flightId);
-    return loadEvents(db, req.params.flightId);
+    const flight = loadFlight(a.orgId, req.params.flightId);
+    // In order of time, a page of the index at a time, written a few at a time in turns of the event
+    // loop's own (see json-parts.ts): a flight recorded by an earlier release may have any number.
+    const body = rowsInParts(ownerOfWork(), (after: EventRow | null) => eventPage(db, flight.id, after), (e) => JSON.stringify(eventDto(e)), EVENT_PAGE);
+    return reply.type('application/json; charset=utf-8').send(body);
   });
 
   app.get<{ Params: FlightP }>(
@@ -283,7 +295,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         json: 'application/json',
       };
       if (!Object.hasOwn(types, format)) throw badRequest('format must be csv, kml, gpx or json');
-      const parts = exportParts(format as ExportFormat, f, format === 'json' ? loadEvents(db, f.id) : []);
+      const parts = exportParts(format as ExportFormat, f);
       // Streamed a page of samples at a time, each page read and written in a turn of its own (see
       // lib/turns.ts): a long flight is neither held whole nor written in one go.
       const owner = ownerOfWork();
@@ -302,7 +314,23 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
           }
           if (done) break;
         }
-        yield parts.tail;
+        if (parts.events) {
+          // The JSON export's events, a page at a time likewise.
+          yield parts.events.head;
+          let after: EventRow | null = null;
+          let firstEvent = true;
+          for (;;) {
+            await turns.next(owner);
+            const page = eventPage(db, f.id, after);
+            if (page.length) {
+              yield (firstEvent ? '' : ',') + page.map((e) => JSON.stringify(eventDto(e))).join(',');
+              firstEvent = false;
+            }
+            if (page.length < EVENT_PAGE) break;
+            after = page[page.length - 1]!;
+          }
+          yield parts.events.tail;
+        } else yield parts.tail;
       }
       return reply
         .header('content-type', types[format as ExportFormat])
@@ -491,12 +519,25 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
 
   // --- Payload data & geotagged images ---------------------------------------------------------
 
-  app.get<{ Params: FlightP }>('/api/v2/organisations/:orgId/flights/:flightId/payload', { schema: { ...tag, summary: 'Payload sensor records captured during the flight', params: FlightParams } }, async (req) => {
+  app.get<{ Params: FlightP }>('/api/v2/organisations/:orgId/flights/:flightId/payload', { schema: { ...tag, summary: 'Payload sensor records captured during the flight', params: FlightParams } }, async (req, reply) => {
     const a = orgAccess(db, req, req.params.orgId);
-    loadFlight(a.orgId, req.params.flightId);
-    return db
-      .all<any>('SELECT id, t, kind, data FROM payload_records WHERE flight_id = ? ORDER BY t LIMIT 10000', req.params.flightId)
-      .map((r): PayloadRecordDto => ({ id: r.id, t: r.t, kind: r.kind, data: parseJson(r.data, {}) }));
+    const flight = loadFlight(a.orgId, req.params.flightId);
+    // In order of time (the first MAX_LISTED_RECORDS): their rowids in one go, from the index, then
+    // each record (up to 16 KB of data) read and written by itself, a few at a time in turns of the
+    // event loop's own (see json-parts.ts) – never all of them in one statement or one string.
+    const rids = db
+      .all<{ rid: number }>('SELECT rowid AS rid FROM payload_records INDEXED BY payload_records_flight WHERE flight_id = ? ORDER BY t, rowid LIMIT ?', flight.id, MAX_LISTED_RECORDS)
+      .map((r) => r.rid);
+    const body = rowsInParts(
+      ownerOfWork(),
+      indexPages(rids.length, 100),
+      (i) => {
+        const r = db.get<{ id: string; t: number; kind: string; data: string }>('SELECT id, t, kind, data FROM payload_records WHERE rowid = ? AND flight_id = ?', rids[i]!, flight.id);
+        return r ? JSON.stringify({ id: r.id, t: r.t, kind: r.kind, data: parseJson(r.data, {}) } satisfies PayloadRecordDto) : null;
+      },
+      100,
+    );
+    return reply.type('application/json; charset=utf-8').send(body);
   });
 
   const imageDto = (orgId: string, r: any): PayloadImageDto => ({
@@ -511,10 +552,56 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
     createdAt: r.created_at,
   });
 
-  app.get<{ Params: FlightP }>('/api/v2/organisations/:orgId/flights/:flightId/images', { schema: { ...tag, params: FlightParams } }, async (req) => {
+  /** A flight's image as stored, and its rowid (the order among those taken and uploaded at the same time). */
+  type ImageRow = { rid: number; captured_at: string | null; created_at: string } & Record<string, unknown>;
+  /** Images read per query. */
+  const IMAGE_PAGE = 500;
+  /**
+   * The next page of a flight's images after `after` (none: from the first) in the order they were
+   * taken – those of a time not known first – then uploaded: one short query on the index (migration
+   * 30) from where the last page ended. (Images are never changed once stored: none moves in that
+   * order meanwhile.)
+   */
+  const imagePage = (flightId: string, after: ImageRow | null): ImageRow[] => {
+    const out: ImageRow[] = [];
+    if (!after || after.captured_at === null) {
+      out.push(
+        ...db.all<ImageRow>(
+          `SELECT rowid AS rid, * FROM payload_images INDEXED BY payload_images_flight
+            WHERE flight_id = ? AND captured_at IS NULL AND (created_at, rowid) > (?, ?) ORDER BY created_at, rowid LIMIT ?`,
+          flightId,
+          after?.created_at ?? '',
+          after?.rid ?? -Infinity,
+          IMAGE_PAGE,
+        ),
+      );
+      if (out.length === IMAGE_PAGE) return out;
+    }
+    const from = after && after.captured_at !== null ? after : null;
+    out.push(
+      ...db.all<ImageRow>(
+        `SELECT rowid AS rid, * FROM payload_images INDEXED BY payload_images_flight
+          WHERE flight_id = ? AND captured_at IS NOT NULL AND (captured_at, created_at, rowid) > (?, ?, ?) ORDER BY captured_at, created_at, rowid LIMIT ?`,
+        flightId,
+        from?.captured_at ?? '',
+        from?.created_at ?? '',
+        from?.rid ?? -Infinity,
+        IMAGE_PAGE - out.length,
+      ),
+    );
+    return out;
+  };
+  /**
+   * A flight's images in that order, a page at a time, each written by itself in turns of the event
+   * loop's own (see json-parts.ts): a flight of an earlier release may have any number.
+   */
+  const imagesInParts = (flightId: string, row: (r: any) => string, wrap?: { before: string; after: string; separator?: string }) =>
+    rowsInParts(ownerOfWork(), (after: ImageRow | null) => imagePage(flightId, after), row, IMAGE_PAGE, wrap);
+
+  app.get<{ Params: FlightP }>('/api/v2/organisations/:orgId/flights/:flightId/images', { schema: { ...tag, params: FlightParams } }, async (req, reply) => {
     const a = orgAccess(db, req, req.params.orgId);
-    loadFlight(a.orgId, req.params.flightId);
-    return db.all('SELECT * FROM payload_images WHERE flight_id = ? ORDER BY captured_at, created_at', req.params.flightId).map((r) => imageDto(a.orgId, r));
+    const flight = loadFlight(a.orgId, req.params.flightId);
+    return reply.type('application/json; charset=utf-8').send(imagesInParts(flight.id, (r) => JSON.stringify(imageDto(a.orgId, r))));
   });
 
   app.post<{ Params: FlightP }>(
@@ -592,6 +679,11 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         if (images.length === 0) throw badRequest('Only JPEG, PNG, WebP, GIF or TIFF images are accepted');
         // The flight deleted meanwhile (with its drone, say): none is recorded.
         if (!db.get('SELECT 1 FROM flights WHERE id = ?', flight.id)) throw conflict('The flight was deleted while its images were uploaded');
+        // Counted up to the bound – with the images recorded below, in the same turn: two uploads at once never make more.
+        const had = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM (SELECT 1 FROM payload_images WHERE flight_id = ? LIMIT ?)', flight.id, MAX_FLIGHT_IMAGES)!.n;
+        if (had + images.length > MAX_FLIGHT_IMAGES) {
+          throw conflict(`A flight holds at most ${MAX_FLIGHT_IMAGES.toLocaleString('en')} images – this one has ${had.toLocaleString('en')}, ${images.length.toLocaleString('en')} more do not fit`);
+        }
         const ids: string[] = [];
         db.tx(() => {
           const at = nowIso();
@@ -642,10 +734,14 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
 
   app.get<{ Params: FlightP }>('/api/v2/organisations/:orgId/flights/:flightId/images.csv', { schema: { ...tag, summary: 'Geotags of payload images as CSV' } }, async (req, reply) => {
     const a = orgAccess(db, req, req.params.orgId);
-    loadFlight(a.orgId, req.params.flightId);
-    const rows = db.all<any>('SELECT filename, captured_at, lat, lon, alt_msl FROM payload_images WHERE flight_id = ? ORDER BY captured_at', req.params.flightId);
-    const csv = ['filename,captured_at,latitude,longitude,altitude_msl', ...rows.map((r) => [r.filename, r.captured_at, r.lat, r.lon, r.alt_msl].map((v) => csvCell(v)).join(','))].join('\n');
-    return reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', 'attachment; filename="geotags.csv"').send(csv + '\n');
+    const flight = loadFlight(a.orgId, req.params.flightId);
+    // A line per image, in the order of the list.
+    const body = imagesInParts(flight.id, (r) => `${[r.filename, r.captured_at, r.lat, r.lon, r.alt_msl].map((v) => csvCell(v)).join(',')}\n`, {
+      before: 'filename,captured_at,latitude,longitude,altitude_msl\n',
+      after: '',
+      separator: '',
+    });
+    return reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', 'attachment; filename="geotags.csv"').send(body);
   });
 
   // --- External logbook export ------------------------------------------------------------------

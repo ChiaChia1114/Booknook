@@ -8,7 +8,7 @@ import { orgAccess, requireAuth } from '../auth/auth';
 import { parseJson } from '../db/database';
 import { audit } from '../lib/audit';
 import { encryptSecret, randomToken } from '../lib/crypto';
-import { notFound } from '../lib/errors';
+import { conflict, notFound } from '../lib/errors';
 import { checkOutboundTarget, validateOutboundUrl } from '../lib/net';
 import { nowIso, uuid } from '../lib/util';
 import { deleteInBatches } from '../db/batches';
@@ -32,6 +32,8 @@ const LogbookBody = Type.Object({
 });
 
 const tag = { tags: ['integrations'] };
+/** Webhooks an organisation keeps at most (each event of theirs is delivered to each). */
+export const MAX_ORG_WEBHOOKS = 20;
 
 export function registerIntegrationRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db, webhooks, config } = ctx;
@@ -61,7 +63,15 @@ export function registerIntegrationRoutes(app: FastifyInstance, ctx: AppContext)
     { schema: { ...tag, summary: 'Subscribe an HTTPS endpoint to events (telemetry & payload streaming, flights, alerts…)', params: OrgParams, body: WebhookBody } },
     async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId, 'integrations.manage');
+      const full = () => {
+        if (db.get<{ n: number }>('SELECT COUNT(*) AS n FROM webhooks WHERE org_id = ?', a.orgId)!.n >= MAX_ORG_WEBHOOKS) {
+          throw conflict(`An organisation keeps at most ${MAX_ORG_WEBHOOKS} webhooks – delete one it no longer needs first`);
+        }
+      };
+      full();
       await checkOutboundTarget(validateOutboundUrl(req.body.url), ctx.allowPrivateTargets);
+      // Counted again with the address checked (others may have been added meanwhile).
+      full();
       const id = uuid();
       const secret = randomToken('whsec_', 24);
       db.run(

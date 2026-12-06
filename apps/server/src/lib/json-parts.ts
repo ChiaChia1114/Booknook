@@ -143,15 +143,17 @@ export function indexPages(n: number, pageSize: number): (after: number | null) 
  * turn of its own, not one more at the end of a turn. A row made in steps (`row` gives steps – a
  * drone of a long history adding up its flights) is made a slice at a time, its slices in turns of
  * their own.
- * `before` / `after` wrap the array (an object around it).
+ * `before` / `after` wrap the array (an object around it); `separator` goes between rows (a comma:
+ * a JSON array; none for lines that end themselves – CSV).
  */
 export function rowsInParts<K>(
   owner: string,
   keys: (after: K | null) => K[],
   row: (key: K) => string | readonly string[] | null | Steps<string | readonly string[] | null>,
   pageSize: number,
-  wrap: { before: string; after: string } = { before: '[', after: ']' },
+  wrap: { before: string; after: string; separator?: string } = { before: '[', after: ']' },
 ): Readable {
+  const separator = wrap.separator ?? ',';
   async function* body(): AsyncGenerator<string> {
     yield wrap.before;
     let first = true;
@@ -208,11 +210,11 @@ export function rowsInParts<K>(
         rows++;
         if (json === null) continue;
         if (typeof json === 'string') {
-          text += (first ? '' : ',') + json;
+          text += (first ? '' : separator) + json;
           written += json.length;
         } else {
           // Its pieces as they are (each short: no long string made of them).
-          text += first ? '' : ',';
+          text += first ? '' : separator;
           if (text) yield text;
           text = '';
           for (const piece of json) {

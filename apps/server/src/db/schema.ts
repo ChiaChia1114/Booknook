@@ -899,4 +899,32 @@ CREATE TRIGGER authorizations_uncounted AFTER DELETE ON authorizations BEGIN
 END;
 CREATE INDEX authorizations_org_status_list ON authorizations(org_id, status, created_at);
 `,
+  // 30: an organisation's notifications grow with time (UTM alerts are kept two years): each way
+  // they are read has an index of its own, read from where it begins – the unresolved ones (the
+  // conditions still going on) by time, those of a category by time (a report's UTM alerts), a
+  // drone's by time (a report of one drone). A flight's images in the order they are listed (by
+  // the time they were taken): their order read from the index, no sorting. An organisation's and
+  // a drone's firmware updates by time (their lists: the latest, not all of them sorted – each
+  // request adds one, so an offline drone's grow with every request). An account's API tokens
+  // (listed by time, counted against their cap) and password reset links by the account. What
+  // earlier releases kept without bound: sessions that expired, those beyond an account's newest
+  // 100 (see auth/auth.ts), reset links used or expired – ended.
+  `
+DROP INDEX notifications_drone;
+CREATE INDEX notifications_drone ON notifications(drone_id, created_at) WHERE drone_id IS NOT NULL;
+CREATE INDEX notifications_unresolved ON notifications(org_id, created_at) WHERE resolved_at IS NULL;
+CREATE INDEX notifications_org_category ON notifications(org_id, category, created_at);
+DROP INDEX payload_images_flight;
+CREATE INDEX payload_images_flight ON payload_images(flight_id, captured_at, created_at);
+DROP INDEX firmware_updates_org;
+CREATE INDEX firmware_updates_org ON firmware_updates(org_id, created_at);
+CREATE INDEX firmware_updates_drone_time ON firmware_updates(drone_id, created_at);
+CREATE INDEX api_tokens_user ON api_tokens(user_id, created_at);
+CREATE INDEX password_resets_user ON password_resets(user_id);
+DELETE FROM password_resets WHERE used_at IS NOT NULL OR expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+DELETE FROM sessions WHERE expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+DELETE FROM sessions WHERE rowid IN (
+  SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at DESC, rowid DESC) AS n FROM sessions) WHERE n > 100
+);
+`,
 ];

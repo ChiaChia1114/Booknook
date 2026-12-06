@@ -11,7 +11,8 @@ import { decryptSecret, encryptSecret } from '../lib/crypto';
 import { badRequest } from '../lib/errors';
 import { assertPublicTarget, checkOutboundTarget, safeFetch, validateOutboundUrl } from '../lib/net';
 import { nowIso } from '../lib/util';
-import { getFlight, loadEvents, loadSampleSpreadAsync } from '../flights/flight-service';
+import { getFlight, loadEventsAsync, loadSampleSpreadAsync } from '../flights/flight-service';
+import { MAX_LOG_EVENTS } from '../flights/ingest';
 import { toCsv } from '../flights/export';
 import { logbookProvider, normaliseProviderId, type LogbookFlightRecord } from './logbook-providers';
 
@@ -107,7 +108,8 @@ export class LogbookExporter {
         batteryStartPct: flight.batteryStartPct,
         batteryEndPct: flight.batteryEndPct,
       },
-      events: loadEvents(this.db, flightId),
+      // The first MAX_LOG_EVENTS (as many as a flight stores now – one recorded by an earlier release may have more), read a page at a time.
+      events: await loadEventsAsync(this.db, flightId, MAX_LOG_EVENTS),
       trackCsv: toCsv(samples),
     };
     const request = logbookProvider(cfg.provider).buildRequest(record, apiKey);

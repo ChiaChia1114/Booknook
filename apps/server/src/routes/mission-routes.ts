@@ -56,6 +56,16 @@ const UploadBody = Type.Object({
     }),
   ),
 });
+/** Most scheduled operations one answer lists (`limit`) … */
+export const MAX_LISTED_SCHEDULES = 10_000;
+/** … and how many unless it says otherwise. */
+const SCHEDULES_LISTED = 1000;
+const ScheduleListQuery = Type.Object({
+  from: Type.Optional(Type.String({ description: 'Start of the period (ISO 8601; default: 7 days ago)' })),
+  to: Type.Optional(Type.String({ description: 'End of the period (ISO 8601; default: in 90 days)' })),
+  droneId: Type.Optional(Type.String({ maxLength: 64, description: "Only the drone's operations" })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_LISTED_SCHEDULES, description: `Operations listed, the earliest first (default ${SCHEDULES_LISTED.toLocaleString('en')})` })),
+});
 const ScheduleBody = Type.Object({
   missionId: Type.String({ format: 'uuid' }),
   droneId: Type.String({ format: 'uuid' }),
@@ -466,16 +476,56 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
   const SCHED_SELECT = `SELECT s.*, COALESCE(m.name, s.mission_name) AS mission_name, d.name AS drone_name, u.name AS pilot_name FROM schedules s
     LEFT JOIN missions m ON m.id = s.mission_id JOIN drones d ON d.id = s.drone_id LEFT JOIN users u ON u.id = s.pilot_id`;
 
-  app.get<{ Params: Static<typeof OrgParams>; Querystring: { from?: string; to?: string; droneId?: string } }>(
+  app.get<{ Params: Static<typeof OrgParams>; Querystring: Static<typeof ScheduleListQuery> }>(
     '/api/v2/organisations/:orgId/schedules',
-    { schema: { tags: ['schedules'], summary: 'Planned (future) operations', params: OrgParams } },
-    async (req) => {
+    {
+      schema: {
+        tags: ['schedules'],
+        summary: `Planned operations of a period (from 7 days ago to 90 days ahead unless \`from\` / \`to\` say otherwise), the earliest first – at most \`limit\` (${SCHEDULES_LISTED.toLocaleString('en')} unless it says otherwise)`,
+        params: OrgParams,
+        querystring: ScheduleListQuery,
+      },
+    },
+    async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId);
       const range = resolveRange(req.query.from ?? new Date(Date.now() - 7 * 86_400_000).toISOString(), req.query.to ?? new Date(Date.now() + 90 * 86_400_000).toISOString());
+      const from = range.from.toISOString();
+      const to = range.to.toISOString();
       const droneId = req.query.droneId || null;
-      return db
-        .all(`${SCHED_SELECT} WHERE s.org_id = ? AND s.planned_at BETWEEN ? AND ? AND (? IS NULL OR s.drone_id = ?) ORDER BY s.planned_at`, a.orgId, range.from.toISOString(), range.to.toISOString(), droneId, droneId)
-        .map(scheduleDto);
+      const limit = req.query.limit ?? SCHEDULES_LISTED;
+      // The order first – the ids, from the index of the organisation's (or the drone's) operations
+      // by time, from where the period begins – then each operation by itself, written as it goes
+      // (see json-parts.ts): an organisation flying many operations a day never holds the server
+      // with its list.
+      const ids = (
+        droneId === null
+          ? db.all<{ id: string }>(
+              'SELECT s.id FROM schedules s INDEXED BY schedules_org WHERE s.org_id = ? AND s.planned_at BETWEEN ? AND ? ORDER BY s.planned_at, s.rowid LIMIT ?',
+              a.orgId,
+              from,
+              to,
+              limit,
+            )
+          : db.all<{ id: string }>(
+              'SELECT s.id FROM schedules s INDEXED BY schedules_drone WHERE s.drone_id = ? AND s.planned_at BETWEEN ? AND ? AND s.org_id = ? ORDER BY s.planned_at, s.rowid LIMIT ?',
+              droneId,
+              from,
+              to,
+              a.orgId,
+              limit,
+            )
+      ).map((r) => r.id);
+      // Each read as it is then – left out if deleted or moved out of the period meanwhile.
+      const body = rowsInParts(
+        ownerOfWork(),
+        indexPages(ids.length, 100),
+        (i) => {
+          const r = db.get(`${SCHED_SELECT} WHERE s.id = ? AND s.org_id = ? AND s.planned_at BETWEEN ? AND ?`, ids[i]!, a.orgId, from, to);
+          return r ? JSON.stringify(scheduleDto(r)) : null;
+        },
+        100,
+      );
+      return reply.type('application/json; charset=utf-8').send(body);
     },
   );
 

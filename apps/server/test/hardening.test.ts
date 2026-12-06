@@ -476,8 +476,8 @@ describe('airspace from GeoJSON', () => {
     expect(body.warnings).toEqual([
       'Level: ceiling FL100 is a flight level – taken as 3048 m',
       'Odd: floor "low" is not a height – 0 m is used',
-      'Local time: activeFrom "12/24/2026" is not an ISO 8601 date (a time needs its time zone) – ignored',
-      'Local time: activeTo "2026-12-25T10:00:00" is not an ISO 8601 date (a time needs its time zone) – ignored',
+      'Local time: activeFrom "12/24/2026" is not an ISO 8601 date, or a date and time (to the second) with its time zone – ignored',
+      'Local time: activeTo "2026-12-25T10:00:00" is not an ISO 8601 date, or a date and time (to the second) with its time zone – ignored',
     ]);
     const zones = (await api(s.app, u)('GET', `/api/v2/organisations/${u.orgId}/airspace/zones`)).json() as { name: string; floorM: number; ceilingM: number; activeFrom: string | null }[];
     const z = (name: string) => zones.find((x) => x.name === name)!;
@@ -529,6 +529,8 @@ describe('airspace from GeoJSON', () => {
           point('Underground', { radiusM: 100, floor: -5000, ceiling: -100 }, 3),
           point('Sky high', { radiusM: 100, ceiling: 1e9 }, 4),
           point('No such day', { radiusM: 100, activeFrom: '2026-02-30', activeTo: '2026-03-02T25:00:00Z' }, 5),
+          point('Far zone', { radiusM: 100, activeFrom: '2026-03-01T10:00:00+15:00', activeTo: '9999-12-31T23:00:00-14:00' }, 7),
+          point('No seconds', { radiusM: 100, activeTo: '2026-03-01T10:00Z' }, 8),
           point({ a: 1 }, { radiusM: 100 }, 6),
           { type: 'Feature', properties: { name: 'Road', bufferM: '100 m' }, geometry: { type: 'LineString', coordinates: [pt(60_000), pt(60_500)] } },
           { type: 'Feature', properties: { name: 'Vague road', bufferM: 'wide' }, geometry: { type: 'LineString', coordinates: [pt(62_000), pt(62_500)] } },
@@ -541,17 +543,29 @@ describe('airspace from GeoJSON', () => {
     expect(body.warnings).toEqual([
       'Odd type: type "weird" is not known – restricted is used',
       'Sky high: ceiling 1000000000 m is above 20000 m – 20000 m is used',
-      'No such day: activeFrom "2026-02-30" is not an ISO 8601 date (a time needs its time zone) – ignored',
-      'No such day: activeTo "2026-03-02T25:00:00Z" is not an ISO 8601 date (a time needs its time zone) – ignored',
-      'Zone 7: name is not a text – ignored',
+      'No such day: activeFrom "2026-02-30" is not a day and time that exists – ignored',
+      'No such day: activeTo "2026-03-02T25:00:00Z" is not a day and time that exists – ignored',
+      'Far zone: activeFrom "2026-03-01T10:00:00+15:00" has a time zone beyond ±14:59 – ignored',
+      'Far zone: activeTo "9999-12-31T23:00:00-14:00" is beyond the years 0000–9999 (UTC) – ignored',
+      'No seconds: activeTo "2026-03-01T10:00Z" is not an ISO 8601 date, or a date and time (to the second) with its time zone – ignored',
+      'Zone 9: name is not a text – ignored',
     ]);
-    const zones = (await api(s.app, u)('GET', `/api/v2/organisations/${u.orgId}/airspace/zones`)).json() as { name: string; type: string; ceilingM: number; geometry: { radiusM?: number; bufferM?: number } }[];
+    const zones = (await api(s.app, u)('GET', `/api/v2/organisations/${u.orgId}/airspace/zones`)).json() as {
+      name: string;
+      type: string;
+      ceilingM: number;
+      activeFrom: string | null;
+      activeTo: string | null;
+      geometry: { radiusM?: number; bufferM?: number };
+    }[];
     const z = (name: string) => zones.find((x) => x.name === name)!;
     expect(z('Feet radius')).toMatchObject({ type: 'prohibited', geometry: { radiusM: 91.4 } });
     expect(z('Km radius')).toMatchObject({ type: 'controlled', geometry: { radiusM: 1000 } });
     expect(z('Road').geometry.bufferM).toBe(100);
     expect(z('Sky high').ceilingM).toBe(20000);
-    expect(z('Zone 7')).toBeTruthy();
+    // The times that are none are left out (the zone is kept, without them).
+    for (const name of ['No such day', 'Far zone', 'No seconds']) expect(z(name), name).toMatchObject({ activeFrom: null, activeTo: null });
+    expect(z('Zone 9')).toBeTruthy();
   });
 
   it('reads nautical miles and offsets of hours, and skips rings and heights that cover nothing', async () => {
@@ -566,7 +580,7 @@ describe('airspace from GeoJSON', () => {
       geojson: {
         type: 'FeatureCollection',
         features: [
-          { type: 'Feature', properties: { name: 'Sea area', radius: '5 NM', activeFrom: '2026-06-01T08:00:00+08', activeTo: '2026-06-01T18:00+0800' }, geometry: { type: 'Point', coordinates: lonLat(at(80_000)) } },
+          { type: 'Feature', properties: { name: 'Sea area', radius: '5 NM', activeFrom: '2026-06-01T08:00:00+08', activeTo: '2026-06-01T18:00:00+0800' }, geometry: { type: 'Point', coordinates: lonLat(at(80_000)) } },
           { type: 'Feature', properties: { name: 'Sliver', type: 'restricted' }, geometry: { type: 'Polygon', coordinates: [[lonLat(a), lonLat(b), lonLat(a)]] } },
           { type: 'Feature', properties: { name: 'Flat', type: 'restricted' }, geometry: { type: 'Polygon', coordinates: [[lonLat(a), lonLat(b), lonLat(c), lonLat(a)]] } },
           { type: 'Feature', properties: { name: 'Cellar', radiusM: 100, ceiling: -10 }, geometry: { type: 'Point', coordinates: lonLat(at(95_000)) } },
@@ -609,7 +623,7 @@ describe('airspace from GeoJSON', () => {
     const body = res.json() as { imported: number; skipped: string[]; warnings: string[] };
     expect(body.imported).toBe(2);
     expect(body.skipped).toEqual(['Backwards: active from 2026-06-02T10:00:00.000Z is not before active to 2026-06-01T10:00:00.000Z']);
-    expect(body.warnings).toEqual(['Upside down: floor 120 m is above the ceiling 60 m – the zone covers 60–120 m', 'Vague: activeFrom "next tuesday" is not an ISO 8601 date (a time needs its time zone) – ignored']);
+    expect(body.warnings).toEqual(['Upside down: floor 120 m is above the ceiling 60 m – the zone covers 60–120 m', 'Vague: activeFrom "next tuesday" is not an ISO 8601 date, or a date and time (to the second) with its time zone – ignored']);
     const zones = (await api(s.app, u)('GET', `/api/v2/organisations/${u.orgId}/airspace/zones`)).json() as { id: string; name: string; floorM: number; ceilingM: number }[];
     expect(zones.find((z) => z.name === 'Upside down')).toMatchObject({ floorM: 60, ceilingM: 120 });
     // Created or edited by hand: the window must start before it ends.

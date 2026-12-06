@@ -34,10 +34,11 @@ export function isoOrNull(v: unknown): string | null {
 }
 
 /**
- * ISO 8601 as it is taken: a date (UTC), or a date and time with its time zone (Z, or an offset of
- * hours – +08 – or of hours and minutes) – never the server's local time.
+ * ISO 8601 as it is taken: a date (UTC), or a date and time – to the second, as JSON Schema's
+ * `date-time` takes it in a request's body – with its time zone (Z, or an offset of hours – +08 – or
+ * of hours and minutes) – never the server's local time.
  */
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}(?::?\d{2})?))?$/i;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}(?::?\d{2})?))?$/i;
 
 /**
  * The instants a time is taken as: of the years 0000 to 9999 in UTC – as `toISOString()` writes those
@@ -50,16 +51,32 @@ export const LAST_INSTANT_MS = Date.parse('9999-12-31T23:59:59.999Z');
  * The instant an ISO 8601 text gives (see ISO_TIME), as `toISOString()` writes it – null for any
  * other text, for a day or a time that does not exist (30 February is not rolled over to 2 March, nor
  * 24:00 to the next day), and for an instant beyond the years 0000–9999 in UTC
- * ('9999-12-31T23:00-14:00' is in the year 10000).
+ * ('9999-12-31T23:00:00-14:00' is in the year 10000).
  */
 export function isoInstant(v: unknown): string | null {
   const t = instantMs(v);
   return typeof t === 'number' ? new Date(t).toISOString() : null;
 }
 
-/** `isoInstant`'s instant in milliseconds – 'outside' for an existing day and time beyond the years it takes. */
-function instantMs(v: unknown): number | 'outside' | null {
-  if (typeof v !== 'string' || !ISO_TIME.test(v.trim())) return null;
+/** Why a text is no instant `isoInstant` takes (as it follows the text in a message) – null if it is one. */
+export function instantProblem(v: unknown): string | null {
+  const t = instantMs(v);
+  if (typeof t === 'number') return null;
+  return {
+    format: 'is not an ISO 8601 date, or a date and time (to the second) with its time zone',
+    zone: 'has a time zone beyond ±14:59',
+    day: 'is not a day and time that exists',
+    outside: 'is beyond the years 0000–9999 (UTC)',
+  }[t];
+}
+
+/**
+ * `isoInstant`'s instant in milliseconds – else why there is none: no ISO 8601 as it is taken
+ * ('format'), a time zone beyond ±14:59 ('zone'), a day or a time that does not exist ('day'), an
+ * existing day and time beyond the years it takes ('outside').
+ */
+function instantMs(v: unknown): number | 'format' | 'zone' | 'day' | 'outside' {
+  if (typeof v !== 'string' || !ISO_TIME.test(v.trim())) return 'format';
   // The offset written as ±hh:mm, the form every reader takes.
   const text = v
     .trim()
@@ -67,16 +84,16 @@ function instantMs(v: unknown): number | 'outside' | null {
     .replace(' ', 'T')
     .replace(/(T[\d:.]+)([+-])(\d{2}):?(\d{2})?$/, (_m, time: string, sign: string, h: string, min?: string) => `${time}${sign}${h}:${min ?? '00'}`);
   const offset = /[+-](\d{2}):(\d{2})$/.exec(text);
-  if (offset && (Number(offset[1]) > 14 || Number(offset[2]) > 59)) return null;
+  if (offset && (Number(offset[1]) > 14 || Number(offset[2]) > 59)) return 'zone';
   const t = Date.parse(text);
-  if (!Number.isFinite(t)) return null;
+  if (!Number.isFinite(t)) return 'day';
   const [y, mo, d] = text.slice(0, 10).split('-').map(Number);
   // (Set as they are: a year below 100 is not taken as one of the 1900s.)
   const day = new Date(0);
   day.setUTCFullYear(y!, mo! - 1, d!);
-  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo! - 1 || day.getUTCDate() !== d) return null;
-  const time = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(text);
-  if (time && (Number(time[1]) > 23 || Number(time[2]) > 59 || Number(time[3] ?? 0) > 59)) return null;
+  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo! - 1 || day.getUTCDate() !== d) return 'day';
+  const time = /T(\d{2}):(\d{2}):(\d{2})/.exec(text);
+  if (time && (Number(time[1]) > 23 || Number(time[2]) > 59 || Number(time[3]) > 59)) return 'day';
   return t < FIRST_INSTANT_MS || t > LAST_INSTANT_MS ? 'outside' : t;
 }
 
@@ -127,10 +144,10 @@ export function parseDate(v: unknown, field: string, outOfYears = `${field} must
   if (typeof v !== 'string' || !v) throw badRequest(`${field} is required`);
   const t = instantMs(v);
   if (t === 'outside') throw badRequest(outOfYears);
-  if (t === null) {
+  if (typeof t !== 'number') {
     const year = /^\s*([+-]\d{6})-/.exec(v);
     if (year && (Number(year[1]) < 0 || Number(year[1]) > 9999)) throw badRequest(outOfYears);
-    throw badRequest(`${field} must be an ISO 8601 date, or a date and time with its time zone – one that exists`);
+    throw badRequest(`${field} must be an ISO 8601 date, or a date and time (to the second) with its time zone – one that exists`);
   }
   return new Date(t);
 }

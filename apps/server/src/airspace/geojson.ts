@@ -10,7 +10,7 @@
 import type { ZoneGeometry, ZoneType } from '@athena-sky/shared';
 import { ZONE_TYPES, cleanName } from '@athena-sky/shared';
 import { badRequest } from '../lib/errors';
-import { isoInstant } from '../lib/util';
+import { instantProblem, isoInstant } from '../lib/util';
 import { parseZoneGeometry } from './geometry';
 
 export interface ParsedZoneFeature {
@@ -209,7 +209,7 @@ export function parseZoneFeatures(input: unknown, defaultType: ZoneType, maxFeat
     for (const key of ['activeFrom', 'activeTo'] as const) {
       const raw = props[key];
       window[key] = isoInstant(raw);
-      if (raw != null && raw !== '' && window[key] === null) notes.push(`${key} "${String(raw).slice(0, 40)}" is not an ISO 8601 date (a time needs its time zone) – ignored`);
+      if (raw != null && raw !== '' && window[key] === null) notes.push(`${key} "${String(raw).slice(0, 40)}" ${instantProblem(raw)} – ignored`);
     }
     if (window.activeFrom && window.activeTo && Date.parse(window.activeFrom) >= Date.parse(window.activeTo)) {
       skipped.push(`${name}: active from ${window.activeFrom} is not before active to ${window.activeTo}`);

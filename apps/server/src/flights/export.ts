@@ -33,7 +33,10 @@ export interface ExportParts {
   head: string;
   item: (s: FlightSampleDto) => string;
   sep: string;
+  /** After the samples: with the events given (`exportParts`), written whole. */
   tail: string;
+  /** For a format with events (JSON), what goes before and after them, in place of `tail` – the events streamed between (comma-separated JSON). */
+  events?: { head: string; tail: string };
 }
 
 export type ExportFormat = 'csv' | 'kml' | 'gpx' | 'json';
@@ -104,6 +107,7 @@ export function exportParts(format: ExportFormat, flight: FlightDto | null, even
         item: (s) => JSON.stringify(s),
         sep: ',',
         tail: `],"events":${JSON.stringify(events)}}`,
+        events: { head: '],"events":[', tail: ']}' },
       };
   }
 }

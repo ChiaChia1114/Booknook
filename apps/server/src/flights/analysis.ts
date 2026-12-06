@@ -16,9 +16,40 @@ export const MAX_ANALYSIS_SAMPLES = 20_000;
 
 export interface AnalysisInput {
   samples: FlightSampleDto[];
-  events: FlightEventDto[];
+  /** The flight's events in order of time – or what the analysis takes of them (`EventSummary`, made a page of them at a time). */
+  events: FlightEventDto[] | EventSummary;
   /** Metrics of previous analysed flights of the same drone (most recent first). */
   history: Record<string, number>[];
+}
+
+/** What the analysis takes of a flight's events: how many link losses, errors and failsafes, and the messages of the first three errors and failsafes. */
+export interface EventSummary {
+  linkLosses: number;
+  critical: number;
+  criticalMessages: string[];
+  failsafes: number;
+  failsafeMessages: string[];
+}
+
+export const emptyEventSummary = (): EventSummary => ({ linkLosses: 0, critical: 0, criticalMessages: [], failsafes: 0, failsafeMessages: [] });
+
+/** Adds an event (the next in order of time) to `s`. */
+export function addEvent(s: EventSummary, e: Pick<FlightEventDto, 'level' | 'code' | 'message'>): void {
+  if (e.code === 'link_lost') s.linkLosses++;
+  if (e.level === 'critical' || e.level === 'error') {
+    s.critical++;
+    if (s.criticalMessages.length < 3) s.criticalMessages.push(e.message);
+  }
+  if (/failsafe/i.test(e.message) || e.code === 'failsafe') {
+    s.failsafes++;
+    if (s.failsafeMessages.length < 3) s.failsafeMessages.push(e.message);
+  }
+}
+
+export function summarizeEvents(events: Iterable<Pick<FlightEventDto, 'level' | 'code' | 'message'>>): EventSummary {
+  const s = emptyEventSummary();
+  for (const e of events) addEvent(s, e);
+  return s;
 }
 
 export interface AnalysisResult {
@@ -162,14 +193,12 @@ export function analyzeFlight(input: AnalysisInput): AnalysisResult {
   }
 
   // --- Events ------------------------------------------------------------------------------
-  const linkLoss = input.events.filter((e) => e.code === 'link_lost').length;
-  metrics.linkLosses = linkLoss;
-  if (linkLoss > 0) add('warning', 'link_loss', 'Telemetry link interruptions', `${linkLoss} link interruption(s) recorded.`, linkLoss);
-  const critical = input.events.filter((e) => e.level === 'critical' || e.level === 'error');
-  metrics.criticalEvents = critical.length;
-  if (critical.length > 0) add('warning', 'autopilot_errors', 'Autopilot errors reported', critical.slice(0, 3).map((e) => e.message).join(' · '), critical.length);
-  const failsafes = input.events.filter((e) => /failsafe/i.test(e.message) || e.code === 'failsafe');
-  if (failsafes.length > 0) add('warning', 'failsafe', 'Failsafe triggered', failsafes.map((e) => e.message).slice(0, 3).join(' · '), failsafes.length);
+  const ev = Array.isArray(input.events) ? summarizeEvents(input.events) : input.events;
+  metrics.linkLosses = ev.linkLosses;
+  if (ev.linkLosses > 0) add('warning', 'link_loss', 'Telemetry link interruptions', `${ev.linkLosses} link interruption(s) recorded.`, ev.linkLosses);
+  metrics.criticalEvents = ev.critical;
+  if (ev.critical > 0) add('warning', 'autopilot_errors', 'Autopilot errors reported', ev.criticalMessages.join(' · '), ev.critical);
+  if (ev.failsafes > 0) add('warning', 'failsafe', 'Failsafe triggered', ev.failsafeMessages.join(' · '), ev.failsafes);
 
   // --- Anomaly detection against the drone's own history ----------------------------------
   for (const { key, label, minSigma, minDelta } of BASELINE_METRICS) {

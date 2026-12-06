@@ -1136,6 +1136,64 @@ test.describe('Athena-sky end-to-end', () => {
     await expect(page.getByRole('alert').filter({ hasText: 'More requests could not be loaded' })).toHaveCount(0);
   });
 
+  // Without the check for browser errors: the failures answered below are logged by the browser.
+  test('F6.3 the Missions page lists the first 200 scheduled operations, more on request – kept when more fail to load', async ({ page }) => {
+    await login(page);
+    // More than 200 operations in the period; a longer part of the list can be slow or fail.
+    let failMore = true;
+    let slowMore = false;
+    const at = Date.now();
+    const listed = /\/schedules\?limit=\d+$/;
+    await page.route(listed, async (route) => {
+      const limit = Number(new URL(route.request().url()).searchParams.get('limit'));
+      if (limit > 201) {
+        if (slowMore) await new Promise((r) => setTimeout(r, 1500));
+        if (failMore) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'unavailable', message: 'List unavailable' }) });
+      }
+      const rows = Array.from({ length: Math.min(limit, 250) }, (_, i) => ({
+        id: `s-${i}`,
+        missionId: null,
+        missionName: `Survey ${i}`,
+        droneId: 'd',
+        droneName: 'Drone',
+        pilotId: null,
+        pilotName: null,
+        plannedAt: new Date(at + i * 60_000).toISOString(),
+        status: 'completed',
+        flightId: null,
+        createdAt: new Date(at).toISOString(),
+      }));
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+    });
+    await page.goto('/missions');
+    const card = page.locator('section.card').filter({ has: page.getByRole('heading', { name: 'Upcoming operations', exact: true }) });
+    const partial = page.getByTestId('schedules-partial');
+    const rows = card.locator('tbody tr');
+    // The first 200, the earliest first, and a notice.
+    await expect(partial).toContainText('Showing the first 200 operations from a week ago – later ones are not listed here.');
+    await expect(rows).toHaveCount(200);
+    await expect(rows.first()).toContainText('Survey 0');
+    await expect(rows.last()).toContainText('Survey 199');
+    // 200 more, slow and then failing: meanwhile and afterwards the 200 stay, with the notice – and the error.
+    slowMore = true;
+    await partial.getByRole('button', { name: 'Show 200 more' }).click();
+    await expect(partial.getByRole('button')).toHaveText('Loading…');
+    await expect(rows).toHaveCount(200);
+    await expect(page.getByRole('alert').filter({ hasText: 'More operations could not be loaded: List unavailable' })).toBeVisible();
+    await expect(rows).toHaveCount(200);
+    await expect(partial.getByRole('button', { name: 'Show 200 more' })).toBeEnabled();
+    await expect(card.getByText('No operations scheduled.')).toHaveCount(0);
+    // Trying again works: all 250, no notice, no error.
+    failMore = false;
+    slowMore = false;
+    await partial.getByRole('button', { name: 'Show 200 more' }).click();
+    await expect(rows).toHaveCount(250);
+    await expect(rows.last()).toContainText('Survey 249');
+    await expect(partial).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: 'More operations could not be loaded' })).toHaveCount(0);
+    await page.unroute(listed);
+  });
+
   test('F8b a mission through a restricted area is not uploaded unless the owner overrides the airspace check', async ({ page, consoleErrors }) => {
     await login(page);
     const csrf = (await page.context().cookies()).find((c) => c.name === 'athena_csrf')!.value;
@@ -2749,7 +2807,7 @@ test.describe('Athena-sky end-to-end', () => {
       },
       ['Packages', 'Remote updates'],
     );
-    await late(/\/schedules$/, () => page.goto('/missions'), ['Upcoming operations']);
+    await late(/\/schedules(\?|$)/, () => page.goto('/missions'), ['Upcoming operations']);
     await late(/\/airspace\/(zones|authorizations|providers)(\?|$)/, () => page.goto('/airspace'), ['Flight authorisations', 'Airspace zones & ground hazards', 'Airspace data sources']);
     await late(/\/flights\/[^/]+\/(events|files|payload|images)$/, () => page.goto(`/flights/${flight.id}`), ['Events', 'Original log files', 'Payload data & images']);
     // An empty audit trail says so.
