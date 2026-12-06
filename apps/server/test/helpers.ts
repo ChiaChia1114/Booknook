@@ -26,8 +26,16 @@ export interface TestServer {
 /** The indexes migration 26 creates – dropped to make a database as it was before it. */
 const MIGRATION_26_INDEXES = [...(MIGRATIONS[25] as string).matchAll(/CREATE INDEX (\w+)/g)].map((m) => m[1]!);
 
-/** Makes the database as it was before migration 28: without the R*Tree of public reservations, its triggers and the boxes. */
+/** Makes the database as it was before migration 29: without the counts of the lists, their triggers and the index of the authorisations of a status. */
+export function undoMigration29(db: Db): void {
+  for (const trigger of ['audit_log_counted', 'audit_log_uncounted', 'authorizations_counted', 'authorizations_recounted', 'authorizations_uncounted']) db.run(`DROP TRIGGER ${trigger}`);
+  db.run('DROP TABLE list_counts');
+  db.run('DROP INDEX authorizations_org_status_list');
+}
+
+/** Makes the database as it was before migration 28 (and those after it): without the R*Tree of public reservations, its triggers and the boxes. */
 export function undoMigration28(db: Db): void {
+  undoMigration29(db);
   for (const trigger of ['authorizations_public_added', 'authorizations_public_changed', 'authorizations_public_removed', 'organisations_public_name']) db.run(`DROP TRIGGER ${trigger}`);
   db.run('DROP TABLE public_reservations');
   db.run('DROP TABLE change_counters');
@@ -71,7 +79,8 @@ export async function startServer(opts: BuildOptions & { config?: Partial<Config
   };
 }
 
-const threadCpuMs = (): number => {
+/** The CPU time of this thread so far (ms; of the process where Node cannot tell). */
+export const threadCpuMs = (): number => {
   const p = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
   const u = p.threadCpuUsage ? p.threadCpuUsage() : process.cpuUsage();
   return (u.user + u.system) / 1000;

@@ -16,6 +16,7 @@ import { authBox } from '../airspace/auth-box';
 import { MAP_MAX_POINTS, MAP_MAX_RESERVATIONS, PublicMap, parseMapArea } from '../airspace/public-map';
 import { zoneDefaults } from '../airspace/geojson';
 import { runSliced } from '../lib/slice';
+import { afterWhere, skipSteps, type IndexedList } from '../lib/keyset';
 import { decisions, ownerOfWork } from '../lib/turns';
 import { indexPages, partsBody, rowsInParts } from '../lib/json-parts';
 import type { GeoJsonFeedProvider } from '../airspace/providers';
@@ -341,15 +342,50 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       const a = orgAccess(db, req, req.params.orgId);
       const status = req.query.status || null;
       const active = req.query.active ? 1 : 0;
+      const limit = req.query.limit ?? 500;
+      const offset = req.query.offset ?? 0;
+      const now = nowIso();
       const where = "a.org_id = ? AND (? IS NULL OR a.status = ?) AND (? = 0 OR (a.status IN ('pending', 'approved') AND a.end_at > ?))";
-      const args = [a.orgId, status, status, active, nowIso()];
-      const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM authorizations a WHERE ${where}`, ...args)!.n;
-      reply.header('x-total-count', String(total));
+      const args = [a.orgId, status, status, active, now];
       // The order first (ids only), then each request by itself – written as it goes (see
       // json-parts.ts): many requests with long corridors and many conflicts never hold the server.
+      let total: number;
+      let ids: string[];
+      if (active) {
+        // Those pending or approved whose window has not ended – no more than an organisation can have
+        // (MAX_ORG_OPEN_AUTHORIZATIONS) – found by their end, however many ended before.
+        const statuses = ['pending', 'approved'].filter((s) => status === null || s === status);
+        const open = statuses.length === 0
+          ? []
+          : db.all<{ id: string; created_at: string; rid: number }>(
+              `SELECT a.id, a.created_at, a.rowid AS rid FROM authorizations a INDEXED BY authorizations_org_open
+                WHERE a.org_id = ? AND a.status IN (${statuses.map(() => '?').join(', ')}) AND a.end_at > ?`,
+              a.orgId,
+              ...statuses,
+              now,
+            );
+        open.sort((x, y) => (x.created_at > y.created_at ? -1 : x.created_at < y.created_at ? 1 : y.rid - x.rid));
+        total = open.length;
+        ids = open.slice(offset, offset + limit).map((r) => r.id);
+      } else {
+        // How many: kept by triggers (migration 29), not counted. A deep page found a step at a time in
+        // the index of the list (of one status: in that of the status – see keyset.ts).
+        total = db.get<{ n: number }>(
+          status === null ? "SELECT COALESCE(SUM(n), 0) AS n FROM list_counts WHERE org_id = ? AND list >= 'auth:' AND list < 'auth;'" : 'SELECT COALESCE(SUM(n), 0) AS n FROM list_counts WHERE org_id = ? AND list = ?',
+          a.orgId,
+          ...(status === null ? [] : [`auth:${status}`]),
+        )!.n;
+        const list: IndexedList =
+          status === null
+            ? { from: 'authorizations a INDEXED BY authorizations_org', col: 'a.created_at', rowid: 'a.rowid', where: 'a.org_id = ?', args: [a.orgId] }
+            : { from: 'authorizations a INDEXED BY authorizations_org_status_list', col: 'a.created_at', rowid: 'a.rowid', where: 'a.org_id = ? AND a.status = ?', args: [a.orgId, status] };
+        const after = offset === 0 ? null : await runSliced(skipSteps(db, list, offset));
+        const from = afterWhere(list, after ?? null);
+        ids = after === undefined ? [] : db.all<{ id: string }>(`SELECT a.id FROM ${list.from} WHERE ${list.where}${from.sql} ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?`, ...list.args, ...from.args, limit).map((r) => r.id);
+      }
+      reply.header('x-total-count', String(total));
       // Each read as it is then, if still one the list is for (one decided or cancelled meanwhile – no
       // longer of the status asked for – left out).
-      const ids = db.all<{ id: string }>(`SELECT a.id FROM authorizations a INDEXED BY authorizations_org_list WHERE ${where} ORDER BY a.created_at DESC, a.rowid DESC LIMIT ? OFFSET ?`, ...args, req.query.limit ?? 500, req.query.offset ?? 0).map((r) => r.id);
       const owner = ownerOfWork();
       const body = rowsInParts(
         owner,

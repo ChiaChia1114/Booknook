@@ -866,4 +866,37 @@ CREATE TRIGGER organisations_public_name AFTER UPDATE OF name ON organisations B
 END;
 `);
   },
+  // 29: the audit trail and an organisation's authorisations listed a page at a time, however long
+  // they are: how many there are is kept by triggers (`list_counts`: an organisation's audit entries,
+  // and its authorisations of each status), not counted at each request; a deep page is found a step
+  // at a time (see lib/keyset.ts). An organisation's authorisations of a status in the order they
+  // were made – those made at the same time by their rowid, as the list orders them (no sorting): a
+  // list of one status passes over only those.
+  `
+CREATE TABLE list_counts (
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  list TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  PRIMARY KEY (org_id, list)
+) WITHOUT ROWID;
+INSERT INTO list_counts (org_id, list, n) SELECT org_id, 'audit', COUNT(*) FROM audit_log GROUP BY org_id;
+INSERT INTO list_counts (org_id, list, n) SELECT org_id, 'auth:' || status, COUNT(*) FROM authorizations GROUP BY org_id, status;
+CREATE TRIGGER audit_log_counted AFTER INSERT ON audit_log BEGIN
+  INSERT INTO list_counts (org_id, list, n) VALUES (NEW.org_id, 'audit', 1) ON CONFLICT (org_id, list) DO UPDATE SET n = n + 1;
+END;
+CREATE TRIGGER audit_log_uncounted AFTER DELETE ON audit_log BEGIN
+  UPDATE list_counts SET n = n - 1 WHERE org_id = OLD.org_id AND list = 'audit';
+END;
+CREATE TRIGGER authorizations_counted AFTER INSERT ON authorizations BEGIN
+  INSERT INTO list_counts (org_id, list, n) VALUES (NEW.org_id, 'auth:' || NEW.status, 1) ON CONFLICT (org_id, list) DO UPDATE SET n = n + 1;
+END;
+CREATE TRIGGER authorizations_recounted AFTER UPDATE OF org_id, status ON authorizations WHEN OLD.org_id IS NOT NEW.org_id OR OLD.status IS NOT NEW.status BEGIN
+  UPDATE list_counts SET n = n - 1 WHERE org_id = OLD.org_id AND list = 'auth:' || OLD.status;
+  INSERT INTO list_counts (org_id, list, n) VALUES (NEW.org_id, 'auth:' || NEW.status, 1) ON CONFLICT (org_id, list) DO UPDATE SET n = n + 1;
+END;
+CREATE TRIGGER authorizations_uncounted AFTER DELETE ON authorizations BEGIN
+  UPDATE list_counts SET n = n - 1 WHERE org_id = OLD.org_id AND list = 'auth:' || OLD.status;
+END;
+CREATE INDEX authorizations_org_status_list ON authorizations(org_id, status, created_at);
+`,
 ];

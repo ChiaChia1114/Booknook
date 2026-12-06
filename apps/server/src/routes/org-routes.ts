@@ -11,6 +11,8 @@ import { randomToken, sha256Hex } from '../lib/crypto';
 import { HttpError, badRequest, conflict, forbidden, notFound } from '../lib/errors';
 import { deleteFlightsInBatches, dronesInFlight, storedFilesOf } from '../flights/cleanup';
 import { deleteInBatches } from '../db/batches';
+import { afterWhere, skipSteps, type IndexedList } from '../lib/keyset';
+import { runSliced } from '../lib/slice';
 import { nowIso, uuid } from '../lib/util';
 import { createOrganisation, getOrganisation, getOrgSettings } from '../orgs/org-service';
 
@@ -402,26 +404,33 @@ export function registerOrgRoutes(app: FastifyInstance, ctx: AppContext): void {
       const a = orgAccess(db, req, req.params.orgId, 'audit.view');
       const limit = req.query.limit ?? 100;
       const offset = req.query.offset ?? 0;
-      const total = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM audit_log WHERE org_id = ?', a.orgId)!.n;
-      const items = db
-        .all<any>(
-          `SELECT l.*, u.name AS user_name FROM audit_log l LEFT JOIN users u ON u.id = l.user_id
-            WHERE l.org_id = ? ORDER BY l.created_at DESC LIMIT ? OFFSET ?`,
-          a.orgId,
-          limit,
-          offset,
-        )
-        .map(
-          (r): AuditEntryDto => ({
-            id: r.id,
-            userId: r.user_id,
-            userName: r.user_name,
-            action: r.action,
-            target: r.target,
-            details: parseJson(r.details, {}),
-            createdAt: r.created_at,
-          }),
-        );
+      // How many: kept by triggers (migration 29), not counted. The most recent first – those of the
+      // same time the last written first; a deep page found a step at a time (see keyset.ts).
+      const total = db.get<{ n: number }>("SELECT n FROM list_counts WHERE org_id = ? AND list = 'audit'", a.orgId)?.n ?? 0;
+      const list: IndexedList = { from: 'audit_log l INDEXED BY audit_org', col: 'l.created_at', rowid: 'l.rowid', where: 'l.org_id = ?', args: [a.orgId] };
+      const after = offset === 0 ? null : await runSliced(skipSteps(db, list, offset));
+      const from = afterWhere(list, after ?? null);
+      const rows =
+        after === undefined
+          ? []
+          : db.all<any>(
+              `SELECT l.*, u.name AS user_name FROM audit_log l INDEXED BY audit_org LEFT JOIN users u ON u.id = l.user_id
+                WHERE l.org_id = ?${from.sql} ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?`,
+              a.orgId,
+              ...from.args,
+              limit,
+            );
+      const items = rows.map(
+        (r): AuditEntryDto => ({
+          id: r.id,
+          userId: r.user_id,
+          userName: r.user_name,
+          action: r.action,
+          target: r.target,
+          details: parseJson(r.details, {}),
+          createdAt: r.created_at,
+        }),
+      );
       return { items, total, limit, offset };
     },
   );

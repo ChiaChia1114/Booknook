@@ -107,7 +107,7 @@ export interface MapViewProps {
   zoom?: number;
   className?: string;
   onClick?(lat: number, lon: number): void;
-  /** After the map moved (or was fitted, or resized): its centre, zoom and the edges of its view. */
+  /** The view the map starts with, and each after it moved (or was fitted, or resized): its centre, zoom and the edges of its view. */
   onMove?(center: { lat: number; lon: number }, zoom: number, bounds: MapBounds): void;
   cursor?: string;
   testId?: string;
@@ -186,12 +186,15 @@ export function MapView(props: MapViewProps) {
     L.control.scale({ imperial: false }).addTo(m);
     layer.current = L.layerGroup().addTo(m);
     m.on('click', (e: L.LeafletMouseEvent) => onClick.current?.(e.latlng.lat, e.latlng.lng));
-    m.on('moveend', () => {
+    const moved = () => {
       const c = m.getCenter();
       const b = m.getBounds();
       onMove.current?.({ lat: c.lat, lon: c.lng }, m.getZoom(), { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() });
-    });
+    };
+    m.on('moveend', moved);
     map.current = m;
+    // The view it starts with.
+    moved();
     const ro = new ResizeObserver(() => {
       if (map.current === m) m.invalidateSize({ animate: false });
     });

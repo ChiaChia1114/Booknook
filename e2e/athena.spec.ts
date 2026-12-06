@@ -1070,6 +1070,21 @@ test.describe('Athena-sky end-to-end', () => {
     expect(asked.slice(before).map((q) => q.has('bbox'))).toEqual([false]);
     await expect(page.getByTestId('safety-map-area')).toHaveCount(0);
     await expect(page.getByTestId('safety-map-truncated')).toHaveCount(0);
+
+    // The Airspace page draws other operators' public reservations the same way: when there are more
+    // than one answer shows, those around its map's view (the area answer: not truncated).
+    worldTruncated = true;
+    await login(page);
+    asked.length = 0;
+    await page.goto('/airspace');
+    await expect(page.getByText('Demo hospital helipad')).toBeVisible();
+    await expect.poll(() => areas().length).toBe(1);
+    await expect(page.getByTestId('public-map-partial')).toHaveCount(0);
+    expect(asked[0]!.has('bbox')).toBe(false);
+    // An area with more than one answer shows (zoomed out): said so on the page.
+    for (let i = 0; i < 5; i++) await page.getByRole('button', { name: 'Zoom out' }).click();
+    await expect(page.getByTestId('public-map-partial')).toHaveText("The map shows 1 of other operators' public reservations – more than can be shown at once: zoom in to see all of those around the view.");
+    expect(areas().length).toBe(2);
     await page.unroute(/\/api\/v2\/public\/safety-map/);
   });
 

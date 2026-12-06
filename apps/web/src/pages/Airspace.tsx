@@ -1,6 +1,6 @@
 import { ExternalLink } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import type { AirspaceCheckDto, AirspaceProviderDto, AirspaceZoneDto, AuthGeometry, AuthorizationDto, DroneDto, FlightAuthorityStatusDto, PublicReservationDto, WeatherDto, ZoneGeometry, ZoneType } from '@athena-sky/shared';
+import type { AirspaceCheckDto, AirspaceProviderDto, AirspaceZoneDto, AuthGeometry, AuthorizationDto, DroneDto, FlightAuthorityStatusDto, WeatherDto, ZoneGeometry, ZoneType } from '@athena-sky/shared';
 import { ZONE_TYPES, bufferPolyline, type LatLon, hasVisibleText } from '@athena-sky/shared';
 import { api, errorMessage } from '../api/client';
 import { useApi, useInterval, useLateNotice, useStillShown } from '../hooks';
@@ -10,6 +10,7 @@ import { LiveLinkNote } from '../components/LiveLink';
 import { MapView, type MapCircle, type MapLine, type MapPolygon } from '../components/MapView';
 import { AsyncButton, Badge, BusyButton, Card, Empty, ErrorBox, Loading, PageHead, fmtDate, loadError, useToast } from '../components/ui';
 import { requestOutcome } from '../lib/authorization';
+import { usePublicMap } from '../lib/use-public-map';
 import { liveTraffic, trafficColor, trafficLabel } from '../lib/traffic';
 
 export const ZONE_COLOR: Record<ZoneType, string> = {
@@ -133,7 +134,8 @@ export function AirspacePage() {
     },
     awaiting ? 10_000 : null,
   );
-  const publicMap = useApi<{ reservations: PublicReservationDto[] }>('/api/v2/public/safety-map');
+  // Other operators' public reservations (of the next 7 days): around the map's view when there are more than one answer shows.
+  const publicMap = usePublicMap('/api/v2/public/safety-map', 'next-7-days');
   const drones = useApi<DroneDto[]>(`/api/v2/organisations/${orgId}/drones`);
   const [draw, setDraw] = useState<Draw>('none');
   const [points, setPoints] = useState<LatLon[]>([]);
@@ -188,9 +190,9 @@ export function AirspacePage() {
     const ownRefs = new Set([...onMap, ...(shownAuths ?? [])].map((a) => a.reference));
     return authLayers([
       ...onMap.map((a) => ({ id: a.id, geometry: a.geometry, color: a.status === 'approved' ? '#22c55e' : '#38bdf8', label: `${a.reference} (${a.status}) ${fmtDate(a.startAt)}` })),
-      ...(publicMap.data?.reservations ?? []).filter((r) => !ownRefs.has(r.reference)).map((r) => ({ id: r.reference, geometry: r.geometry, color: '#94a3b8', label: `${r.reference} – ${r.operator} ${fmtDate(r.startAt)}` })),
+      ...(publicMap.shown?.reservations ?? []).filter((r) => !ownRefs.has(r.reference)).map((r) => ({ id: r.reference, geometry: r.geometry, color: '#94a3b8', label: `${r.reference} – ${r.operator} ${fmtDate(r.startAt)}` })),
     ]);
-  }, [onMap, shownAuths, publicMap.data]);
+  }, [onMap, shownAuths, publicMap.shown]);
   const draft = geometry ? authLayers([{ id: 'draft', geometry, color: '#facc15', label: 'Requested volume' }]) : { circles: [], polygons: [], lines: [] };
   const zoneDraft = zoneGeometry ? zoneLayers([{ id: 'zdraft', name: zoneForm.name || 'New zone', type: zoneForm.type, geometry: zoneGeometry, floorM: zoneForm.floorM, ceilingM: zoneForm.ceilingM, activeFrom: null, activeTo: null, source: '', notes: '', createdAt: '', readOnly: false }]) : { circles: [], polygons: [], lines: [] };
   // The live drones and the air traffic they report: drawn while the real-time link brings them
@@ -259,7 +261,13 @@ export function AirspacePage() {
           </div>
           <ErrorBox error={loadError('Airspace zones (not drawn)', zones.error)} />
           <ErrorBox error={loadError('Requests still pending or approved (not drawn)', ongoing.error)} />
-          <ErrorBox error={loadError("Other operators' public reservations (not drawn)", publicMap.error)} />
+          <ErrorBox error={loadError("Other operators' public reservations (not drawn)", publicMap.world.error)} />
+          <ErrorBox error={loadError("Other operators' public reservations around the map's view", publicMap.areaError)} />
+          {publicMap.shown?.truncated && (
+            <div className="notice small" data-testid="public-map-partial" style={{ marginBottom: 8 }}>
+              The map shows {publicMap.shown.reservations.length.toLocaleString('en')} of other operators&apos; public reservations – more than can be shown at once: zoom in to see all of those around the view.
+            </div>
+          )}
           {(ongoing.data?.length ?? 0) > MAP_MAX && (
             <div className="notice small" data-testid="map-partial" style={{ marginBottom: 8 }}>
               The map shows the {MAP_MAX.toLocaleString('en')} most recent of the requests still pending or approved.
@@ -276,7 +284,10 @@ export function AirspacePage() {
               ),
               ...(drones.data ?? []).filter((d) => d.lastPosition).map((d) => [d.lastPosition!.lat, d.lastPosition!.lon] as [number, number]),
             ]}
-            onMove={(c) => setCenter(c)}
+            onMove={(c, zoom, bounds) => {
+              setCenter(c);
+              publicMap.onMove(c, zoom, bounds);
+            }}
             onClick={(lat, lon) => {
               if (draw === 'none') return;
               const single = draw === 'cylinder' || (draw === 'zone' && zoneForm.shape === 'circle');
