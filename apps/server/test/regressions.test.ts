@@ -833,6 +833,69 @@ describe('dates as they are written, and lists as they were when asked for (roun
     }
   });
 
+  it('reads the zone windows an earlier release kept as they were sent – a leap second too – as the instants they are, in force then (migration 27)', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'athena-windows-'));
+    try {
+      const first = await startServer({ dataDir });
+      const owner = await signup(first.app, { name: 'Lena Leap' });
+      const org = `/api/v2/organisations/${owner.orgId}`;
+      const mission = (
+        await api(first.app, owner)('POST', `${org}/missions`, {
+          name: 'Through',
+          plan: { home: { ...HOME, alt: 0 }, items: [{ type: 'takeoff', alt: 30 }, { type: 'waypoint', ...destinationPoint(HOME, 45, 100), alt: 30 }, { type: 'rtl' }], rallyPoints: [], defaultSpeed: 8, defaultAlt: 30 },
+        })
+      ).json();
+      const square = (c: typeof HOME) => JSON.stringify({ kind: 'polygon', polygon: [destinationPoint(c, 225, 400), destinationPoint(c, 315, 400), destinationPoint(c, 45, 400), destinationPoint(c, 135, 400)] });
+      // As an earlier release kept them – as sent, checked as JSON Schema's date-time only.
+      const zone = (name: string, from: string | null, to: string | null, notes = '') => {
+        const id = randomUUID();
+        first.ctx.db.run(
+          "INSERT INTO airspace_zones (id, org_id, name, type, geometry, floor_m, ceiling_m, active_from, active_to, source, notes, created_at) VALUES (?, ?, ?, 'prohibited', ?, 0, 500, ?, ?, 'manual', ?, ?)",
+          id,
+          owner.orgId,
+          name,
+          square(HOME),
+          from,
+          to,
+          notes,
+          new Date().toISOString(),
+        );
+        return id;
+      };
+      const leap = zone('Leap', '2016-12-31T23:59:60Z', '9999-12-31T23:59:59Z');
+      const offset = zone('Offset', '2017-01-01T07:59:60+08:00', '2099-01-01T08:00:00+0800');
+      const unread = zone('Unread', 'not a time', '2099-01-01T00:00:00Z', 'Mast');
+      const ended = zone('Ended', '2016-12-31T00:00:00Z', '2016-12-31T23:59:60Z');
+      first.ctx.db.run('UPDATE schema_version SET version = 26');
+      await first.close();
+      const second = await startServer({ dataDir });
+      try {
+        const call = api(second.app, owner);
+        const rows = second.ctx.db.all<{ id: string; active_from: string | null; active_to: string | null; notes: string }>('SELECT id, active_from, active_to, notes FROM airspace_zones WHERE org_id = ?', owner.orgId);
+        const row = (id: string) => rows.find((r) => r.id === id)!;
+        expect(row(leap)).toMatchObject({ active_from: '2017-01-01T00:00:00.000Z', active_to: '9999-12-31T23:59:59.000Z' });
+        expect(row(offset)).toMatchObject({ active_from: '2017-01-01T00:00:00.000Z', active_to: '2099-01-01T00:00:00.000Z' });
+        // One that is no time at all bounds nothing – in force rather than never – and its notes say so.
+        expect(row(unread)).toMatchObject({ active_from: null, active_to: '2099-01-01T00:00:00.000Z', notes: 'Mast\n[Upgrade: active from "not a time" is no time that exists – the zone is in force without it]' });
+        expect(row(ended)).toMatchObject({ active_from: '2016-12-31T00:00:00.000Z', active_to: '2017-01-01T00:00:00.000Z' });
+        const zones = (await call('GET', `${org}/airspace/zones`)).json() as { id: string; activeFrom: string | null; activeTo: string | null }[];
+        expect(zones.find((z) => z.id === leap)).toMatchObject({ activeFrom: '2017-01-01T00:00:00.000Z', activeTo: '9999-12-31T23:59:59.000Z' });
+        // In force now: a mission through them is blocked by each – not by the one that ended in 2017.
+        const check = (await call('POST', `${org}/missions/${mission.id}/airspace-check`, {})).json() as { verdict: string; conflicts: { id?: string }[] };
+        expect(check.verdict).toBe('blocked');
+        const by = new Set(check.conflicts.map((c) => c.id));
+        expect([leap, offset, unread, ended].map((id) => by.has(id))).toEqual([true, true, true, false]);
+        // Edited, it keeps its window as it is.
+        const edited = await call('PATCH', `${org}/airspace/zones/${leap}`, { name: 'Leap second' });
+        expect(edited.json()).toMatchObject({ activeFrom: '2017-01-01T00:00:00.000Z', activeTo: '9999-12-31T23:59:59.000Z' });
+      } finally {
+        await second.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('writes a list in the order it had when asked for: a mission, a drone or a request changed meanwhile is listed once – where it was – never skipped nor twice', async () => {
     const lister = await signup(s.app, { name: 'Lea Lister' });
     const call = api(s.app, lister);

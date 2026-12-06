@@ -655,14 +655,14 @@ describe('Deleting a drone', () => {
     const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]);
     const payload = () => readdirSync(s.ctx.storage.abs('payload')).length;
     const before = payload();
-    // Deleted (with its drone, say) once the first of three has been recorded – as the server deletes
-    // flights: the files of their images read in the turn their rows are deleted in, then removed.
+    // Deleted (with its drone, say) while the three were read – as the server deletes flights: the
+    // files of their images read in the turn their rows are deleted in, then removed.
     let recorded = 0;
     const w = watch(db, {
       before: (sql) => {
-        if (!sql.startsWith('SELECT 1 FROM flights WHERE id = ?') || ++recorded !== 2) return;
+        if (!sql.startsWith('SELECT 1 FROM flights WHERE id = ?') || ++recorded !== 1) return;
         const files = db.all<{ p: string }>('SELECT storage_path AS p FROM payload_images WHERE flight_id = ?', flight);
-        expect(files).toHaveLength(1);
+        expect(files).toHaveLength(0);
         db.run('DELETE FROM flights WHERE id = ?', flight);
         for (const f of files) s.ctx.storage.remove(f.p);
       },
@@ -674,10 +674,10 @@ describe('Deleting a drone', () => {
     } finally {
       w.stop();
     }
-    expect(recorded).toBe(2);
+    expect(recorded).toBe(1);
     expect(res.statusCode).toBe(409);
     expect(res.json().message).toBe('The flight was deleted while its images were uploaded');
-    // None is left behind: the one recorded went with the flight, the two others are removed.
+    // None is left behind: none is recorded, their files are removed.
     expect(count('SELECT COUNT(*) AS n FROM payload_images WHERE flight_id = ?', flight)).toBe(0);
     expect(payload()).toBe(before);
   });

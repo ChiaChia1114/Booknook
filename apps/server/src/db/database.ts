@@ -83,7 +83,9 @@ export class Db {
     if (!row) this.run('INSERT INTO schema_version (version) VALUES (0)');
     for (let i = version; i < MIGRATIONS.length; i++) {
       this.tx(() => {
-        this.raw.exec(MIGRATIONS[i]!);
+        const migration = MIGRATIONS[i]!;
+        if (typeof migration === 'string') this.raw.exec(migration);
+        else migration(this);
         this.run('UPDATE schema_version SET version = ?', i + 1);
       });
       version = i + 1;

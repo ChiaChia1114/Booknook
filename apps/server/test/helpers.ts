@@ -24,7 +24,7 @@ export interface TestServer {
 }
 
 /** The indexes migration 26 creates – dropped to make a database as it was before it. */
-const MIGRATION_26_INDEXES = [...MIGRATIONS[25]!.matchAll(/CREATE INDEX (\w+)/g)].map((m) => m[1]!);
+const MIGRATION_26_INDEXES = [...(MIGRATIONS[25] as string).matchAll(/CREATE INDEX (\w+)/g)].map((m) => m[1]!);
 
 /** Makes the database as it was before migration 26: without its indexes, its trigger and its column. */
 export function undoMigration26(db: Db): void {

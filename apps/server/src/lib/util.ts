@@ -43,8 +43,8 @@ const ISO_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(
  * The instants a time is taken as: of the years 0000 to 9999 in UTC – as `toISOString()` writes those
  * (four digits), they order as text as they do in time.
  */
-const FIRST_INSTANT_MS = Date.parse('0000-01-01T00:00:00.000Z');
-const LAST_INSTANT_MS = Date.parse('9999-12-31T23:59:59.999Z');
+export const FIRST_INSTANT_MS = Date.parse('0000-01-01T00:00:00.000Z');
+export const LAST_INSTANT_MS = Date.parse('9999-12-31T23:59:59.999Z');
 
 /**
  * The instant an ISO 8601 text gives (see ISO_TIME), as `toISOString()` writes it – null for any
@@ -78,6 +78,44 @@ function instantMs(v: unknown): number | 'outside' | null {
   const time = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(text);
   if (time && (Number(time[1]) > 23 || Number(time[2]) > 59 || Number(time[3] ?? 0) > 59)) return null;
   return t < FIRST_INSTANT_MS || t > LAST_INSTANT_MS ? 'outside' : t;
+}
+
+/**
+ * The instant of a time an earlier release stored as it was sent – checked then as JSON Schema's
+ * `date-time` only, which also takes a leap second (23:59:60 – the second after 23:59:59, as UTC
+ * counts it here), offsets of up to ±23:59 and any number of decimals – in ms; null if it cannot be
+ * read at all (no day or time that exists). A text `isoInstant` takes is read as it reads it.
+ */
+export function storedInstantMs(v: string): number | null {
+  const iso = isoInstant(v);
+  if (iso !== null) return Date.parse(iso);
+  const m = /^\s*(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\s*(Z|[+-]\d{2}(?::?\d{2})?)?\s*$/i.exec(v);
+  if (!m) {
+    // e.g. '+010000-01-01T13:00:00.000Z', as `toISOString()` writes an instant beyond the year 9999.
+    const t = /^[+-]\d{6}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(v.trim()) ? Date.parse(v.trim()) : NaN;
+    return Number.isFinite(t) ? t : null;
+  }
+  const [y, mo, d, h, mi, sec] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+  if (h > 23 || mi > 59 || sec > 60) return null;
+  const at = new Date(0);
+  at.setUTCFullYear(y, mo - 1, d);
+  if (at.getUTCFullYear() !== y || at.getUTCMonth() !== mo - 1 || at.getUTCDate() !== d) return null;
+  at.setUTCHours(h, mi, Math.min(sec, 59), Math.floor(Number(`0.${m[7] ?? '0'}`) * 1000));
+  const zone = (m[8] ?? 'Z').toUpperCase();
+  const offset = /^([+-])(\d{2}):?(\d{2})?$/.exec(zone);
+  if (offset && (Number(offset[2]) > 23 || Number(offset[3] ?? 0) > 59)) return null;
+  const offsetMin = offset ? (offset[1] === '-' ? -1 : 1) * (Number(offset[2]) * 60 + Number(offset[3] ?? 0)) : 0;
+  return at.getTime() + (sec === 60 ? 1000 : 0) - offsetMin * 60_000;
+}
+
+/**
+ * `storedInstantMs` as `toISOString()` writes it – within the years 0000 to 9999 (an instant beyond
+ * them is the first or last of them: the same for anything that compares with now); null if the
+ * time cannot be read at all.
+ */
+export function storedIso(v: string): string | null {
+  const t = storedInstantMs(v);
+  return t === null ? null : new Date(Math.min(LAST_INSTANT_MS, Math.max(FIRST_INSTANT_MS, t))).toISOString();
 }
 
 /**

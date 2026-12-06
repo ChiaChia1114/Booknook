@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { circlePolygon, destinationPoint, flownFrom, interpolateLatLon, missionPath, newItemId, rtlDestination, type LatLon, type MissionPlan } from '@athena-sky/shared';
 import { simulateMission } from '@athena-sky/simulator';
 import { addMember, api, multipart, signup, startServer, type Session, type TestServer } from './helpers';
+import { jpegWithExif } from './jpeg-exif';
+import { readdirSync } from 'node:fs';
 import { analyzeFlight } from '../src/flights/analysis';
 import { checkCompliance } from '../src/flights/compliance';
 import { routeConformance } from '../src/flights/flight-service';
@@ -165,6 +167,86 @@ describe('F6 flight logs in the cloud', () => {
     expect(csv.body).toContain('IMG_0001.jpg');
     const bin = await api(s.app, u)('GET', img.url);
     expect(bin.headers['content-type']).toBe('image/jpeg');
+  });
+
+  it('reads EXIF capture times as written – with their offset, else as UTC, never in the server’s time zone – and EXIF positions in every hemisphere', async () => {
+    const f = (await api(s.app, u)('GET', `/api/v2/organisations/${u.orgId}/flights/${flightId}`)).json();
+    const mid = new Date((Date.parse(f.startedAt) + Date.parse(f.endedAt)) / 2).toISOString();
+    const zone = process.env.TZ;
+    // The server's own time zone is not UTC (exifr would read EXIF times in it).
+    process.env.TZ = 'Asia/Taipei';
+    try {
+      const mp = multipart({ capturedAt_2: mid, timeOffsetS: '-30' }, [
+        { field: 'files', filename: 'SOUTH.jpg', content: jpegWithExif({ dateTimeOriginal: '2026:03:01 10:00:30', offsetTimeOriginal: '+08:00', lat: -33.8568, lon: -151.2153, alt: 12.5 }), type: 'image/jpeg' },
+        { field: 'files', filename: 'NOZONE.jpg', content: jpegWithExif({ dateTimeOriginal: '2026:03:01 10:00:30' }), type: 'image/jpeg' },
+        { field: 'files', filename: 'NOCLOCK.jpg', content: jpegWithExif({ dateTimeOriginal: '0000:00:00 00:00:00' }), type: 'image/jpeg' },
+        { field: 'files', filename: 'FEB30.jpg', content: jpegWithExif({ dateTimeOriginal: '2026:02:30 10:00:30' }), type: 'image/jpeg' },
+      ]);
+      const res = await s.app.inject({ method: 'POST', url: `/api/v2/organisations/${u.orgId}/flights/${flightId}/images`, headers: { cookie: u.cookie, 'x-csrf-token': u.csrf, 'content-type': mp.contentType }, payload: mp.body });
+      expect(res.statusCode, res.body).toBe(201);
+      const [south, noZone, noClock, feb30] = res.json();
+      // With its offset (+08:00), less the camera clock offset given (30 s); placed where its GPS says.
+      expect(south).toMatchObject({ filename: 'SOUTH.jpg', capturedAt: '2026-03-01T02:00:00.000Z', altMsl: 12.5 });
+      expect(south.lat).toBeCloseTo(-33.8568, 4);
+      expect(south.lon).toBeCloseTo(-151.2153, 4);
+      // No offset: UTC (not 02:00:30Z, as Taipei time would be); outside the flight: no position.
+      expect(noZone).toMatchObject({ capturedAt: '2026-03-01T10:00:00.000Z', lat: null, lon: null });
+      // A camera without a clock, or a day that does not exist (not rolled over to 2 March): the
+      // time given for the file, placed on the track.
+      expect(noClock.capturedAt).toBe(new Date(Date.parse(mid) - 30_000).toISOString());
+      expect(noClock.lat).toBeCloseTo(HOME.lat, 2);
+      expect(feb30).toMatchObject({ capturedAt: null, lat: null });
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
+
+  it('refuses capture times and camera clock offsets that are not valid – keeping nothing of the request, neither an image nor a file', async () => {
+    const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]);
+    const images = () => (s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM payload_images WHERE flight_id = ?', flightId)!).n;
+    const files = () => readdirSync(s.ctx.storage.abs('payload')).length;
+    const [n0, f0] = [images(), files()];
+    const outOfYears = (field: string) => `${field} must be a date of the years 0000 to 9999 (UTC)`;
+    const notADate = (field: string) => `${field} must be an ISO 8601 date, or a date and time with its time zone – one that exists`;
+    const offset = 'timeOffsetS must be a number of seconds from -172800 to 172800';
+    for (const [fields, message] of [
+      [{ capturedAt_1: '2026-02-30T10:00:30Z' }, notADate('capturedAt_1')],
+      [{ capturedAt_1: '2026-03-01T10:00:30' }, notADate('capturedAt_1')],
+      [{ capturedAt_1: 'March 1, 2026 10:00:30' }, notADate('capturedAt_1')],
+      [{ capturedAt_1: '2016-12-31T23:59:60Z' }, notADate('capturedAt_1')],
+      [{ capturedAt_1: '+275760-09-13T00:00:00.000Z' }, outOfYears('capturedAt_1')],
+      [{ capturedAt: '9999-12-31T23:59:59Z', timeOffsetS: '86400' }, 'The capture time of IMG_0000.jpg with the camera clock offset (timeOffsetS) must be a date of the years 0000 to 9999 (UTC)'],
+      [{ capturedAt: '0000-01-01T00:00:10Z', timeOffsetS: '-11' }, 'The capture time of IMG_0000.jpg with the camera clock offset (timeOffsetS) must be a date of the years 0000 to 9999 (UTC)'],
+      [{ timeOffsetS: '1e20' }, offset],
+      [{ timeOffsetS: 'abc' }, offset],
+      [{ timeOffsetS: '172801' }, offset],
+      [{ timeOffsetS: 'Infinity' }, offset],
+      [{ timeOffsetS: '0x10' }, offset],
+    ] as const) {
+      const mp = multipart(fields, [0, 1, 2].map((i) => ({ field: 'files', filename: `IMG_000${i}.jpg`, content: Buffer.concat([jpg, Buffer.from([i])]), type: 'image/jpeg' })));
+      const res = await s.app.inject({ method: 'POST', url: `/api/v2/organisations/${u.orgId}/flights/${flightId}/images`, headers: { cookie: u.cookie, 'x-csrf-token': u.csrf, 'content-type': mp.contentType }, payload: mp.body });
+      expect(res.statusCode, JSON.stringify(fields)).toBe(400);
+      expect(res.json().message, JSON.stringify(fields)).toBe(message);
+      expect(images()).toBe(n0);
+      expect(files()).toBe(f0);
+    }
+    // Valid offsets, written as numbers of seconds: taken.
+    for (const timeOffsetS of ['-172800', '172800', '12.5', '+3', '']) {
+      const mp = multipart({ capturedAt: '2026-03-01T10:00:00Z', timeOffsetS }, [{ field: 'files', filename: 'OK.jpg', content: jpg, type: 'image/jpeg' }]);
+      const res = await s.app.inject({ method: 'POST', url: `/api/v2/organisations/${u.orgId}/flights/${flightId}/images`, headers: { cookie: u.cookie, 'x-csrf-token': u.csrf, 'content-type': mp.contentType }, payload: mp.body });
+      expect(res.statusCode, timeOffsetS).toBe(201);
+      expect(res.json()[0].capturedAt).toBe(new Date(Date.parse('2026-03-01T10:00:00Z') + Number(timeOffsetS || 0) * 1000).toISOString());
+    }
+    // A file that is no image is not kept: neither recorded nor left on disk.
+    const before = files();
+    const mixed = multipart({}, [
+      { field: 'files', filename: 'A.jpg', content: jpg, type: 'image/jpeg' },
+      { field: 'files', filename: 'page.html', content: Buffer.from('<script>alert(1)</script>'), type: 'text/html' },
+    ]);
+    const res = await s.app.inject({ method: 'POST', url: `/api/v2/organisations/${u.orgId}/flights/${flightId}/images`, headers: { cookie: u.cookie, 'x-csrf-token': u.csrf, 'content-type': mixed.contentType }, payload: mixed.body });
+    expect(res.json().map((i: { filename: string }) => i.filename)).toEqual(['A.jpg']);
+    expect(files()).toBe(before + 1);
   });
 
   it('edits notes / pilot and deletes flights (flight.edit)', async () => {

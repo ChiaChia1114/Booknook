@@ -865,7 +865,7 @@ describe('a start being checked', () => {
         try {
           const res = await call('POST', `${org}/missions/${missionId}/upload`, { droneId, start: true });
           expect(stopped, when).toBe(true);
-          expect(res.statusCode, when).toBe(200);
+          expect(res.statusCode, `${when}: ${res.body}`).toBe(200);
           expect(res.json(), when).toEqual({
             result: 'accepted',
             message: null,

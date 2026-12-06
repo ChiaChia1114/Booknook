@@ -11,7 +11,7 @@ import { parseJson } from '../db/database';
 import { audit } from '../lib/audit';
 import { badRequest, conflict, notFound, refuseWhileDeleted } from '../lib/errors';
 import { readMultipart } from '../lib/multipart';
-import { nowIso, resolveRange, safeFilename, uuid } from '../lib/util';
+import { FIRST_INSTANT_MS, LAST_INSTANT_MS, isoInstant, nowIso, parseDate, resolveRange, safeFilename, uuid } from '../lib/util';
 import { isSafeImageType, sniffImageFile } from '../lib/images';
 import { csvCell } from '../lib/csv';
 import { exportParts, type ExportFormat } from '../flights/export';
@@ -83,6 +83,36 @@ export function positionAt(samples: FlightSampleDto[], t: number, toleranceMs = 
   const p = interpolateLatLon(a, b, f);
   return { lat: p.lat, lon: p.lon, altMsl: a.altMsl + (b.altMsl - a.altMsl) * f };
 }
+
+/** How far a camera's clock may be set off the flight log's (timeOffsetS, seconds): two days either way. */
+export const MAX_CAMERA_OFFSET_S = 172_800;
+
+/** The camera clock offset of an image upload (`timeOffsetS`, seconds; none: 0) in ms – 400 if it is not a number within the limit. */
+export function cameraOffsetMs(v: string | undefined): number {
+  if (v === undefined || v.trim() === '') return 0;
+  const s = Number(v.trim());
+  if (!/^[+-]?\d+(?:\.\d+)?$/.test(v.trim()) || !Number.isFinite(s) || Math.abs(s) > MAX_CAMERA_OFFSET_S) {
+    throw badRequest(`timeOffsetS must be a number of seconds from -${MAX_CAMERA_OFFSET_S} to ${MAX_CAMERA_OFFSET_S}`);
+  }
+  return Math.round(s * 1000);
+}
+
+/**
+ * The instant of an EXIF time ("YYYY:MM:DD HH:MM:SS") in ms: with its offset (OffsetTimeOriginal,
+ * "+08:00") if the file gives one, else as UTC – never in the server's time zone; null for one that
+ * does not exist (a camera without a clock writes "0000:00:00 00:00:00").
+ */
+export function exifInstantMs(time: unknown, offset: unknown): number | null {
+  if (typeof time !== 'string') return null;
+  const m = /^\s*(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s*$/.exec(time.replace(/\0+$/, ''));
+  if (!m) return null;
+  const zone = typeof offset === 'string' && /^[+-]\d{2}:\d{2}$/.test(offset.replace(/\0+$/, '').trim()) ? offset.replace(/\0+$/, '').trim() : 'Z';
+  const iso = isoInstant(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}${zone}`);
+  return iso === null ? null : Date.parse(iso);
+}
+
+const isLatLon = (lat: unknown, lon: unknown): lat is number =>
+  typeof lat === 'number' && typeof lon === 'number' && Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
 
 export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db, storage, config } = ctx;
@@ -503,71 +533,97 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
       // Nothing is added to a drone – or an organisation – being deleted (see refuseWhileDeleted).
       refuseWhileDeleted(ctx.hub, { orgId: a.orgId, droneId: flight.droneId }, { org: 'no images can be added to it', drone: 'no images can be added to its flights' });
       const { fields, files } = await readMultipart(req, storage, 'payload', 50 * 1_048_576, 50);
-      if (files.length === 0) throw badRequest('At least one image is required');
-      const offsetMs = (Number(fields.timeOffsetS) || 0) * 1000;
-      const samples = await loadSamplesAsync(db, flight.id);
-      const exifr = (await import('exifr')).default;
-      const out: PayloadImageDto[] = [];
-      for (const [idx, f] of files.entries()) {
-        // The type is taken from the file signature, never from the client: SVG/HTML could carry scripts.
-        const mime = sniffImageFile(storage.abs(f.stored.storagePath));
-        if (!mime) {
-          storage.remove(f.stored.storagePath);
-          continue;
+      // Nothing of a request refused is kept – neither an image of it nor a file: every image is read
+      // and placed first, then all are recorded in one step.
+      let recorded = false;
+      try {
+        if (files.length === 0) throw badRequest('At least one image is required');
+        const offsetMs = cameraOffsetMs(fields.timeOffsetS);
+        // Capture times given (capturedAt, or capturedAt_<n> for the n-th file, e.g. its modification
+        // time): each a date and time that exists, with its time zone (see parseDate).
+        const given = new Map<string, number>();
+        for (const [name, value] of Object.entries(fields)) {
+          if (name === 'capturedAt' || /^capturedAt_\d{1,3}$/.test(name)) given.set(name, parseDate(value, name).getTime());
         }
-        let captured: Date | null = null;
-        let lat: number | null = null;
-        let lon: number | null = null;
-        let alt: number | null = null;
-        try {
-          const meta = await exifr.parse(storage.abs(f.stored.storagePath), { gps: true, pick: ['DateTimeOriginal', 'CreateDate', 'GPSLatitude', 'GPSLongitude', 'GPSAltitude', 'latitude', 'longitude'] });
-          const d = meta?.DateTimeOriginal ?? meta?.CreateDate;
-          if (d instanceof Date && !Number.isNaN(d.getTime())) captured = d;
-          if (typeof meta?.latitude === 'number' && typeof meta?.longitude === 'number') {
-            lat = meta.latitude;
-            lon = meta.longitude;
-            alt = typeof meta.GPSAltitude === 'number' ? meta.GPSAltitude : null;
+        const samples = await loadSamplesAsync(db, flight.id);
+        const exifr = (await import('exifr')).default;
+        const images: { f: (typeof files)[number]; mime: string; capturedAt: string | null; lat: number | null; lon: number | null; alt: number | null }[] = [];
+        for (const [idx, f] of files.entries()) {
+          // The type is taken from the file signature, never from the client: SVG/HTML could carry scripts.
+          const mime = sniffImageFile(storage.abs(f.stored.storagePath));
+          if (!mime) continue;
+          let captured: number | null = null;
+          let lat: number | null = null;
+          let lon: number | null = null;
+          let alt: number | null = null;
+          try {
+            // The EXIF times as written (`reviveValues: false`): exifr would read them in the server's
+            // time zone and roll an impossible day over to the next month.
+            const meta = await exifr.parse(storage.abs(f.stored.storagePath), {
+              gps: true,
+              reviveValues: false,
+              pick: ['DateTimeOriginal', 'OffsetTimeOriginal', 'CreateDate', 'OffsetTime', 'GPSLatitude', 'GPSLatitudeRef', 'GPSLongitude', 'GPSLongitudeRef', 'GPSAltitude', 'latitude', 'longitude'],
+            });
+            captured = exifInstantMs(meta?.DateTimeOriginal, meta?.OffsetTimeOriginal) ?? exifInstantMs(meta?.CreateDate, meta?.OffsetTime);
+            if (isLatLon(meta?.latitude, meta?.longitude)) {
+              lat = meta.latitude;
+              lon = meta.longitude;
+              alt = typeof meta.GPSAltitude === 'number' && Number.isFinite(meta.GPSAltitude) ? meta.GPSAltitude : null;
+            }
+          } catch {
+            /* no EXIF */
           }
-        } catch {
-          /* no EXIF */
+          // Without an EXIF time: the one given for the file, or the one shared by all.
+          captured ??= given.get(`capturedAt_${idx}`) ?? given.get('capturedAt') ?? null;
+          let capturedAt: string | null = null;
+          if (captured !== null) {
+            const t = captured + offsetMs;
+            if (t < FIRST_INSTANT_MS || t > LAST_INSTANT_MS) {
+              throw badRequest(`The capture time of ${f.filename} with the camera clock offset (timeOffsetS) must be a date of the years 0000 to 9999 (UTC)`);
+            }
+            capturedAt = new Date(t).toISOString();
+            if (lat === null) {
+              const p = positionAt(samples, t);
+              if (p) ({ lat, lon, altMsl: alt } = p);
+            }
+          }
+          images.push({ f, mime, capturedAt, lat, lon, alt });
         }
-        // Fallback capture time: per-file field (capturedAt_<n>, e.g. the file's mtime) or a shared one.
-        const fallbackTime = fields[`capturedAt_${idx}`] ?? fields.capturedAt;
-        if (!captured && fallbackTime) {
-          const d = new Date(fallbackTime);
-          if (!Number.isNaN(d.getTime())) captured = d;
-        }
-        if (lat === null && captured) {
-          const p = positionAt(samples, captured.getTime() + offsetMs);
-          if (p) ({ lat, lon, altMsl: alt } = p);
-        }
-        // The flight deleted meanwhile (with its drone, say): none of the images left is kept – those
-        // recorded already went with it.
-        if (!db.get('SELECT 1 FROM flights WHERE id = ?', flight.id)) {
-          for (const rest of files.slice(idx)) storage.remove(rest.stored.storagePath);
-          throw conflict('The flight was deleted while its images were uploaded');
-        }
-        const id = uuid();
-        db.run(
-          'INSERT INTO payload_images (id, flight_id, org_id, filename, storage_path, size, mime, captured_at, lat, lon, alt_msl, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          id,
-          flight.id,
-          a.orgId,
-          f.filename,
-          f.stored.storagePath,
-          f.stored.size,
-          mime,
-          captured ? new Date(captured.getTime() + offsetMs).toISOString() : null,
-          lat,
-          lon,
-          alt,
-          nowIso(),
-        );
-        out.push(imageDto(a.orgId, db.get('SELECT * FROM payload_images WHERE id = ?', id)));
+        if (images.length === 0) throw badRequest('Only JPEG, PNG, WebP, GIF or TIFF images are accepted');
+        // The flight deleted meanwhile (with its drone, say): none is recorded.
+        if (!db.get('SELECT 1 FROM flights WHERE id = ?', flight.id)) throw conflict('The flight was deleted while its images were uploaded');
+        const ids: string[] = [];
+        db.tx(() => {
+          const at = nowIso();
+          for (const { f, mime, capturedAt, lat, lon, alt } of images) {
+            const id = uuid();
+            db.run(
+              'INSERT INTO payload_images (id, flight_id, org_id, filename, storage_path, size, mime, captured_at, lat, lon, alt_msl, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              id,
+              flight.id,
+              a.orgId,
+              f.filename,
+              f.stored.storagePath,
+              f.stored.size,
+              mime,
+              capturedAt,
+              lat,
+              lon,
+              alt,
+              at,
+            );
+            ids.push(id);
+          }
+        });
+        recorded = true;
+        // Files that are no image are not kept.
+        const kept = new Set(images.map((i) => i.f));
+        for (const f of files) if (!kept.has(f)) storage.remove(f.stored.storagePath);
+        reply.code(201);
+        return ids.map((id) => imageDto(a.orgId, db.get('SELECT * FROM payload_images WHERE id = ?', id)));
+      } finally {
+        if (!recorded) for (const f of files) storage.remove(f.stored.storagePath);
       }
-      if (out.length === 0) throw badRequest('Only JPEG, PNG, WebP, GIF or TIFF images are accepted');
-      reply.code(201);
-      return out;
     },
   );
 

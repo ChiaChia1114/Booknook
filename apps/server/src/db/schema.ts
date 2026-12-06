@@ -1,4 +1,5 @@
 import { invisibleCodePoints } from '@athena-sky/shared';
+import { storedIso } from '../lib/util';
 
 /**
  * Migration 12's characters that show nothing (kept as released): white space, control and format characters (zero
@@ -29,7 +30,17 @@ const INVISIBLE = sqlChars(V12_INVISIBLE);
 const INVISIBLE_ALL = sqlChars(invisibleCodePoints());
 
 /** Ordered schema migrations. Never edit a released migration – append a new one. */
-export const MIGRATIONS: string[] = [
+/**
+ * A migration: SQL – or, where what earlier releases stored must be read as they wrote it, a
+ * function given the database (in the migration's transaction).
+ */
+export type Migration = string | ((db: MigrationDb) => void);
+export interface MigrationDb {
+  all<T = Record<string, unknown>>(sql: string, ...params: (string | number | null)[]): T[];
+  run(sql: string, ...params: (string | number | null)[]): { changes: number };
+}
+
+export const MIGRATIONS: Migration[] = [
   /* 1: initial schema */ `
 CREATE TABLE users (
   id TEXT PRIMARY KEY,
@@ -761,4 +772,29 @@ CREATE INDEX user_preferences_org ON user_preferences(org_id);
 CREATE INDEX drones_org_name ON drones(org_id, name);
 UPDATE notification_reads SET read_until = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE read_until > strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
 `,
+  // 27: the active windows of airspace zones as `toISOString()` writes them. An earlier release kept
+  // them as they were sent – checked as JSON Schema's `date-time` only, which also takes a leap
+  // second (23:59:60): read as no time at all, such a zone was never in force. Each is now the
+  // instant it is (a leap second the second after 23:59:59; see `storedInstantMs`); one that cannot
+  // be read at all no longer bounds the zone – in force rather than never – and its notes say so.
+  (db) => {
+    const stored = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+    const zones = db.all<{ id: string; active_from: string | null; active_to: string | null; notes: string | null }>(
+      'SELECT id, active_from, active_to, notes FROM airspace_zones WHERE active_from IS NOT NULL OR active_to IS NOT NULL',
+    );
+    for (const z of zones) {
+      if ((z.active_from === null || stored.test(z.active_from)) && (z.active_to === null || stored.test(z.active_to))) continue;
+      const unread: string[] = [];
+      const read = (v: string | null, what: string): string | null => {
+        if (v === null) return null;
+        const iso = storedIso(v);
+        if (iso === null) unread.push(`${what} "${v}"`);
+        return iso;
+      };
+      const from = read(z.active_from, 'active from');
+      const to = read(z.active_to, 'active to');
+      const note = unread.length ? `${z.notes ? `${z.notes}\n` : ''}[Upgrade: ${unread.join(' and ')} is no time that exists – the zone is in force without it]` : z.notes;
+      db.run('UPDATE airspace_zones SET active_from = ?, active_to = ?, notes = ? WHERE id = ?', from, to, note, z.id);
+    }
+  },
 ];

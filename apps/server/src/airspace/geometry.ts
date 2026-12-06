@@ -111,10 +111,14 @@ export const ZONE_LABEL: Record<ZoneType, string> = {
 
 const overlaps = (a0: number, a1: number, b0: number, b1: number) => a0 <= b1 && b0 <= a1;
 
+/**
+ * Whether a zone is in force at some time of [from, to]. A bound that is no time (none the zones
+ * read here have – see `zoneDto`) bounds nothing: the zone is then in force rather than never.
+ */
 export function zoneActive(z: Pick<AirspaceZoneDto, 'activeFrom' | 'activeTo'>, from: number, to: number): boolean {
-  const f = z.activeFrom ? new Date(z.activeFrom).getTime() : -Infinity;
-  const t = z.activeTo ? new Date(z.activeTo).getTime() : Infinity;
-  return overlaps(from, to, f, t);
+  const f = z.activeFrom ? Date.parse(z.activeFrom) : NaN;
+  const t = z.activeTo ? Date.parse(z.activeTo) : NaN;
+  return overlaps(from, to, Number.isFinite(f) ? f : -Infinity, Number.isFinite(t) ? t : Infinity);
 }
 
 export interface ReservationLike {

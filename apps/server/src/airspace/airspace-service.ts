@@ -5,7 +5,7 @@ import { authShape, type ReservationLike } from './geometry';
 import { boxesOverlap, shapeBox } from './zone-index';
 import { runAtOnce, type Steps } from '../lib/slice';
 import { inEffectRow, inEffectSteps } from './in-effect';
-import { feedOrigin, isoInstant } from '../lib/util';
+import { feedOrigin, storedIso } from '../lib/util';
 
 export function zoneDto(r: any): AirspaceZoneDto {
   return {
@@ -16,9 +16,10 @@ export function zoneDto(r: any): AirspaceZoneDto {
     floorM: r.floor_m,
     ceilingM: r.ceiling_m,
     // As `toISOString()` writes them (one stored by an earlier release as it was sent – with an
-    // offset of hours alone, say – read as the instant it is).
-    activeFrom: r.active_from === null ? null : (isoInstant(r.active_from) ?? r.active_from),
-    activeTo: r.active_to === null ? null : (isoInstant(r.active_to) ?? r.active_to),
+    // offset of hours alone, or a leap second, say – read as the instant it is; migration 27 wrote
+    // them so). One that could not be read at all bounds nothing: the zone is in force without it.
+    activeFrom: r.active_from === null ? null : storedIso(r.active_from),
+    activeTo: r.active_to === null ? null : storedIso(r.active_to),
     source: r.source,
     notes: r.notes,
     createdAt: r.created_at,
