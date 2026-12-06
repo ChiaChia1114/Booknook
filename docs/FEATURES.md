@@ -176,7 +176,7 @@
 
 ## 驗證方式
 
-* 單元與整合測試：`npm test`（Vitest，41 個檔案、536 個測試）
+* 單元與整合測試：`npm test`（Vitest，43 個檔案、565 個測試）
 * 端對端測試：`npm run test:e2e`（Playwright＋內建虛擬機隊，50 個情境（含手機與平板、不同角色），同時檢查瀏覽器沒有非預期的錯誤。外部地圖圖磚在測試中由本機回應，測試不依賴外部網路，也不會增加 OpenStreetMap 的負擔）
 * 型別檢查：`npm run typecheck`
 * ULog 格式交叉驗證（可重現，需要 Python）：`pip install pyulog && npm run verify:ulog`（`tools/ulog-crosscheck/`）。流程：模擬器寫出 `.ulg` → PX4 官方參考實作 pyulog 讀取，並用 pyulog 自己的 writer 重寫 → 本專案的解析器讀取這兩個檔案，每個主題的樣本、欄位值、記錄訊息、參數與 info 都必須與 pyulog 完全相同，正規化後的飛行資料也必須一致。因為需要 Python，這一步沒有放進 `npm test`。
