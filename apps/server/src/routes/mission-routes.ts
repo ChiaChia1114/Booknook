@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { Type, type Static } from '@sinclair/typebox';
 import { Nullable } from '../lib/schema';
-import type { MissionDto, MissionPlan, Role, ScheduleDto } from '@athena-sky/shared';
+import type { MissionDto, MissionPlan, MissionUploadResult, Role, ScheduleDto } from '@athena-sky/shared';
 import {
   ROLE_LABELS,
   can,
@@ -17,13 +17,14 @@ import { orgAccess } from '../auth/auth';
 import { parseJson } from '../db/database';
 import { audit } from '../lib/audit';
 import { HttpError, badRequest, conflict, notFound } from '../lib/errors';
-import { nowIso, resolveRange, uuid } from '../lib/util';
+import { nowIso, parseDate, resolveRange, uuid } from '../lib/util';
 import { scheduleWindow } from '../lib/schedule-window';
 import { assertPilot, getOrgSettings } from '../orgs/org-service';
 import { checkMissionAirspaceAsync, enforceMissionAirspace } from '../airspace/mission-check';
 import { chargeTiles } from '../geo/tile-store';
-import { ROW_PIECE_CHARS, piecesOf, rowsInParts } from '../lib/json-parts';
+import { ROW_PIECE_CHARS, indexPages, piecesOf, rowsInParts } from '../lib/json-parts';
 import { ownerOfWork } from '../lib/turns';
+import { clearInBatches, restoreInBatches } from '../db/batches';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
 const MissionParams = Type.Object({ orgId: Type.String({ format: 'uuid' }), missionId: Type.String({ format: 'uuid' }) });
@@ -47,6 +48,12 @@ const UploadBody = Type.Object({
   droneId: Type.String({ format: 'uuid' }),
   acceptAirspaceConflicts: Type.Optional(
     Type.Boolean({ description: 'Upload although the airspace check is blocked (owners and administrators only – it takes both drone control and authorisation decisions; recorded in the audit log)' }),
+  ),
+  start: Type.Optional(
+    Type.Boolean({
+      description:
+        'Start the mission once the drone has it (`mission_start`: on the ground it arms and takes off) – in the same request: not if the drone was told to stop (hold, land, return or pause) after this request was received. The answer says how the start went (`start`).',
+    }),
   ),
 });
 const ScheduleBody = Type.Object({
@@ -78,6 +85,8 @@ export const MAX_ORG_MISSIONS = 1000;
 const LIST_PAGE = 50;
 
 export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): void {
+  /** Missions being deleted (what refers to each cleared a batch at a time meanwhile). */
+  const deletingMissions = new Set<string>();
   const { db, hub, terrain } = ctx;
 
   const missionDto = (r: any): MissionDto => {
@@ -173,24 +182,13 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
       const swarm = req.query.swarm ? 1 : 0;
       // Read and written a few missions at a time – a long one by itself – each part in a turn of
       // its own (see lib/turns.ts) and only as fast as the answer is taken: many long missions never
-      // hold up the server. The order first (no plan read for it: sorting whole rows would read
-      // every plan), then each mission by itself.
-      const body = rowsInParts<{ id: string; updated_at: string }>(
-        ownerOfWork(),
-        (after) =>
-          db.all<{ id: string; updated_at: string }>(
-            `SELECT m.id, m.updated_at FROM missions m WHERE m.org_id = ? AND (? = 1 OR m.swarm_id IS NULL) AND (? IS NULL OR m.updated_at < ? OR (m.updated_at = ? AND m.id < ?))
-              ORDER BY m.updated_at DESC, m.id DESC LIMIT ${LIST_PAGE}`,
-            a.orgId,
-            swarm,
-            after?.updated_at ?? null,
-            after?.updated_at ?? null,
-            after?.updated_at ?? null,
-            after?.id ?? null,
-          ),
-        ({ id }) => listedMission(id),
-        LIST_PAGE,
-      );
+      // hold up the server. The order first – as it is when asked for: their ids in one go, from the
+      // index (no plan read for it: sorting whole rows would read every plan) – then each mission by
+      // itself: one changed meanwhile (moved to the top) is listed once, where it was, never skipped.
+      const ids = db
+        .all<{ id: string }>('SELECT m.id FROM missions m WHERE m.org_id = ? AND (? = 1 OR m.swarm_id IS NULL) ORDER BY m.updated_at DESC, m.id DESC', a.orgId, swarm)
+        .map((r) => r.id);
+      const body = rowsInParts(ownerOfWork(), indexPages(ids.length, LIST_PAGE), (i) => listedMission(ids[i]!), LIST_PAGE);
       return reply.type('application/json; charset=utf-8').send(body);
     },
   );
@@ -251,34 +249,65 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
     const m = loadMission(a.orgId, req.params.missionId);
     // A mission loaded on a drone (or being flown) is still in use: its flight is recorded
     // against it and its scheduled operation is linked to that flight.
-    const loadedOn = hub.dronesWithMission(a.orgId, m.id);
-    const flying = db.all<{ name: string }>(
-      "SELECT d.name FROM flights f JOIN drones d ON d.id = f.drone_id WHERE f.mission_id = ? AND f.status = 'in_progress'",
-      m.id,
-    );
-    // ...and drones that lost the link a moment ago with it on board (they pick it up again when
-    // they reconnect). A drone away for longer reports it as unknown when it is back.
-    const away = db.all<{ name: string }>(
-      'SELECT d.name FROM drone_missions dm JOIN drones d ON d.id = dm.drone_id WHERE dm.mission_id = ? AND d.org_id = ? AND d.last_seen_at >= ?',
-      m.id,
-      a.orgId,
-      new Date(Date.now() - RECONNECT_WINDOW_MS).toISOString(),
-    );
-    const inUse = [...new Set([...loadedOn, ...flying.map((r) => r.name), ...away.map((r) => r.name)])];
-    if (inUse.length > 0) {
-      throw new HttpError(
-        409,
-        'mission_in_use',
-        `"${m.name}" is loaded on ${inUse.join(', ')}. Fly it, or upload another mission to ${inUse.length > 1 ? 'those drones' : 'that drone'}, before deleting it.`,
-        { drones: inUse },
+    const notInUse = () => {
+      const loadedOn = hub.dronesWithMission(a.orgId, m.id);
+      const flying = db.all<{ name: string }>(
+        "SELECT d.name FROM flights f JOIN drones d ON d.id = f.drone_id WHERE f.mission_id = ? AND f.status = 'in_progress'",
+        m.id,
       );
+      // ...and drones that lost the link a moment ago with it on board (they pick it up again when
+      // they reconnect). A drone away for longer reports it as unknown when it is back.
+      const away = db.all<{ name: string }>(
+        'SELECT d.name FROM drone_missions dm JOIN drones d ON d.id = dm.drone_id WHERE dm.mission_id = ? AND d.org_id = ? AND d.last_seen_at >= ?',
+        m.id,
+        a.orgId,
+        new Date(Date.now() - RECONNECT_WINDOW_MS).toISOString(),
+      );
+      const inUse = [...new Set([...loadedOn, ...flying.map((r) => r.name), ...away.map((r) => r.name)])];
+      if (inUse.length > 0) {
+        throw new HttpError(
+          409,
+          'mission_in_use',
+          `"${m.name}" is loaded on ${inUse.join(', ')}. Fly it, or upload another mission to ${inUse.length > 1 ? 'those drones' : 'that drone'}, before deleting it.`,
+          { drones: inUse },
+        );
+      }
+    };
+    notInUse();
+    if (deletingMissions.has(m.id)) throw new HttpError(409, 'mission_being_deleted', `"${m.name}" is being deleted already`);
+    deletingMissions.add(m.id);
+    try {
+      // What refers to it is cleared a batch at a time first, the event loop getting turns in between
+      // (see db/batches.ts) – the flights flown with it, its authorisations, the swarm operations based
+      // on it, and the operations flown with it (keeping its name in the history) – the mission itself
+      // then quick to delete. Given back if it is put to use meanwhile.
+      const cleared = [
+        await clearInBatches(db, 'flights', 'mission_id', m.id, { where: "status <> 'in_progress'", parent: 'missions' }),
+        await clearInBatches(db, 'authorizations', 'mission_id', m.id, { parent: 'missions' }),
+        await clearInBatches(db, 'swarm_operations', 'base_mission_id', m.id, { parent: 'missions' }),
+        await clearInBatches(db, 'schedules', 'mission_id', m.id, {
+          where: "status NOT IN ('scheduled', 'uploaded')",
+          set: 'mission_name = ?',
+          setArgs: [m.name],
+          parent: 'missions',
+        }),
+      ];
+      if (!db.get('SELECT 1 FROM missions WHERE id = ? AND org_id = ?', m.id, a.orgId)) return { ok: true };
+      try {
+        notInUse();
+      } catch (err) {
+        for (const c of cleared) await restoreInBatches(db, c);
+        throw err;
+      }
+      db.tx(() => {
+        // Operations still to fly go with the mission; those flown stay in the history (with its name).
+        db.run("DELETE FROM schedules WHERE mission_id = ? AND status IN ('scheduled', 'uploaded')", m.id);
+        db.run('UPDATE schedules SET mission_name = ? WHERE mission_id = ?', m.name, m.id);
+        db.run('DELETE FROM missions WHERE id = ? AND org_id = ?', m.id, a.orgId);
+      });
+    } finally {
+      deletingMissions.delete(m.id);
     }
-    db.tx(() => {
-      // Operations still to fly go with the mission; those flown stay in the history (with its name).
-      db.run("DELETE FROM schedules WHERE mission_id = ? AND status IN ('scheduled', 'uploaded')", m.id);
-      db.run('UPDATE schedules SET mission_name = ? WHERE mission_id = ?', m.name, m.id);
-      db.run('DELETE FROM missions WHERE id = ? AND org_id = ?', m.id, a.orgId);
-    });
     audit(db, a.orgId, a.userId, 'mission.delete', m.id, { name: m.name });
     return { ok: true };
   });
@@ -340,11 +369,11 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId);
       const m = loadMission(a.orgId, req.params.missionId);
-      const start = req.body.startAt ? new Date(req.body.startAt) : undefined;
+      const start = req.body.startAt ? parseDate(req.body.startAt, 'startAt') : undefined;
       const check = await checkMissionAirspaceAsync(db, ctx.airspace, a.orgId, m.plan, {
         droneId: req.body.droneId ?? null,
         startAt: start,
-        endAt: req.body.endAt ? new Date(req.body.endAt) : undefined,
+        endAt: req.body.endAt ? parseDate(req.body.endAt, 'endAt') : undefined,
         bufferM: req.body.bufferM,
       });
       if (!check) throw badRequest('Mission has no flight path');
@@ -352,10 +381,20 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
     },
   );
 
+  /** `Hub.stopSequence()` when an upload request was received (see `start` of the upload route). */
+  const receivedStopSeq = new WeakMap<object, number>();
+
   app.post<{ Params: MissionP; Body: Static<typeof UploadBody> }>(
     '/api/v2/organisations/:orgId/missions/:missionId/upload',
-    { schema: { ...tag, summary: 'Upload the mission to an online drone over the link', params: MissionParams, body: UploadBody } },
-    async (req) => {
+    {
+      schema: { ...tag, summary: 'Upload the mission to an online drone over the link (and start it)', params: MissionParams, body: UploadBody },
+      // Noted when the request is received – before it waits for its turns (its drone is named in
+      // its body, read later): told to stop since, the drone is not started (`start`).
+      onRequest: async (req) => {
+        receivedStopSeq.set(req, hub.stopSequence());
+      },
+    },
+    async (req): Promise<MissionUploadResult> => {
       const a = orgAccess(db, req, req.params.orgId, 'drone.control');
       const m = loadMission(a.orgId, req.params.missionId);
       if (!db.get('SELECT 1 FROM drones WHERE id = ? AND org_id = ?', req.body.droneId, a.orgId)) throw notFound('Drone');
@@ -390,7 +429,17 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
         // Another mission replaced the one uploaded for a schedule: that operation is pending again.
         db.run("UPDATE schedules SET status = 'scheduled' WHERE drone_id = ? AND status = 'uploaded' AND mission_id != ?", req.body.droneId, m.id);
         if (schedule) db.run("UPDATE schedules SET status = 'uploaded' WHERE id = ?", schedule.id);
-        return { result: r.result, message: r.message ?? null };
+        if (!req.body.start) return { result: r.result, message: r.message ?? null };
+        // Started in the same step as asked for: a stop sent to the drone since the request was
+        // received – while it waited for its turns, was checked or uploaded – is never overtaken.
+        const seq = receivedStopSeq.get(req);
+        const start =
+          seq !== undefined && hub.stoppedSince(req.body.droneId, seq)
+            ? { result: 'rejected', message: `${hub.droneName(req.body.droneId) ?? 'The drone'} was told to stop (hold, land, return or pause) after the start was asked for – mission not started` }
+            : await hub.sendCommand(a.orgId, req.body.droneId, { id: a.userId, name: a.userName, role: a.role }, 'mission_start', {}, null, {
+                stopsWhenReceived: hub.stopsSentTo(req.body.droneId),
+              });
+        return { result: r.result, message: r.message ?? null, start: { result: start.result, message: start.message ?? null } };
       }
       throw conflict(r.message ?? `Mission upload ${r.result}`);
     },
@@ -447,7 +496,7 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
         req.body.missionId,
         req.body.droneId,
         req.body.pilotId ?? null,
-        new Date(req.body.plannedAt).toISOString(),
+        parseDate(req.body.plannedAt, 'plannedAt').toISOString(),
         nowIso(),
       );
       // Pre-compute the terrain profile used by the fleet overview ("terrain that will be encountered").
@@ -476,7 +525,7 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
       if (req.body.status === 'cancelled' && ['in_progress', 'completed'].includes(s.status)) throw conflict('Schedule can no longer be cancelled');
       db.run(
         'UPDATE schedules SET planned_at = ?, pilot_id = ?, status = ? WHERE id = ?',
-        req.body.plannedAt ? new Date(req.body.plannedAt).toISOString() : s.planned_at,
+        req.body.plannedAt ? parseDate(req.body.plannedAt, 'plannedAt').toISOString() : s.planned_at,
         req.body.pilotId === undefined ? s.pilot_id : req.body.pilotId,
         req.body.status ?? s.status,
         s.id,

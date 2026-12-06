@@ -11,7 +11,7 @@ import { badRequest, forbidden, notFound } from '../lib/errors';
 import { nowIso, resolveRange, zonedDay } from '../lib/util';
 import { REPORT_MAX_FLIGHTS, buildReportSteps, reportCsvSteps, reportFlightCountSteps, reportHtmlSteps } from '../reports/report';
 import { samplePagesSteps } from '../flights/flight-service';
-import { runSliced, sortSteps, type Steps } from '../lib/slice';
+import { runInTurns, runSliced, sortSteps, type Steps } from '../lib/slice';
 import { flightsInWindows } from '../flights/windows';
 
 /** Flights per window when the trends are read (each with its analysis): a step of a few ms. */
@@ -134,7 +134,8 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
     { schema: { ...tag, summary: 'Maintenance of a drone: tasks with due state, log and predictive health trends', params: DroneParams } },
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId);
-      return maintenance.droneMaintenance(a.orgId, req.params.droneId);
+      // Its flights read a page at a time (see drone-totals.ts): a long history never holds up the server.
+      return runInTurns(maintenance.droneMaintenanceSteps(a.orgId, req.params.droneId));
     },
   );
 
@@ -143,7 +144,7 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
     { schema: { ...tag, summary: 'Schedule a maintenance task (every N flight hours, flights and/or days)', params: DroneParams, body: TaskBody } },
     async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId, 'drone.manage');
-      const t = maintenance.createTask(a.orgId, req.params.droneId, req.body);
+      const t = await runInTurns(maintenance.createTaskSteps(a.orgId, req.params.droneId, req.body));
       audit(db, a.orgId, a.userId, 'maintenance.task.create', t.id, { name: t.name, droneId: t.droneId });
       reply.code(201);
       return t;
@@ -155,7 +156,7 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
     { schema: { ...tag, summary: 'Add the default maintenance plan (inspection, propellers, motors, batteries)', params: DroneParams } },
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId, 'drone.manage');
-      return maintenance.applyDefaultPlan(a.orgId, req.params.droneId);
+      return runInTurns(maintenance.applyDefaultPlanSteps(a.orgId, req.params.droneId));
     },
   );
 
@@ -164,7 +165,7 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
     { schema: { ...tag, params: TaskParams, body: TaskPatch } },
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId, 'drone.manage');
-      return maintenance.updateTask(a.orgId, req.params.taskId, req.body);
+      return runInTurns(maintenance.updateTaskSteps(a.orgId, req.params.taskId, req.body));
     },
   );
 
@@ -190,7 +191,7 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
         }
       })();
       if (!allowed) throw forbidden('Only drone managers and the assignee can complete this task');
-      const t = maintenance.completeTask(a.orgId, req.params.taskId, { id: a.userId }, req.body ?? {});
+      const t = await runInTurns(maintenance.completeTaskSteps(a.orgId, req.params.taskId, { id: a.userId }, req.body ?? {}));
       audit(db, a.orgId, a.userId, 'maintenance.task.complete', t.id, { name: t.name, droneId: t.droneId });
       return t;
     },
@@ -202,7 +203,7 @@ export function registerMaintenanceRoutes(app: FastifyInstance, ctx: AppContext)
     async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId, 'drone.manage');
       reply.code(201);
-      return maintenance.addRecord(a.orgId, req.params.droneId, { id: a.userId }, req.body);
+      return runInTurns(maintenance.addRecordSteps(a.orgId, req.params.droneId, { id: a.userId }, req.body));
     },
   );
 

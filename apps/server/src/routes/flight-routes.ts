@@ -9,7 +9,7 @@ import type { AppContext } from '../context';
 import { orgAccess } from '../auth/auth';
 import { parseJson } from '../db/database';
 import { audit } from '../lib/audit';
-import { badRequest, conflict, notFound } from '../lib/errors';
+import { badRequest, conflict, notFound, refuseWhileDeleted } from '../lib/errors';
 import { readMultipart } from '../lib/multipart';
 import { nowIso, resolveRange, safeFilename, uuid } from '../lib/util';
 import { isSafeImageType, sniffImageFile } from '../lib/images';
@@ -29,7 +29,7 @@ import {
   samplePagesSteps,
 } from '../flights/flight-service';
 import { LogFormatError, normalizeLogSteps } from '../flights/ingest';
-import { DuplicateLogError, ImportGoneError, importFlight } from '../flights/import';
+import { DuplicateLogError, ImportGoneError, NO_LOG_WHILE_DELETED, importFlight } from '../flights/import';
 import { finalizeFlight } from '../flights/finalize';
 import { clearFlightRows } from '../flights/cleanup';
 import { assertPilot } from '../orgs/org-service';
@@ -304,6 +304,10 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         if (!file) throw badRequest('file is required');
         const drone = db.get<{ id: string }>('SELECT id FROM drones WHERE id = ? AND org_id = ?', fields.droneId ?? '', a.orgId);
         if (!drone) throw badRequest('droneId must reference a drone of this organisation');
+        // Nothing is added to a drone – or an organisation – being deleted (see refuseWhileDeleted):
+        // checked again once the log is read, and where its flight is created.
+        const refuse = () => refuseWhileDeleted(ctx.hub, { orgId: a.orgId, droneId: drone.id }, NO_LOG_WHILE_DELETED);
+        refuse();
         let pilotId: string | null = fields.pilotId || null;
         if (pilotId) assertPilot(db, a.orgId, pilotId);
         if (!pilotId && can(a.role, 'drone.control')) pilotId = a.userId;
@@ -318,6 +322,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
           if (err instanceof LogFormatError || err instanceof ULogError) throw badRequest(err.message);
           throw err;
         }
+        refuse();
         // The log of a flight already recorded (live over the link, or from another of its logs) is
         // attached to it – as when the drone syncs it – rather than counted as a second flight.
         const known = log.absoluteTime ? sameFlightAs(db, drone.id, log.startedAt, log.endedAt) : null;
@@ -355,6 +360,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
             notes: fields.notes ?? '',
             log,
             file: { kind: log.kind, filename: file.filename, size: file.stored.size, sha256: file.stored.sha256, storagePath: file.stored.storagePath, uploadedBy: a.userId },
+            refuse,
           });
         } catch (err) {
           if (err instanceof DuplicateLogError) throw conflict(err.message, { flightId: err.flightId });
@@ -494,6 +500,8 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
     async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId, 'flight.upload');
       const flight = loadFlight(a.orgId, req.params.flightId);
+      // Nothing is added to a drone – or an organisation – being deleted (see refuseWhileDeleted).
+      refuseWhileDeleted(ctx.hub, { orgId: a.orgId, droneId: flight.droneId }, { org: 'no images can be added to it', drone: 'no images can be added to its flights' });
       const { fields, files } = await readMultipart(req, storage, 'payload', 50 * 1_048_576, 50);
       if (files.length === 0) throw badRequest('At least one image is required');
       const offsetMs = (Number(fields.timeOffsetS) || 0) * 1000;
@@ -532,6 +540,12 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         if (lat === null && captured) {
           const p = positionAt(samples, captured.getTime() + offsetMs);
           if (p) ({ lat, lon, altMsl: alt } = p);
+        }
+        // The flight deleted meanwhile (with its drone, say): none of the images left is kept – those
+        // recorded already went with it.
+        if (!db.get('SELECT 1 FROM flights WHERE id = ?', flight.id)) {
+          for (const rest of files.slice(idx)) storage.remove(rest.stored.storagePath);
+          throw conflict('The flight was deleted while its images were uploaded');
         }
         const id = uuid();
         db.run(

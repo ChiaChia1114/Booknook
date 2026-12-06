@@ -225,7 +225,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       const check = await checkMissionAirspaceAsync(db, ctx.airspace, orgId, plan, { droneId });
       return check?.verdict === 'blocked' ? blockingMessages(check.conflicts).join('; ') : null;
     });
-  ctx.notifications = new NotificationService({ db, hub: ctx.hub, webhooks: ctx.webhooks });
+  ctx.notifications = new NotificationService({ db, hub: ctx.hub, webhooks: ctx.webhooks, log: app.log });
   ctx.utm = new UtmMonitor(
     { db, hub: ctx.hub, airspace: ctx.airspace, notifications: ctx.notifications, sameSwarm: (a, b) => ctx.swarms.sameOperation(a, b) },
     opts.utm,

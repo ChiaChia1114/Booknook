@@ -11,6 +11,7 @@ import { encryptSecret, randomToken } from '../lib/crypto';
 import { notFound } from '../lib/errors';
 import { checkOutboundTarget, validateOutboundUrl } from '../lib/net';
 import { nowIso, uuid } from '../lib/util';
+import { deleteInBatches } from '../db/batches';
 import { logbookProviderDtos } from '../integrations/logbook-providers';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
@@ -102,10 +103,15 @@ export function registerIntegrationRoutes(app: FastifyInstance, ctx: AppContext)
 
   app.delete<{ Params: { orgId: string; webhookId: string } }>('/api/v2/organisations/:orgId/webhooks/:webhookId', { schema: tag }, async (req) => {
     const a = orgAccess(db, req, req.params.orgId, 'integrations.manage');
-    load(a.orgId, req.params.webhookId);
-    db.run('DELETE FROM webhooks WHERE id = ?', req.params.webhookId);
+    const w = load(a.orgId, req.params.webhookId);
+    // Nothing more queued for it; its delivery log – which can be large – deleted a batch at a time
+    // with turns for the rest in between (see db/batches.ts); the webhook itself then quick to delete.
+    db.run('UPDATE webhooks SET active = 0 WHERE id = ?', w.id);
     webhooks.invalidate(a.orgId);
-    audit(db, a.orgId, a.userId, 'webhook.delete', req.params.webhookId);
+    await deleteInBatches(db, 'webhook_deliveries', 'webhook_id = ?', [w.id]);
+    db.run('DELETE FROM webhooks WHERE id = ?', w.id);
+    webhooks.invalidate(a.orgId);
+    audit(db, a.orgId, a.userId, 'webhook.delete', w.id);
     return { ok: true };
   });
 

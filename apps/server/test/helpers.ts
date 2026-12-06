@@ -6,6 +6,8 @@ import WebSocket from 'ws';
 import { loadConfig, type Config } from '../src/config';
 import { buildApp, type BuildOptions } from '../src/app';
 import type { AppContext } from '../src/context';
+import type { Db } from '../src/db/database';
+import { MIGRATIONS } from '../src/db/schema';
 import type { FastifyInstance } from 'fastify';
 
 process.removeAllListeners('warning');
@@ -19,6 +21,16 @@ export interface TestServer {
   port: number;
   /** Stops the server and deletes its data (kept when the data directory was given). */
   close(): Promise<void>;
+}
+
+/** The indexes migration 26 creates – dropped to make a database as it was before it. */
+const MIGRATION_26_INDEXES = [...MIGRATIONS[25]!.matchAll(/CREATE INDEX (\w+)/g)].map((m) => m[1]!);
+
+/** Makes the database as it was before migration 26: without its indexes, its trigger and its column. */
+export function undoMigration26(db: Db): void {
+  for (const index of MIGRATION_26_INDEXES) db.run(`DROP INDEX ${index}`);
+  db.run('DROP TRIGGER drones_authorizations_kept');
+  db.run('ALTER TABLE authorizations DROP COLUMN drone_deleted');
 }
 
 /**
@@ -48,6 +60,45 @@ export async function startServer(opts: BuildOptions & { config?: Partial<Config
       if (!given) rmSync(dataDir, { recursive: true, force: true });
     },
   };
+}
+
+const threadCpuMs = (): number => {
+  const p = process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage };
+  const u = p.threadCpuUsage ? p.threadCpuUsage() : process.cpuUsage();
+  return (u.user + u.system) / 1000;
+};
+
+/**
+ * The longest stretch of the event loop's work while `f` runs (ms): the CPU time of its thread
+ * between two of its turns, bounded by the wall time between them – another process taking the
+ * CPU meanwhile is not counted.
+ */
+export async function blockedWhile<T>(f: () => Promise<T>): Promise<{ value: T; blocked: number }> {
+  (globalThis as { gc?: () => void }).gc?.();
+  await new Promise((r) => setTimeout(r, 20));
+  let blocked = 0;
+  let last = performance.now();
+  let lastCpu = threadCpuMs();
+  const gap = () => {
+    const now = performance.now();
+    const cpu = threadCpuMs();
+    blocked = Math.max(blocked, Math.min(now - last, cpu - lastCpu));
+    last = now;
+    lastCpu = cpu;
+  };
+  let on = true;
+  const tick = () => {
+    gap();
+    if (on) setImmediate(tick);
+  };
+  setImmediate(tick);
+  try {
+    const value = await f();
+    gap();
+    return { value, blocked };
+  } finally {
+    on = false;
+  }
 }
 
 export interface Session {

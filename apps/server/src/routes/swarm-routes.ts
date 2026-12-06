@@ -4,7 +4,7 @@ import { FORMATION_PATTERNS } from '@athena-sky/shared';
 import type { AppContext } from '../context';
 import { sendJsonInParts } from '../lib/json-parts';
 import { orgAccess } from '../auth/auth';
-import { badRequest } from '../lib/errors';
+import { parseDate } from '../lib/util';
 
 const Uuid = Type.String({ format: 'uuid' });
 const OrgParams = Type.Object({ orgId: Uuid });
@@ -109,7 +109,9 @@ export function registerSwarmRoutes(app: FastifyInstance, ctx: AppContext): void
     { schema: { tags: ['notifications'], summary: 'UTM, traffic, separation, drone and swarm notifications (newest first) with the unread count', params: OrgParams, querystring: NotificationQuery } },
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId);
-      return notifications.list(a.orgId, a.userId, { limit: req.query.limit, before: req.query.before ?? null, active: req.query.active });
+      // As the times are stored (UTC, as `toISOString()` writes them – compared as text): however it was written.
+      const before = req.query.before ? parseDate(req.query.before, 'before').toISOString() : null;
+      return notifications.list(a.orgId, a.userId, { limit: req.query.limit, before, active: req.query.active });
     },
   );
 
@@ -118,9 +120,9 @@ export function registerSwarmRoutes(app: FastifyInstance, ctx: AppContext): void
     { schema: { tags: ['notifications'], summary: 'Mark notifications as read up to a time (default: now)', params: OrgParams, body: ReadBody } },
     async (req) => {
       const a = orgAccess(db, req, req.params.orgId);
-      const until = req.body?.until ?? new Date().toISOString();
-      if (Number.isNaN(Date.parse(until))) throw badRequest('until must be a date-time');
-      return { readUntil: notifications.markRead(a.orgId, a.userId, new Date(until).toISOString()) };
+      // Never beyond now: what comes later is unread (see `markRead`).
+      const until = req.body?.until ? parseDate(req.body.until, 'until') : new Date();
+      return { readUntil: notifications.markRead(a.orgId, a.userId, until.toISOString()) };
     },
   );
 }

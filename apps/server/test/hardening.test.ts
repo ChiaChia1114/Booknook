@@ -12,7 +12,7 @@ import { encodeTerrarium } from '../src/geo/terrain';
 import { DiskTileCache, TileBudget, chargeTiles } from '../src/geo/tile-store';
 import { effectiveStart, runCompliance } from '../src/flights/flight-service';
 import { ROW_PIECE_CHARS } from '../src/lib/json-parts';
-import { addMember, api, multipart, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
+import { addMember, api, multipart, signup, startServer, undoMigration26, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 
@@ -161,6 +161,10 @@ describe('names', () => {
       a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN cancelled_at');
       a.ctx.db.run('ALTER TABLE flights DROP COLUMN track_preview');
       a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN cancelled_by');
+      // Migration 26: a drone's flights in an order of their own (replacing migration 23's index by
+      // start and flight time); what refers to missions, drones, flights, packages and tasks, and the
+      // times of notifications and webhook deliveries, in indexes; authorisations of deleted drones.
+      undoMigration26(a.ctx.db);
       // Migration 25: missions' statistics kept by themselves.
       a.ctx.db.run('DROP TRIGGER missions_stats_stale');
       a.ctx.db.run('DROP TABLE mission_stats');
@@ -173,7 +177,7 @@ describe('names', () => {
       a.ctx.db.run('ALTER TABLE authorizations DROP COLUMN points');
       // Migration 23: what the lists, counts and sums of flights go through.
       for (const trigger of ['flights_compliant_inserted', 'flights_compliant_checked']) a.ctx.db.run(`DROP TRIGGER ${trigger}`);
-      for (const index of ['flights_org_list', 'flights_drone_usage', 'drones_fleet']) a.ctx.db.run(`DROP INDEX ${index}`);
+      for (const index of ['flights_org_list', 'drones_fleet']) a.ctx.db.run(`DROP INDEX ${index}`);
       a.ctx.db.run('ALTER TABLE flights DROP COLUMN compliant');
       a.ctx.db.run('CREATE INDEX flights_drone ON flights(drone_id, started_at)');
       // A flight checked then: whether it was compliant is read from its check (migration 23).

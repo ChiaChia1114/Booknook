@@ -121,8 +121,10 @@ export interface ReservationLike {
   id: string;
   /** Organisation holding the reservation. */
   orgId?: string;
-  /** Drone the reservation was granted for (null: any drone of the organisation). */
+  /** Drone the reservation was granted for (null: any drone of the organisation – unless `droneDeleted`). */
   droneId?: string | null;
+  /** Granted for a drone deleted since (its `droneId` cleared): for no other drone. */
+  droneDeleted?: boolean;
   droneName?: string | null;
   /** Shown on the public safety map: other operators may see who holds it. */
   isPublic?: boolean;

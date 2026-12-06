@@ -486,14 +486,26 @@ function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: strin
       }
     }
   }
-  // The flight's own drone, or an organisation-wide authorisation (no drone) – as the live UTM
-  // monitor; every one that was in effect during the flight, cancelled since or not.
+  // The flight's own drone, or an organisation-wide authorisation (no drone – not one of a drone
+  // deleted since) – as the live UTM monitor; every one that was in effect during the flight,
+  // cancelled since or not.
   const auths: ComplianceInput['authorizations'] = [];
-  yield* inEffect<{ reference: string; geometry: string; max_alt_m: number; drone_id: string | null; mission_id: string | null; start_at: string; end_at: string; approved_at: string | null; cancelled_at: string | null }>(
+  yield* inEffect<{
+    reference: string;
+    geometry: string;
+    max_alt_m: number;
+    drone_id: string | null;
+    drone_deleted: number;
+    mission_id: string | null;
+    start_at: string;
+    end_at: string;
+    approved_at: string | null;
+    cancelled_at: string | null;
+  }>(
     true,
-    'a.reference, a.geometry, a.max_alt_m, a.drone_id, a.mission_id, a.start_at, a.end_at, a.approved_at, a.cancelled_at',
+    'a.reference, a.geometry, a.max_alt_m, a.drone_id, a.drone_deleted, a.mission_id, a.start_at, a.end_at, a.approved_at, a.cancelled_at',
     (a) => {
-      if (!a.approved_at || (a.drone_id !== null && a.drone_id !== f.drone_id)) return;
+      if (!a.approved_at || a.drone_deleted || (a.drone_id !== null && a.drone_id !== f.drone_id)) return;
       const geometry = parseJson<AuthGeometry | null>(a.geometry, null);
       const startAt = effectiveStart(a.start_at, a.approved_at);
       const endAt = effectiveEnd(a.end_at, a.cancelled_at);

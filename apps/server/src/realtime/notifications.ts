@@ -7,6 +7,7 @@
 import type { NotificationCategory, NotificationDto, NotificationLevel, NotificationListDto } from '@athena-sky/shared';
 import type { Db } from '../db/database';
 import { parseJson } from '../db/database';
+import { deleteInBatches } from '../db/batches';
 import type { WebhookDispatcher } from '../integrations/webhooks';
 import { nowIso, uuid } from '../lib/util';
 import type { Hub } from './hub';
@@ -26,6 +27,16 @@ const UTM_CATEGORIES = new Set<NotificationCategory>(['airspace', 'traffic', 'se
 const RETENTION_DAYS = 90;
 /** UTM alerts are compliance evidence: kept as long as reports can look back (2 years). */
 const UTM_RETENTION_DAYS = 731;
+/** How long the notifications of each category are kept (days). */
+const RETENTION: Record<NotificationCategory, number> = {
+  airspace: UTM_RETENTION_DAYS,
+  traffic: UTM_RETENTION_DAYS,
+  separation: UTM_RETENTION_DAYS,
+  altitude: UTM_RETENTION_DAYS,
+  drone: RETENTION_DAYS,
+  swarm: RETENTION_DAYS,
+  maintenance: RETENTION_DAYS,
+};
 
 const SELECT = 'SELECT n.*, d.name AS drone_name FROM notifications n LEFT JOIN drones d ON d.id = n.drone_id';
 
@@ -47,11 +58,24 @@ function dto(r: any): NotificationDto {
 
 export class NotificationService {
   private readonly pruneTimer: ReturnType<typeof setInterval>;
+  /** The pruning under way, if any. */
+  private pruning: Promise<void> | null = null;
+  private stopped = false;
 
-  constructor(private readonly deps: { db: Db; hub: Hub; webhooks: WebhookDispatcher }) {
-    this.prune();
-    this.pruneTimer = setInterval(() => this.prune(), 6 * 3_600_000);
+  constructor(private readonly deps: { db: Db; hub: Hub; webhooks: WebhookDispatcher; log?: { error(obj: unknown, msg?: string): void } }) {
+    this.startPruning();
+    this.pruneTimer = setInterval(() => this.startPruning(), 6 * 3_600_000);
     this.pruneTimer.unref?.();
+  }
+
+  /** Prunes in the background (once at a time); a failure is logged – unless it is the server stopping meanwhile. */
+  private startPruning(): void {
+    if (this.pruning || this.stopped) return;
+    this.pruning = this.prune()
+      .catch((err) => {
+        if (!this.stopped) this.deps.log?.error({ err }, 'pruning notifications failed');
+      })
+      .finally(() => (this.pruning = null));
   }
 
   create(orgId: string, n: NewNotification): NotificationDto {
@@ -89,8 +113,15 @@ export class NotificationService {
     return r ? dto(r) : null;
   }
 
+  /**
+   * Up to when the member has read the notifications – never beyond now: one beyond it (the clock set
+   * back since it was kept) reads as now. Those an earlier release kept beyond now were set to the
+   * time of the upgrade (migration 26).
+   */
   private readUntil(orgId: string, userId: string): string | null {
-    return this.deps.db.get<{ read_until: string }>('SELECT read_until FROM notification_reads WHERE org_id = ? AND user_id = ?', orgId, userId)?.read_until ?? null;
+    const until = this.deps.db.get<{ read_until: string }>('SELECT read_until FROM notification_reads WHERE org_id = ? AND user_id = ?', orgId, userId)?.read_until ?? null;
+    const now = nowIso();
+    return until !== null && until > now ? now : until;
   }
 
   list(orgId: string, userId: string, opts: { limit?: number; before?: string | null; active?: boolean } = {}): NotificationListDto {
@@ -108,10 +139,15 @@ export class NotificationService {
     return { items: rows.map(dto), unread, readUntil };
   }
 
+  /**
+   * Marks the notifications as read up to `until` (UTC, as `toISOString()` writes it) – never beyond
+   * now: those that come later are unread. The cursor only moves forward.
+   */
   markRead(orgId: string, userId: string, until: string = nowIso()): string {
-    // The cursor only moves forward.
+    const now = nowIso();
+    const upTo = until > now ? now : until;
     const cur = this.readUntil(orgId, userId);
-    const next = cur && cur > until ? cur : until;
+    const next = cur && cur > upTo ? cur : upTo;
     this.deps.db.run(
       'INSERT INTO notification_reads (org_id, user_id, read_until) VALUES (?, ?, ?) ON CONFLICT (org_id, user_id) DO UPDATE SET read_until = excluded.read_until',
       orgId,
@@ -121,14 +157,24 @@ export class NotificationService {
     return next;
   }
 
-  prune(): void {
-    const before = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
-    const utm = [...UTM_CATEGORIES];
-    this.deps.db.run(`DELETE FROM notifications WHERE created_at < ? AND category NOT IN (${utm.map(() => '?').join(', ')})`, before(RETENTION_DAYS), ...utm);
-    this.deps.db.run(`DELETE FROM notifications WHERE created_at < ? AND category IN (${utm.map(() => '?').join(', ')})`, before(UTM_RETENTION_DAYS), ...utm);
+  /**
+   * Deletes the notifications kept long enough (see RETENTION), a batch at a time with turns for the
+   * rest in between (see db/batches.ts): category by category (each found in the index from the
+   * last), each one's read from the index, oldest first.
+   */
+  async prune(): Promise<void> {
+    const { db } = this.deps;
+    for (let category = ''; ; ) {
+      const next = db.get<{ c: string }>('SELECT category AS c FROM notifications WHERE category > ? ORDER BY category LIMIT 1', category)?.c;
+      if (next === undefined || this.stopped) return;
+      category = next;
+      const days = RETENTION[category as NotificationCategory] ?? RETENTION_DAYS;
+      await deleteInBatches(db, 'notifications', 'category = ? AND created_at < ?', [category, new Date(Date.now() - days * 86_400_000).toISOString()]);
+    }
   }
 
   stop(): void {
+    this.stopped = true;
     clearInterval(this.pruneTimer);
   }
 }

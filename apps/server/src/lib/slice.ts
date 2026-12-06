@@ -44,6 +44,25 @@ export async function runSliced<T>(steps: Steps<T>, sliceMs = SLICE_MS): Promise
   }
 }
 
+/**
+ * Runs the steps a slice at a time in the turns of the member (or address) whose request it serves –
+ * like `runSliced`, but without taking one of their computation slots: for work that is short but
+ * for a few (a drone's totals – long only for a drone of a long history).
+ */
+export async function runInTurns<T>(steps: Steps<T>, sliceMs = SLICE_MS): Promise<T> {
+  const pace = pacer(sliceMs);
+  for (;;) {
+    const r = steps.next();
+    if (r.done) return r.value;
+    await pace();
+  }
+}
+
+/** Whether a value is steps (a generator) rather than what they make. */
+export function isSteps<T>(v: unknown): v is Steps<T> {
+  return typeof v === 'object' && v !== null && typeof (v as { next?: unknown }).next === 'function' && typeof (v as { [Symbol.iterator]?: unknown })[Symbol.iterator] === 'function';
+}
+
 /** For loops in async functions: `await pace()` waits for the next turn once a slice is used up. */
 export function pacer(sliceMs = SLICE_MS): () => Promise<void> | void {
   const owner = ownerOfWork();

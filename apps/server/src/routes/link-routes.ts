@@ -2,13 +2,13 @@ import type { FastifyInstance } from 'fastify';
 import { Readable } from 'node:stream';
 import type { AppContext } from '../context';
 import { sha256Hex } from '../lib/crypto';
-import { badRequest, unauthorized } from '../lib/errors';
+import { badRequest, refuseWhileDeleted, unauthorized } from '../lib/errors';
 import { nowIso, safeFilename, uuid } from '../lib/util';
 import { LogFormatError, normalizeLogSteps } from '../flights/ingest';
 import { ULogError } from '../flights/ulog';
 import { sameFlightAs } from '../flights/flight-service';
 import { finalizeFlight } from '../flights/finalize';
-import { DuplicateLogError, ImportGoneError, importFlight } from '../flights/import';
+import { DuplicateLogError, ImportGoneError, NO_LOG_WHILE_DELETED, importFlight } from '../flights/import';
 import { runSliced } from '../lib/slice';
 
 /**
@@ -27,6 +27,10 @@ export async function registerLinkRoutes(app: FastifyInstance, ctx: AppContext):
         const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? '');
         const drone = m ? db.get<{ id: string; org_id: string }>('SELECT id, org_id FROM drones WHERE link_key_hash = ?', sha256Hex(m[1]!)) : undefined;
         if (!drone) throw unauthorized('Invalid drone key');
+        // Nothing is added to a drone – or an organisation – being deleted (see refuseWhileDeleted):
+        // checked again once the log is read, and where its flight is created.
+        const refuse = () => refuseWhileDeleted(ctx.hub, { orgId: drone.org_id, droneId: drone.id }, NO_LOG_WHILE_DELETED);
+        refuse();
         if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw badRequest('Empty log');
         const filename = safeFilename(String(req.headers['x-filename'] ?? 'onboard.ulg'));
         const stored = await storage.save('logs', Readable.from([req.body]), config.maxUploadMb * 1_048_576);
@@ -39,6 +43,7 @@ export async function registerLinkRoutes(app: FastifyInstance, ctx: AppContext):
         try {
           // In slices: a long log is read while the server goes on answering.
           log = await runSliced(normalizeLogSteps(req.body, filename));
+          refuse();
         } catch (err) {
           storage.remove(stored.storagePath);
           if (err instanceof LogFormatError || err instanceof ULogError) throw badRequest(err.message);
@@ -86,7 +91,7 @@ export async function registerLinkRoutes(app: FastifyInstance, ctx: AppContext):
         }
         let flightId: string;
         try {
-          flightId = await importFlight(db, storage, { orgId: drone.org_id, droneId: drone.id, pilotId: null, notes: '', log, file });
+          flightId = await importFlight(db, storage, { orgId: drone.org_id, droneId: drone.id, pilotId: null, notes: '', log, file, refuse });
         } catch (err) {
           if (err instanceof DuplicateLogError) {
             storage.remove(stored.storagePath);

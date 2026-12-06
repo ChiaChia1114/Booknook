@@ -714,4 +714,51 @@ CREATE TRIGGER missions_stats_stale AFTER UPDATE OF plan ON missions BEGIN
   DELETE FROM mission_stats WHERE mission_id = NEW.id;
 END;
 `,
+  // 26: a drone's flights in an order of their own – by start, those started at the same moment by
+  // their id – read a page at a time from where the last page ended, however many share a start
+  // (see flights/drone-totals.ts; replacing the index by start and then flight time). The columns
+  // that refer to an organisation, mission, drone, flight, firmware package or maintenance task in an
+  // index: deleting one clears or deletes what refers to it without reading through a whole table
+  // (see db/batches.ts). The flights being recorded live by themselves: a drone, an organisation or
+  // a mission in use is found without reading through its flights. Notifications by their category
+  // and webhook deliveries by their event, then by time: those kept long enough are removed a batch
+  // at a time, each read from the index directly. An airspace authorisation of a drone that is
+  // deleted keeps that it was the drone's (`drone_deleted`, set by the database itself whichever way
+  // the drone goes): with no drone, it would read as one for the whole organisation – covering every
+  // other drone, live and in the compliance of their flights. An organisation's drones in the order
+  // of their name: the drone list's order read in one go. A member's notifications read up to a time
+  // still to come (an earlier release kept the one asked for): read up to the upgrade – those that
+  // come later are unread.
+  `
+DROP INDEX IF EXISTS flights_drone_usage;
+CREATE INDEX flights_drone_history ON flights(drone_id, started_at, id, duration_s, distance_m, health_score, battery_start, battery_end, status);
+CREATE INDEX flights_mission ON flights(mission_id, status) WHERE mission_id IS NOT NULL;
+CREATE INDEX flights_live_drone ON flights(drone_id) WHERE status = 'in_progress' AND source = 'live';
+CREATE INDEX flights_live_org ON flights(org_id, started_at) WHERE status = 'in_progress' AND source = 'live';
+CREATE INDEX notifications_drone ON notifications(drone_id) WHERE drone_id IS NOT NULL;
+CREATE INDEX notifications_category ON notifications(category, created_at);
+CREATE INDEX authorizations_drone ON authorizations(drone_id, status, end_at) WHERE drone_id IS NOT NULL;
+ALTER TABLE authorizations ADD COLUMN drone_deleted INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER drones_authorizations_kept BEFORE DELETE ON drones BEGIN
+  UPDATE authorizations SET drone_deleted = 1 WHERE drone_id = OLD.id;
+END;
+CREATE INDEX authorizations_mission ON authorizations(mission_id) WHERE mission_id IS NOT NULL;
+CREATE INDEX schedules_mission ON schedules(mission_id) WHERE mission_id IS NOT NULL;
+CREATE INDEX schedules_flight ON schedules(flight_id) WHERE flight_id IS NOT NULL;
+CREATE INDEX firmware_updates_package ON firmware_updates(package_id);
+CREATE INDEX maintenance_records_task ON maintenance_records(task_id) WHERE task_id IS NOT NULL;
+CREATE INDEX swarm_operations_mission ON swarm_operations(base_mission_id) WHERE base_mission_id IS NOT NULL;
+CREATE INDEX drone_missions_mission ON drone_missions(mission_id);
+CREATE INDEX webhook_deliveries_event ON webhook_deliveries(event, created_at);
+CREATE INDEX api_tokens_org ON api_tokens(org_id);
+CREATE INDEX flight_files_org ON flight_files(org_id);
+CREATE INDEX payload_images_org ON payload_images(org_id);
+CREATE INDEX firmware_packages_org ON firmware_packages(org_id);
+CREATE INDEX firmware_updates_org ON firmware_updates(org_id);
+CREATE INDEX maintenance_tasks_org ON maintenance_tasks(org_id);
+CREATE INDEX maintenance_records_org ON maintenance_records(org_id);
+CREATE INDEX user_preferences_org ON user_preferences(org_id);
+CREATE INDEX drones_org_name ON drones(org_id, name);
+UPDATE notification_reads SET read_until = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE read_until > strftime('%Y-%m-%dT%H:%M:%fZ', 'now');
+`,
 ];

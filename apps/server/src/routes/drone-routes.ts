@@ -10,12 +10,14 @@ import { parseJson } from '../db/database';
 import { audit } from '../lib/audit';
 import { randomToken, sha256Hex } from '../lib/crypto';
 import { HttpError, badRequest, conflict, forbidden, notFound } from '../lib/errors';
-import { clearFlightRows, dronesInFlight, flightsOf, storedFilesOf } from '../flights/cleanup';
+import { deleteFlightsInBatches, dronesInFlight, storedFilesOf } from '../flights/cleanup';
+import { clearInBatches, deleteInBatches } from '../db/batches';
 import { trackPreviewAsync } from '../flights/flight-service';
 import { readMultipart } from '../lib/multipart';
 import { nowIso, uuid } from '../lib/util';
-import { rowsInParts } from '../lib/json-parts';
-import { pacer } from '../lib/slice';
+import { indexPages, rowsInParts } from '../lib/json-parts';
+import { pacer, runInTurns, type Steps } from '../lib/slice';
+import { batteryHealthOf, droneTotalsSteps, healthAverage } from '../flights/drone-totals';
 import { ownerOfWork } from '../lib/turns';
 
 const OrgParams = Type.Object({ orgId: Type.String({ format: 'uuid' }) });
@@ -56,17 +58,6 @@ const FirmwareUpdateBody = Type.Object({ packageId: Type.String({ format: 'uuid'
 
 const tag = { tags: ['drones'] };
 
-/** Estimated battery health from the trend of consumption rate (%/min): first flights vs latest flights. */
-export function batteryHealth(rates: number[]): number | null {
-  if (rates.length < 6) return null;
-  const k = Math.min(5, Math.floor(rates.length / 2));
-  const avg = (a: number[]) => a.reduce((s, v) => s + v, 0) / a.length;
-  const baseline = avg(rates.slice(0, k));
-  const recent = avg(rates.slice(-k));
-  if (!(baseline > 0) || !(recent > 0)) return null;
-  return Math.round(Math.max(0, Math.min(100, (100 * baseline) / recent)));
-}
-
 export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void {
   const { db, hub, storage, config } = ctx;
 
@@ -94,14 +85,13 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
     return { scheduleId: r.id, missionId: r.mission_id, name: r.name, plannedAt: r.planned_at, terrain: known.terrain, route: known.route };
   };
 
-  const droneDto = (r: any): DroneDto => {
-    const flights = db.all<{ battery_start: number | null; battery_end: number | null; duration_s: number }>(
-      "SELECT battery_start, battery_end, duration_s FROM flights WHERE drone_id = ? AND status != 'in_progress' ORDER BY started_at",
-      r.id,
-    );
-    const rates = flights
-      .filter((f) => f.battery_start !== null && f.battery_end !== null && f.duration_s >= 60 && f.battery_start! > f.battery_end!)
-      .map((f) => (f.battery_start! - f.battery_end!) / (f.duration_s / 60));
+  /**
+   * The drone as listed – with what its flights add up to, read from the index of its flights a page
+   * at a time (see drone-totals.ts): a drone of a long history never holds up the server.
+   */
+  function* droneDtoSteps(r: any): Steps<DroneDto> {
+    const totals = yield* droneTotalsSteps(db, r.id);
+    const health = healthAverage(totals.health);
     const live = hub.droneState(r.id);
     const tel = live?.online ? live.telemetry : null;
     return {
@@ -119,27 +109,28 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
       lastPosition: tel ? { lat: tel.lat, lon: tel.lon, altMsl: tel.altMsl } : r.last_lat !== null ? { lat: r.last_lat, lon: r.last_lon, altMsl: r.last_alt ?? 0 } : null,
       online: live?.online ?? false,
       inFlight: !!live?.flightId,
-      flightCount: flights.length,
-      flightTimeS: r.flight_time ?? 0,
-      distanceM: r.distance ?? 0,
+      flightCount: totals.finished,
+      flightTimeS: totals.time.value,
+      distanceM: totals.distance.value,
       // Equivalent full cycles: the battery used by all flights, in whole packs.
-      batteryCycles: Math.round(flights.reduce((sum, f) => sum + (f.battery_start !== null && f.battery_end !== null ? Math.max(0, f.battery_start - f.battery_end) : 0), 0)) / 100,
-      batteryHealthPct: batteryHealth(rates),
-      healthScore: r.health === null || r.health === undefined ? null : Math.round(r.health),
+      batteryCycles: Math.round(totals.batteryUsedPct) / 100,
+      batteryHealthPct: batteryHealthOf(totals.rates),
+      // The average health of its latest ten flights with one.
+      healthScore: health === null ? null : Math.round(health),
       nextMission: nextMission(r.id),
       linkKeyPrefix: r.link_key_prefix,
     };
-  };
+  }
+  const droneDto = (r: any): Promise<DroneDto> => runInTurns(droneDtoSteps(r));
+  /** Steps making the JSON of what `steps` make. */
+  function* jsonOf<T>(steps: Steps<T>): Steps<string> {
+    return JSON.stringify(yield* steps);
+  }
 
   /** How many commands stopping the drone had been sent when a command request was received (see `Hub.stopsSentTo`). */
   const receivedStops = new WeakMap<object, number>();
 
-  const DRONE_SELECT = `SELECT d.*, f.name AS fleet_name,
-      (SELECT COALESCE(SUM(fl.duration_s), 0) FROM flights fl WHERE fl.drone_id = d.id) AS flight_time,
-      (SELECT COALESCE(SUM(fl.distance_m), 0) FROM flights fl WHERE fl.drone_id = d.id) AS distance,
-      (SELECT AVG(h.health_score) FROM (SELECT health_score FROM flights fl WHERE fl.drone_id = d.id AND fl.health_score IS NOT NULL
-         ORDER BY fl.started_at DESC LIMIT 10) h) AS health
-    FROM drones d LEFT JOIN fleets f ON f.id = d.fleet_id`;
+  const DRONE_SELECT = 'SELECT d.*, f.name AS fleet_name FROM drones d LEFT JOIN fleets f ON f.id = d.fleet_id';
 
   const loadDrone = (orgId: string, droneId: string): any => {
     const r = db.get(`${DRONE_SELECT} WHERE d.id = ? AND d.org_id = ?`, droneId, orgId);
@@ -206,24 +197,22 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
     async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId);
       const fleetId = req.query.fleetId || null;
-      // In order of name, a page of drones at a time, each read (with its flight time, distance,
-      // health and batteries – from the index of its flights) and written by itself in a turn of
-      // the event loop's (see json-parts.ts): a large fleet never holds up the server.
-      const body = rowsInParts<{ name: string; rid: number }>(
+      // In order of name – as it is when asked for: their rowids in one go, from the index – then
+      // each drone read and written by itself in a turn of the event loop's (see json-parts.ts), what
+      // its flights add up to read a page of them at a time (a drone of a long history in turns of its
+      // own): a large fleet never holds up the server. One renamed meanwhile is listed once, where it
+      // was – never skipped nor twice.
+      const rids = db
+        .all<{ rid: number }>('SELECT d.rowid AS rid FROM drones d WHERE d.org_id = ? AND (? IS NULL OR d.fleet_id = ?) ORDER BY d.name, d.rowid', a.orgId, fleetId, fleetId)
+        .map((r) => r.rid);
+      const body = rowsInParts(
         ownerOfWork(),
-        (after) =>
-          db.all<{ name: string; rid: number }>(
-            `SELECT d.name, d.rowid AS rid FROM drones d WHERE d.org_id = ? AND (? IS NULL OR d.fleet_id = ?)${after ? ' AND (d.name, d.rowid) > (?, ?)' : ''} ORDER BY d.name, d.rowid LIMIT 200`,
-            a.orgId,
-            fleetId,
-            fleetId,
-            ...(after ? [after.name, after.rid] : []),
-          ),
+        indexPages(rids.length, 200),
         // Read again only if still of the organisation and the fleet: a drone deleted after its rowid
         // was found can have left it to another drone.
-        ({ rid }) => {
-          const r = db.get<any>(`${DRONE_SELECT} WHERE d.rowid = ? AND d.org_id = ? AND (? IS NULL OR d.fleet_id = ?)`, rid, a.orgId, fleetId, fleetId);
-          return r ? JSON.stringify(droneDto(r)) : null;
+        (i) => {
+          const r = db.get<any>(`${DRONE_SELECT} WHERE d.rowid = ? AND d.org_id = ? AND (? IS NULL OR d.fleet_id = ?)`, rids[i]!, a.orgId, fleetId, fleetId);
+          return r ? jsonOf(droneDtoSteps(r)) : null;
         },
         200,
       );
@@ -257,7 +246,7 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
       );
       audit(db, a.orgId, a.userId, 'drone.create', id, { name: req.body.name });
       reply.code(201);
-      const dto: DroneCreatedDto = { ...droneDto(loadDrone(a.orgId, id)), linkKey: key };
+      const dto: DroneCreatedDto = { ...(await droneDto(loadDrone(a.orgId, id))), linkKey: key };
       return dto;
     },
   );
@@ -333,17 +322,59 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
           throw new HttpError(409, 'drone_in_flight', `${d.name} is flying – delete it once it has landed and its flight has been closed`);
         }
       };
+      // Nor while airspace is reserved for it: released first (cancelled – at the external flight
+      // authority too, where one decides), as the operator alone can (see migration 26).
+      const unreleased = () => {
+        const refs = db
+          .all<{ reference: string }>(
+            "SELECT reference FROM authorizations WHERE drone_id = ? AND status IN ('pending', 'approved') AND end_at > ? ORDER BY start_at, id LIMIT 6",
+            d.id,
+            nowIso(),
+          )
+          .map((r) => r.reference);
+        if (refs.length) {
+          throw new HttpError(
+            409,
+            'drone_has_authorizations',
+            `${d.name} has airspace authorisations in effect or to come (${refs.slice(0, 5).join(', ')}${refs.length > 5 ? ', …' : ''}) – cancel them, then delete it`,
+            { references: refs.slice(0, 5) },
+          );
+        }
+      };
       flying();
-      // Their samples first, a few at a time (see clearFlightRows) – then, checked again, the rest at once.
-      await clearFlightRows(db, flightsOf(db, { droneId: d.id }));
-      if (!db.get('SELECT 1 FROM drones WHERE id = ?', d.id)) return { ok: true };
-      flying();
-      const files = storedFilesOf(db, { droneId: d.id });
-      db.run('DELETE FROM drones WHERE id = ?', d.id);
-      hub.removeDrone(d.id);
-      for (const f of files) storage.remove(f);
-      audit(db, a.orgId, a.userId, 'drone.delete', d.id, { name: d.name });
-      return { ok: true };
+      unreleased();
+      // Its link closed and refused meanwhile: it cannot take off while its flights are deleted.
+      if (!hub.retire({ droneId: d.id })) throw new HttpError(409, 'drone_being_deleted', `${d.name} is being deleted already`);
+      try {
+        // Its flights a batch at a time, the event loop getting turns in between (see
+        // deleteFlightsInBatches), and so what else refers to it – the drone itself then quick to delete.
+        // Its notifications and authorisations stay in the history (an authorisation as the deleted
+        // drone's: never one for the whole organisation) – those ended or closed; one requested for it
+        // meanwhile keeps it from being deleted (see `unreleased`).
+        await deleteFlightsInBatches(db, storage, { droneId: d.id });
+        await clearInBatches(db, 'notifications', 'drone_id', d.id, { forget: true });
+        await clearInBatches(db, 'authorizations', 'drone_id', d.id, {
+          where: "status NOT IN ('pending', 'approved') OR end_at <= ?",
+          whereArgs: [nowIso()],
+          set: 'drone_deleted = 1',
+          forget: true,
+        });
+        await deleteInBatches(db, 'schedules', 'drone_id = ?', [d.id]);
+        await deleteInBatches(db, 'maintenance_records', 'drone_id = ?', [d.id]);
+        await deleteInBatches(db, 'firmware_updates', 'drone_id = ?', [d.id]);
+        if (!db.get('SELECT 1 FROM drones WHERE id = ?', d.id)) return { ok: true };
+        flying();
+        unreleased();
+        // What was added meanwhile, if anything, goes with it.
+        const files = storedFilesOf(db, { droneId: d.id });
+        db.run('DELETE FROM drones WHERE id = ?', d.id);
+        hub.removeDrone(d.id);
+        for (const f of files) storage.remove(f);
+        audit(db, a.orgId, a.userId, 'drone.delete', d.id, { name: d.name });
+        return { ok: true };
+      } finally {
+        hub.release({ droneId: d.id });
+      }
     },
   );
 

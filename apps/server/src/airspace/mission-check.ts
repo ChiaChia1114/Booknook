@@ -49,11 +49,13 @@ export function* checkOrgVolumeSteps(
   );
   const droneId = opts.droneId ?? null;
   if (droneId) {
-    const ownOtherDrones = reservations.filter((r) => r.orgId === orgId && r.droneId && r.droneId !== droneId);
+    // (One of a drone deleted since is for no other drone: never one of the whole organisation.)
+    const ownOtherDrones = reservations.filter((r) => r.orgId === orgId && ((r.droneId && r.droneId !== droneId) || r.droneDeleted));
     for (const c of yield* checkVolumeSteps(shape, floorM, ceilingM, window, [], ownOtherDrones)) {
       const r = ownOtherDrones.find((x) => x.id === c.id);
       const ref = r?.reference ?? c.name;
-      conflicts.push({ ...c, name: ref, severity: 'review', message: `Overlaps your authorisation ${ref}${r?.droneName ? ` for ${r.droneName}` : ' for another drone'}` });
+      const forWhom = r?.droneName ? ` for ${r.droneName}` : r?.droneDeleted ? ' for a drone deleted since' : ' for another drone';
+      conflicts.push({ ...c, name: ref, severity: 'review', message: `Overlaps your authorisation ${ref}${forWhom}` });
     }
   }
   // Another operator's private reservation is reported without anything that identifies it.

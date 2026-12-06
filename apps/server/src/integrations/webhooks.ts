@@ -1,6 +1,7 @@
 import type { WebhookEvent } from '@athena-sky/shared';
 import type { Db } from '../db/database';
 import { parseJson } from '../db/database';
+import { deleteInBatches } from '../db/batches';
 import { decryptSecret, hmacSha256Hex } from '../lib/crypto';
 import { assertPublicTarget, safeFetch } from '../lib/net';
 import { nowIso, uuid } from '../lib/util';
@@ -176,10 +177,27 @@ export class WebhookDispatcher {
     await Promise.all(due.map((r) => this.attempt(r.id)));
     if (Date.now() - this.lastCleanup > 600_000) {
       this.lastCleanup = Date.now();
-      const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
-      const weekAgo = new Date(Date.now() - 7 * 86_400_000).toISOString();
-      this.db.run(`DELETE FROM webhook_deliveries WHERE event IN ('telemetry','payload.data') AND created_at < ?`, hourAgo);
-      this.db.run('DELETE FROM webhook_deliveries WHERE created_at < ?', weekAgo);
+      try {
+        await this.prune();
+      } catch (err) {
+        // (The server stopping meanwhile closes the database.)
+        if (!this.stopped) this.log.error({ err }, 'pruning webhook deliveries failed');
+      }
+    }
+  }
+
+  /**
+   * Deletes the delivery logs kept long enough – those of high-frequency events after an hour, the
+   * others after a week – a batch at a time with turns for the rest in between (see db/batches.ts):
+   * event by event (each found in the index from the last), each one's read from the index, oldest first.
+   */
+  private async prune(): Promise<void> {
+    for (let event = ''; ; ) {
+      const next = this.db.get<{ e: string }>('SELECT event AS e FROM webhook_deliveries WHERE event > ? ORDER BY event LIMIT 1', event)?.e;
+      if (next === undefined || this.stopped) return;
+      event = next;
+      const keptMs = EPHEMERAL_EVENTS.has(event) ? 3_600_000 : 7 * 86_400_000;
+      await deleteInBatches(this.db, 'webhook_deliveries', 'event = ? AND created_at < ?', [event, new Date(Date.now() - keptMs).toISOString()]);
     }
   }
 

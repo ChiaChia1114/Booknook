@@ -4,7 +4,7 @@ import { Worker } from 'node:worker_threads';
 import { MIGRATIONS } from './schema';
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
-type Param = SqlValue | boolean | undefined;
+export type Param = SqlValue | boolean | undefined;
 
 const toSql = (v: Param): SqlValue => (v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : v);
 

@@ -649,7 +649,7 @@ export function AirspacePage() {
                         <b>{a.reference}</b>
                         <div className="small muted">
                           {a.requesterName ?? '—'}
-                          {a.droneName ? ` · ${a.droneName}` : ''}
+                          {a.droneName ? ` · ${a.droneName}` : a.droneDeleted ? ' · a deleted drone' : ''}
                         </div>
                       </td>
                       <td className="small">

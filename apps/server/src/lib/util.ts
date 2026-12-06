@@ -33,12 +33,68 @@ export function isoOrNull(v: unknown): string | null {
   return typeof v === 'string' && v ? v : null;
 }
 
-/** Parses an ISO date string (query/body input) or throws 400. */
-export function parseDate(v: unknown, field: string): Date {
+/**
+ * ISO 8601 as it is taken: a date (UTC), or a date and time with its time zone (Z, or an offset of
+ * hours – +08 – or of hours and minutes) – never the server's local time.
+ */
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}(?::?\d{2})?))?$/i;
+
+/**
+ * The instants a time is taken as: of the years 0000 to 9999 in UTC – as `toISOString()` writes those
+ * (four digits), they order as text as they do in time.
+ */
+const FIRST_INSTANT_MS = Date.parse('0000-01-01T00:00:00.000Z');
+const LAST_INSTANT_MS = Date.parse('9999-12-31T23:59:59.999Z');
+
+/**
+ * The instant an ISO 8601 text gives (see ISO_TIME), as `toISOString()` writes it – null for any
+ * other text, for a day or a time that does not exist (30 February is not rolled over to 2 March, nor
+ * 24:00 to the next day), and for an instant beyond the years 0000–9999 in UTC
+ * ('9999-12-31T23:00-14:00' is in the year 10000).
+ */
+export function isoInstant(v: unknown): string | null {
+  const t = instantMs(v);
+  return typeof t === 'number' ? new Date(t).toISOString() : null;
+}
+
+/** `isoInstant`'s instant in milliseconds – 'outside' for an existing day and time beyond the years it takes. */
+function instantMs(v: unknown): number | 'outside' | null {
+  if (typeof v !== 'string' || !ISO_TIME.test(v.trim())) return null;
+  // The offset written as ±hh:mm, the form every reader takes.
+  const text = v
+    .trim()
+    .toUpperCase()
+    .replace(' ', 'T')
+    .replace(/(T[\d:.]+)([+-])(\d{2}):?(\d{2})?$/, (_m, time: string, sign: string, h: string, min?: string) => `${time}${sign}${h}:${min ?? '00'}`);
+  const offset = /[+-](\d{2}):(\d{2})$/.exec(text);
+  if (offset && (Number(offset[1]) > 14 || Number(offset[2]) > 59)) return null;
+  const t = Date.parse(text);
+  if (!Number.isFinite(t)) return null;
+  const [y, mo, d] = text.slice(0, 10).split('-').map(Number);
+  // (Set as they are: a year below 100 is not taken as one of the 1900s.)
+  const day = new Date(0);
+  day.setUTCFullYear(y!, mo! - 1, d!);
+  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo! - 1 || day.getUTCDate() !== d) return null;
+  const time = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(text);
+  if (time && (Number(time[1]) > 23 || Number(time[2]) > 59 || Number(time[3] ?? 0) > 59)) return null;
+  return t < FIRST_INSTANT_MS || t > LAST_INSTANT_MS ? 'outside' : t;
+}
+
+/**
+ * Parses an ISO 8601 date or date and time (query/body input – see `isoInstant`) or throws 400. One
+ * beyond the years 0000–9999 in UTC – a time zone's offset taking it there, or a year of more digits
+ * ('+010000-…', '-000001-…': as JavaScript writes those) – is refused as such (`outOfYears`).
+ */
+export function parseDate(v: unknown, field: string, outOfYears = `${field} must be a date of the years 0000 to 9999 (UTC)`): Date {
   if (typeof v !== 'string' || !v) throw badRequest(`${field} is required`);
-  const d = new Date(v);
-  if (Number.isNaN(d.getTime())) throw badRequest(`${field} must be an ISO-8601 date`);
-  return d;
+  const t = instantMs(v);
+  if (t === 'outside') throw badRequest(outOfYears);
+  if (t === null) {
+    const year = /^\s*([+-]\d{6})-/.exec(v);
+    if (year && (Number(year[1]) < 0 || Number(year[1]) > 9999)) throw badRequest(outOfYears);
+    throw badRequest(`${field} must be an ISO 8601 date, or a date and time with its time zone – one that exists`);
+  }
+  return new Date(t);
 }
 
 /**
@@ -76,13 +132,14 @@ export function resolveRange(from: unknown, to: unknown, defaultDays = 30, maxDa
   // Times are compared as text (ISO 8601): only years 0000–9999 order right ('+010000-…' and
   // '-000001-…' sort before every other) – and a default start before the earliest date JavaScript
   // knows would be no date at all.
-  const within = (d: Date, field: string): Date => {
-    if (d.getTime() < FIRST_TIME_MS || d.getTime() > LAST_TIME_MS) throw badRequest(`${field} must be a date from 0000-01-02 to 9999-12-30`);
+  const within = (v: string, field: string): Date => {
+    const outside = `${field} must be a date from 0000-01-02 to 9999-12-30`;
+    const d = parseDate(v, field, outside);
+    if (d.getTime() < FIRST_TIME_MS || d.getTime() > LAST_TIME_MS) throw badRequest(outside);
     return d;
   };
-  const end = typeof to === 'string' && to ? within(parseDate(to, 'to'), 'to') : new Date();
-  const start =
-    typeof from === 'string' && from ? within(parseDate(from, 'from'), 'from') : new Date(Math.max(FIRST_TIME_MS, end.getTime() - defaultDays * 86_400_000));
+  const end = typeof to === 'string' && to ? within(to, 'to') : new Date();
+  const start = typeof from === 'string' && from ? within(from, 'from') : new Date(Math.max(FIRST_TIME_MS, end.getTime() - defaultDays * 86_400_000));
   if (start.getTime() > end.getTime()) throw badRequest('from must be before to');
   if (end.getTime() - start.getTime() > maxDays * 86_400_000 + 3_600_000) throw badRequest(`The period cannot exceed ${maxDays} days`);
   return { from: start, to: end };

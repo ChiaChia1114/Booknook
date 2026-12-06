@@ -277,6 +277,17 @@ export interface MissionDto {
   swarmId?: string | null;
 }
 
+/** The answer to a mission upload (`POST …/missions/{id}/upload`). */
+export interface MissionUploadResult {
+  result: string;
+  message: string | null;
+  /**
+   * Asked to start it too (`start`): how that went – not started if the drone was told to stop
+   * (hold, land, return or pause) after the request was received.
+   */
+  start?: { result: string; message: string | null };
+}
+
 // ---------------------------------------------------------------------------
 // Swarm operations
 // ---------------------------------------------------------------------------
@@ -460,8 +471,11 @@ export interface AuthorizationDto {
   startAt: string;
   endAt: string;
   status: AuthorizationStatus;
+  /** The drone it is for – none: the whole organisation's, unless `droneDeleted`. */
   droneId: string | null;
   droneName: string | null;
+  /** For a drone deleted since: it covers no drone. */
+  droneDeleted: boolean;
   missionId: string | null;
   requestedBy: string | null;
   requesterName: string | null;

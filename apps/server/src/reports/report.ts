@@ -245,7 +245,9 @@ export function* buildReportSteps(db: Db, maintenance: MaintenanceService, orgId
     const tasks: { droneName: string; name: string; status: string; remaining: string }[] = [];
     for (const d of ov.drones.filter((x) => scope.has(x.droneId))) {
       yield;
-      for (const t of maintenance.tasks(orgId, d.droneId)) {
+      // Deleted meanwhile: none. Its usage as the overview added it up.
+      if (!db.get('SELECT 1 FROM drones WHERE id = ? AND org_id = ?', d.droneId, orgId)) continue;
+      for (const t of yield* maintenance.tasksSteps(orgId, d.droneId, d.usage)) {
         const left = (v: number, unit: string) => (v < 0 ? `${Math.abs(v)} ${unit} overdue` : `${v} ${unit} left`);
         const rem =
           t.due.driver === 'hours'

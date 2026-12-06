@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { LinkClient, ULogWriter, VirtualDrone } from '@athena-sky/simulator';
-import { destinationPoint, type FlightSampleDto } from '@athena-sky/shared';
+import { destinationPoint, normalizePlan, type FlightSampleDto } from '@athena-sky/shared';
 import { parseULog, ULogError } from '../src/flights/ulog';
 import { LogFormatError, normalizeCsv } from '../src/flights/ingest';
 import { analyzeFlight } from '../src/flights/analysis';
@@ -19,7 +19,11 @@ import { assertPublicTarget, isPrivateAddress, safeFetch } from '../src/lib/net'
 import { loadConfig, parseAirspaceFeeds, trustProxyOf } from '../src/config';
 import { FileStorage } from '../src/lib/storage';
 import { feedOrigin, type GeoJsonFeedProvider } from '../src/airspace/providers';
-import { addMember, api, cookieHeader, multipart, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
+import { isoInstant } from '../src/lib/util';
+import { AUTH_SELECT } from '../src/airspace/airspace-service';
+import { Db, type Param } from '../src/db/database';
+import { randomUUID } from 'node:crypto';
+import { addMember, api, cookieHeader, multipart, signup, startServer, undoMigration26, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 // 1×1 transparent PNG
@@ -667,5 +671,258 @@ describe('the write-ahead log is checkpointed in a thread of its own', () => {
       db.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('dates as they are written, and lists as they were when asked for (round 51)', () => {
+  it('takes a date, or a date and time with its time zone, however it is written – never a day or a time that does not exist (400, never rolled over nor a failure)', async () => {
+    // The same instant however it is written.
+    for (const text of ['2026-03-01T10:00:00Z', '2026-03-01T10:00:00.000Z', '2026-03-01T18:00:00+08:00', '2026-03-01T18:00:00+0800', '2026-03-01T18:00:00+08', '2026-03-01t10:00:00z', '2026-03-01 10:00:00Z', '2026-03-01T05:30-04:30', '2026-03-01T10:00:00.000000000Z']) {
+      expect(isoInstant(text), text).toBe('2026-03-01T10:00:00.000Z');
+    }
+    expect(isoInstant('2024-02-29')).toBe('2024-02-29T00:00:00.000Z');
+    expect(isoInstant('0000-02-29T00:00:00Z')).toBe('0000-02-29T00:00:00.000Z');
+    expect(isoInstant('0050-03-01')).toBe('0050-03-01T00:00:00.000Z');
+    // The first and the last instant of the years 0000–9999 in UTC – however written.
+    expect(isoInstant('0000-01-01T00:00:00Z')).toBe('0000-01-01T00:00:00.000Z');
+    expect(isoInstant('0000-01-01T01:00:00+01:00')).toBe('0000-01-01T00:00:00.000Z');
+    expect(isoInstant('9999-12-31T23:59:59.999Z')).toBe('9999-12-31T23:59:59.999Z');
+    expect(isoInstant('9999-12-31T09:59:59.999-14:00')).toBe('9999-12-31T23:59:59.999Z');
+    // Days and times that do not exist, a time without its zone (the server's own would be taken), and other text.
+    for (const text of ['2026-02-29', '2026-02-30T00:00:00Z', '2026-04-31', '2100-02-29', '0050-02-29', '2026-13-01', '2026-00-10', '2026-03-00', '2026-03-01T24:00:00Z', '2026-03-01T10:60:00Z', '2026-03-01T10:00:60Z', '2026-03-01T23:59:60Z', '2026-03-01T10:00:00', '2026-03-01T10:00:00+15:00', '2026-03-01T10:00:00+08:60', 'March 1, 2026', '1772359200000', '']) {
+      expect(isoInstant(text), text).toBeNull();
+    }
+    // Days that exist, at an instant beyond the years 0000–9999 in UTC (as text, '+010000-…' and
+    // '-000001-…' would order before every other time).
+    for (const text of ['9999-12-31T23:00:00-14:00', '9999-12-31T10:00:00-14:00', '0000-01-01T00:00:00+01:00', '0000-01-01T13:59:59+14:00']) {
+      expect(isoInstant(text), text).toBeNull();
+    }
+    const call = api(s.app, owner);
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    for (const p of ['analytics/dashboard', 'flights', 'reports/flights/count']) {
+      for (const q of ['from=2026-02-30', 'from=2026-02-29&to=2026-03-02', 'to=2026-04-31T10:00:00Z', `to=${encodeURIComponent('2026-03-01T24:00:00Z')}`, 'to=2026-03-01T10:00:00']) {
+        const res = await call('GET', `${org}/${p}?${q}`);
+        expect(res.statusCode, `${p}?${q}`).toBe(400);
+        expect(res.json().message, `${p}?${q}`).toMatch(/must be an ISO 8601 date/);
+      }
+      const leap = await call('GET', `${org}/${p}?from=2024-02-29&to=2024-03-01`);
+      expect(leap.statusCode, p).toBe(200);
+      // A period's end written with an offset of hours alone: the instant it is.
+      const z = await call('GET', `${org}/${p}?from=2026-01-01&to=${encodeURIComponent('2026-03-01T10:00:00Z')}`);
+      const offset = await call('GET', `${org}/${p}?from=2026-01-01&to=${encodeURIComponent('2026-03-01T18:00:00+08')}`);
+      expect(offset.statusCode, p).toBe(200);
+      expect(offset.body, p).toBe(z.body);
+    }
+    // Times sent in a body: as the instant they are – one the schema takes but no day or time has, refused.
+    const record = await call('POST', `${org}/drones/${droneId}/maintenance/records`, { title: 'Props', doneAt: '2026-03-01T18:00:00+08' });
+    expect(record.statusCode).toBe(201);
+    expect(record.json().doneAt).toBe('2026-03-01T10:00:00.000Z');
+    const leapSecond = await call('POST', `${org}/drones/${droneId}/maintenance/records`, { title: 'Props', doneAt: '2026-03-01T23:59:60Z' });
+    expect(leapSecond.statusCode).toBe(400);
+    for (const doneAt of ['9999-12-31T23:00:00-14:00', '0000-01-01T00:00:00+01:00']) {
+      const beyond = await call('POST', `${org}/drones/${droneId}/maintenance/records`, { title: 'Props', doneAt });
+      expect(beyond.statusCode, doneAt).toBe(400);
+      expect(beyond.json().message, doneAt).toBe('doneAt must be a date of the years 0000 to 9999 (UTC)');
+    }
+    const mission = (
+      await call('POST', `${org}/missions`, {
+        name: 'Dated',
+        plan: { home: { ...HOME, alt: 0 }, items: [{ type: 'takeoff', alt: 30 }, { type: 'waypoint', ...destinationPoint(HOME, 45, 100), alt: 30 }, { type: 'rtl' }], rallyPoints: [], defaultSpeed: 8, defaultAlt: 30 },
+      })
+    ).json();
+    const scheduled = await call('POST', `${org}/schedules`, { missionId: mission.id, droneId, plannedAt: '2031-03-01T18:00:00+08' });
+    expect(scheduled.statusCode).toBe(201);
+    expect(scheduled.json().plannedAt).toBe('2031-03-01T10:00:00.000Z');
+    const moved = await call('PATCH', `${org}/schedules/${scheduled.json().id}`, { plannedAt: '2031-03-02T18:00:00+0800' });
+    expect(moved.json().plannedAt).toBe('2031-03-02T10:00:00.000Z');
+    expect((await call('PATCH', `${org}/schedules/${scheduled.json().id}`, { plannedAt: '2031-03-02T23:59:60Z' })).statusCode).toBe(400);
+    const check = await call('POST', `${org}/missions/${mission.id}/airspace-check`, { startAt: '2031-03-01T18:00:00+08', endAt: '2031-03-01T23:59:60Z' });
+    expect(check.statusCode).toBe(400);
+    // A zone's active window: kept as the instants it is – and so active then (one kept as it was sent
+    // by an earlier release, read as the instant it is).
+    const square = { kind: 'polygon', polygon: [HOME, destinationPoint(HOME, 0, 300), destinationPoint(HOME, 90, 300)] };
+    const zone = await call('POST', `${org}/airspace/zones`, { name: 'Show', type: 'temporary', geometry: square, activeFrom: '2031-03-01T18:00:00+08', activeTo: '2031-03-01T20:00:00+0800' });
+    expect(zone.statusCode).toBe(201);
+    expect(zone.json()).toMatchObject({ activeFrom: '2031-03-01T10:00:00.000Z', activeTo: '2031-03-01T12:00:00.000Z' });
+    const patched = await call('PATCH', `${org}/airspace/zones/${zone.json().id}`, { activeTo: '2031-03-01T21:00:00+08' });
+    expect(patched.json()).toMatchObject({ activeFrom: '2031-03-01T10:00:00.000Z', activeTo: '2031-03-01T13:00:00.000Z' });
+    expect((await call('PATCH', `${org}/airspace/zones/${zone.json().id}`, { activeTo: '2031-03-01T09:00:00+08' })).json().message).toBe('activeTo must be after activeFrom');
+    s.ctx.db.run('UPDATE airspace_zones SET active_from = ?, active_to = ? WHERE id = ?', '2031-03-01T18:00:00+08', '2031-03-01T21:00:00+08', zone.json().id);
+    s.ctx.airspace.invalidate(owner.orgId);
+    const zones = (await call('GET', `${org}/airspace/zones`)).json() as { id: string; activeFrom: string; activeTo: string }[];
+    expect(zones.find((z) => z.id === zone.json().id)).toMatchObject({ activeFrom: '2031-03-01T10:00:00.000Z', activeTo: '2031-03-01T13:00:00.000Z' });
+    const during = (await call('POST', `${org}/missions/${mission.id}/airspace-check`, { startAt: '2031-03-01T11:00:00Z', endAt: '2031-03-01T11:30:00Z' })).json();
+    const after = (await call('POST', `${org}/missions/${mission.id}/airspace-check`, { startAt: '2031-03-01T14:00:00Z', endAt: '2031-03-01T14:30:00Z' })).json();
+    expect(JSON.stringify(during)).toContain(zone.json().id);
+    expect(JSON.stringify(after)).not.toContain(zone.json().id);
+  });
+
+  it('lists the notifications before a moment however it is written, and marks them read up to now at most', async () => {
+    const member = await signup(s.app, { name: 'Nora Notes' });
+    const call = api(s.app, member);
+    const org = `/api/v2/organisations/${member.orgId}`;
+    const add = (at: string) =>
+      s.ctx.db.run("INSERT INTO notifications (id, org_id, created_at, level, category, code, title, message) VALUES (?, ?, ?, 'warning', 'drone', 'x', 'x', 'x')", randomUUID(), member.orgId, at);
+    for (let i = 0; i < 12; i++) add(new Date(Date.parse('2026-03-01T09:54:00.000Z') + i * 60_000).toISOString());
+    const listed = async (before: string) => {
+      const res = await call('GET', `${org}/notifications?limit=200&before=${encodeURIComponent(before)}`);
+      expect(res.statusCode, before).toBe(200);
+      return (res.json().items as { createdAt: string }[]).map((n) => n.createdAt);
+    };
+    // Those created before 10:00 UTC: six – however that moment is written.
+    for (const before of ['2026-03-01T10:00:00Z', '2026-03-01T10:00:00.000Z', '2026-03-01T18:00:00+08:00', '2026-03-01T18:00:00+08', '2026-03-01T10:00:00.000+00:00', '2026-03-01t10:00:00z']) {
+      expect(await listed(before), before).toEqual(['2026-03-01T09:59:00.000Z', '2026-03-01T09:58:00.000Z', '2026-03-01T09:57:00.000Z', '2026-03-01T09:56:00.000Z', '2026-03-01T09:55:00.000Z', '2026-03-01T09:54:00.000Z']);
+    }
+    expect((await call('GET', `${org}/notifications?before=${encodeURIComponent('2026-02-30T00:00:00Z')}`)).statusCode).toBe(400);
+    // Read up to the end of time: up to now – what comes later is unread.
+    const read = await call('POST', `${org}/notifications/read`, { until: '9999-12-31T00:00:00Z' });
+    expect(read.statusCode).toBe(200);
+    expect(Date.parse(read.json().readUntil)).toBeLessThanOrEqual(Date.now());
+    expect((await call('GET', `${org}/notifications`)).json().unread).toBe(0);
+    add(new Date(Date.now() + 1000).toISOString());
+    await new Promise((r) => setTimeout(r, 1100));
+    expect((await call('GET', `${org}/notifications`)).json().unread).toBe(1);
+    // Read with an offset of hours alone: the instant it is (the mark only moves forward).
+    const offset = await call('POST', `${org}/notifications/read`, { until: '2026-03-01T18:00:00+08' });
+    expect(offset.statusCode).toBe(200);
+    expect(offset.json().readUntil).toBe(read.json().readUntil);
+  });
+
+  it('sets a mark beyond now kept by an earlier release to the time of the upgrade: what comes later is unread', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'athena-reads-'));
+    try {
+      const first = await startServer({ dataDir });
+      const ahead = await signup(first.app, { name: 'Ada Ahead' });
+      const past = await signup(first.app, { name: 'Pia Past' });
+      const add = (db: Db, orgId: string, at: string) =>
+        db.run("INSERT INTO notifications (id, org_id, created_at, level, category, code, title, message) VALUES (?, ?, ?, 'warning', 'drone', 'x', 'x', 'x')", randomUUID(), orgId, at);
+      // (Within the time notifications are kept: those older are removed when the server starts.)
+      const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
+      for (const who of [ahead, past]) add(first.ctx.db, who.orgId, ago(1));
+      const mark = (who: Session, at: string) => first.ctx.db.run('INSERT INTO notification_reads (org_id, user_id, read_until) VALUES (?, ?, ?)', who.orgId, who.userId, at);
+      mark(ahead, '9999-12-31T00:00:00.000Z');
+      const pastMark = ago(2);
+      mark(past, pastMark);
+      undoMigration26(first.ctx.db);
+      first.ctx.db.run('UPDATE schema_version SET version = 25');
+      await first.close();
+      const upgradedAt = Date.now();
+      const second = await startServer({ dataDir });
+      try {
+        const reads = (who: Session) => api(second.app, who)('GET', `/api/v2/organisations/${who.orgId}/notifications`).then((r) => r.json() as { unread: number; readUntil: string });
+        const kept = await reads(ahead);
+        expect(Date.parse(kept.readUntil)).toBeGreaterThanOrEqual(upgradedAt);
+        expect(Date.parse(kept.readUntil)).toBeLessThanOrEqual(Date.now());
+        expect(second.ctx.db.get<{ read_until: string }>('SELECT read_until FROM notification_reads WHERE user_id = ?', ahead.userId)!.read_until).toBe(kept.readUntil);
+        expect(kept.unread).toBe(0);
+        // One that comes later: unread – then as well as once it is in the past.
+        await new Promise((r) => setTimeout(r, 20));
+        const later = new Date().toISOString();
+        expect(later > kept.readUntil).toBe(true);
+        add(second.ctx.db, ahead.orgId, later);
+        expect((await reads(ahead)).unread).toBe(1);
+        await new Promise((r) => setTimeout(r, 20));
+        expect(await reads(ahead)).toMatchObject({ unread: 1, readUntil: kept.readUntil });
+        // A mark not beyond now: as it was.
+        expect(await reads(past)).toMatchObject({ unread: 1, readUntil: pastMark });
+      } finally {
+        await second.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes a list in the order it had when asked for: a mission, a drone or a request changed meanwhile is listed once – where it was – never skipped nor twice', async () => {
+    const lister = await signup(s.app, { name: 'Lea Lister' });
+    const call = api(s.app, lister);
+    const org = `/api/v2/organisations/${lister.orgId}`;
+    const { db } = s.ctx;
+    const plan = JSON.stringify(normalizePlan({}));
+    const t0 = Date.parse('2026-01-01T00:00:00.000Z');
+    db.tx(() => {
+      for (let i = 0; i < 120; i++) {
+        db.run('INSERT INTO missions (id, org_id, name, description, plan, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', randomUUID(), lister.orgId, `Mission ${i}`, '', plan, lister.userId, new Date(t0 + i * 60_000).toISOString(), new Date(t0 + i * 60_000).toISOString());
+      }
+      for (let i = 0; i < 450; i++) {
+        db.run('INSERT INTO drones (id, org_id, name, link_key_hash, link_key_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?)', randomUUID(), lister.orgId, `Drone ${String(i).padStart(3, '0')}`, randomUUID(), 'k', new Date(t0).toISOString());
+      }
+    });
+    /** Runs `change` before the `n`th read of a row of the list (by `sql`). */
+    const midway = async <T>(sql: string, n: number, change: () => void, read: () => Promise<T>): Promise<T> => {
+      const get = Db.prototype.get as (this: Db, q: string, ...args: Param[]) => unknown;
+      let seen = 0;
+      (db as unknown as Record<string, unknown>).get = (q: string, ...args: Param[]) => {
+        if (q.startsWith(sql) && ++seen === n) change();
+        return get.call(db, q, ...args);
+      };
+      try {
+        return await read();
+      } finally {
+        Reflect.deleteProperty(db, 'get');
+      }
+    };
+    const order = db.all<{ id: string }>('SELECT id FROM missions WHERE org_id = ? ORDER BY updated_at DESC, id DESC', lister.orgId).map((r) => r.id);
+    const added = randomUUID();
+    const missions = await midway(
+      'SELECT m.id, m.name, m.description',
+      70,
+      () => {
+        // The oldest changed (now the latest), one not listed yet deleted, another added.
+        db.run("UPDATE missions SET name = 'Mission renamed', updated_at = ? WHERE id = ?", new Date().toISOString(), order.at(-1)!);
+        db.run('DELETE FROM missions WHERE id = ?', order[100]!);
+        db.run('INSERT INTO missions (id, org_id, name, description, plan, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', added, lister.orgId, 'Mission added', '', plan, lister.userId, new Date().toISOString(), new Date().toISOString());
+      },
+      async () => (await call('GET', `${org}/missions`)).json() as { id: string; name: string }[],
+    );
+    expect(missions.map((m) => m.id)).toEqual(order.filter((id) => id !== order[100]));
+    expect(missions.at(-1)!.name).toBe('Mission renamed');
+
+    const names = db.all<{ id: string }>('SELECT id FROM drones WHERE org_id = ? ORDER BY name, rowid', lister.orgId).map((r) => r.id);
+    const drones = await midway(
+      'SELECT d.*, f.name AS fleet_name FROM drones d',
+      250,
+      () => {
+        // The last renamed to come first, the first to come last.
+        db.run("UPDATE drones SET name = 'Aardvark' WHERE id = ?", names.at(-1)!);
+        db.run("UPDATE drones SET name = 'Zebra' WHERE id = ?", names[0]!);
+      },
+      async () => (await call('GET', `${org}/drones`)).json() as { id: string; name: string }[],
+    );
+    expect(drones.map((d) => d.id)).toEqual(names);
+    expect([drones[0]!.name, drones.at(-1)!.name]).toEqual(['Drone 000', 'Aardvark']);
+
+    // Authorisation requests by their status: one decided meanwhile is left out of the pending ones –
+    // and listed as it is now, where it was, in the list of all of them.
+    const requests = db.tx(() =>
+      Array.from({ length: 150 }, (_, i) => {
+        const id = randomUUID();
+        db.run(
+          `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at)
+           VALUES (?, ?, ?, '{"kind":"cylinder","center":{"lat":25,"lon":121},"radiusM":100}', 60, '2031-01-01T10:00:00.000Z', '2031-01-01T11:00:00.000Z', 'pending', '[]', 0, ?)`,
+          id,
+          lister.orgId,
+          `ATH-L${i}`,
+          new Date(t0 + i * 60_000).toISOString(),
+        );
+        return id;
+      }),
+    );
+    const newest = [...requests].reverse();
+    const pending = await midway(
+      AUTH_SELECT,
+      60,
+      () => db.run("UPDATE authorizations SET status = 'approved' WHERE id = ?", newest[120]!),
+      async () => (await call('GET', `${org}/airspace/authorizations?status=pending`)).json() as { id: string }[],
+    );
+    expect(pending.map((x) => x.id)).toEqual(newest.filter((id) => id !== newest[120]));
+    const all = await midway(
+      AUTH_SELECT,
+      60,
+      () => db.run("UPDATE authorizations SET status = 'rejected' WHERE id = ?", newest[130]!),
+      async () => (await call('GET', `${org}/airspace/authorizations`)).json() as { id: string; status: string }[],
+    );
+    expect(all.map((x) => x.id)).toEqual(newest);
+    expect([all[120]!.status, all[130]!.status]).toEqual(['approved', 'rejected']);
   });
 });

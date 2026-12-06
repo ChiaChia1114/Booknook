@@ -572,11 +572,12 @@ describe('flights read by their rowid in a later step', () => {
     // The drones of a fleet: the last of fleet One deleted once its rows were found – fleet Two's new
     // drone takes its rowid.
     const last = drone(f1, 'Z');
+    const lastRid = db.get<{ rid: number }>('SELECT rowid AS rid FROM drones WHERE id = ?', last)!.rid;
     const all = db.all.bind(db);
     let other = '';
     const spy = vi.spyOn(db, 'all').mockImplementation(((sql: string, ...args: unknown[]) => {
       const out = all(sql, ...(args as never[]));
-      if (!other && sql.startsWith('SELECT d.name, d.rowid AS rid FROM drones d') && args[0] === o.orgId) {
+      if (!other && sql.startsWith('SELECT d.rowid AS rid FROM drones d') && args[0] === o.orgId) {
         db.run('DELETE FROM drones WHERE id = ?', last);
         other = drone(f2, 'Not of One');
       }
@@ -589,6 +590,7 @@ describe('flights read by their rowid in a later step', () => {
       spy.mockRestore();
     }
     expect(other).not.toBe('');
+    expect(db.get<{ rid: number }>('SELECT rowid AS rid FROM drones WHERE id = ?', other)!.rid).toBe(lastRid);
     expect(fleetOne.map((d) => d.name)).toEqual(['X']);
   });
 });

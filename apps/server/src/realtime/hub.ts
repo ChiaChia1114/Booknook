@@ -278,6 +278,8 @@ export class Hub {
   /** Grace period of a disconnected pilot's control lock (ms). */
   controlGraceMs = CONTROL_GRACE_MS;
   private readonly drones = new Map<string, DroneConn>();
+  /** Drones (`drone:<id>`) and organisations (`org:<id>`) being deleted: their links are refused meanwhile (see `retire`). */
+  private readonly retired = new Set<string>();
   /** The connected drones of each organisation (their ids): what is connected is found without a read. */
   private readonly orgDrones = new Map<string, Set<string>>();
   /** Last time a flight-recording failure was logged per drone (the log is rate limited). */
@@ -349,6 +351,11 @@ export class Hub {
     if (!meta) {
       send(socket, { type: 'error', message: 'invalid drone key' } satisfies LinkDownMessage);
       socket.close(4403, 'invalid drone key');
+      return;
+    }
+    if (this.retired.has(`drone:${meta.droneId}`) || this.retired.has(`org:${meta.orgId}`)) {
+      send(socket, { type: 'error', message: 'drone being deleted' } satisfies LinkDownMessage);
+      socket.close(4410, 'drone being deleted');
       return;
     }
     const previous = this.drones.get(meta.droneId);
@@ -921,10 +928,27 @@ export class Hub {
    * links: a command received before one is not sent after it (`stopsWhenReceived`).
    */
   private readonly stopsByDrone = new Map<string, number>();
+  /** Commands stopping any drone sent so far – and the number of the last one each drone was sent (see `stoppedSince`). */
+  private stopsInAll = 0;
+  private readonly lastStopOf = new Map<string, number>();
 
   /** How many commands stopping the drone were sent so far (see `sendCommand`'s `stopsWhenReceived`). */
   stopsSentTo(droneId: string): number {
     return this.stopsByDrone.get(droneId) ?? 0;
+  }
+
+  /**
+   * How many commands stopping drones – any of them – were sent so far: noted when a request is
+   * received that names its drone only in its body (read once the request had its turns),
+   * `stoppedSince` then tells whether that drone was told to stop since.
+   */
+  stopSequence(): number {
+    return this.stopsInAll;
+  }
+
+  /** Whether the drone was sent a command stopping it after `stopSequence()` was `seq`. */
+  stoppedSince(droneId: string, seq: number): boolean {
+    return (this.lastStopOf.get(droneId) ?? 0) > seq;
   }
 
   /**
@@ -1090,6 +1114,7 @@ export class Hub {
       if (stop) {
         conn.stopsSent++;
         this.stopsByDrone.set(droneId, this.stopsSentTo(droneId) + 1);
+        this.lastStopOf.set(droneId, ++this.stopsInAll);
         // What waited for a start being checked was sent before this stop: it is not sent after it.
         for (const giveUp of [...(this.startWaiting.get(droneId) ?? [])]) giveUp(`${conn.name} was told to stop (hold, land, return or pause)`);
       }
@@ -1719,6 +1744,34 @@ export class Hub {
   disconnectDrone(droneId: string, reason: string): void {
     const conn = this.drones.get(droneId);
     if (conn) conn.socket.close(4410, reason.slice(0, 100));
+  }
+
+  /**
+   * A drone – or every drone of an organisation – is about to be deleted, its flights a batch at a
+   * time (see flights/cleanup.ts): its link is closed (what it sends meanwhile is ignored) and refused
+   * until `release`, so it cannot take off and start a flight while they are deleted. False when it is
+   * being deleted already (nothing is done then).
+   */
+  retire(scope: { droneId: string } | { orgId: string }): boolean {
+    const key = 'droneId' in scope ? `drone:${scope.droneId}` : `org:${scope.orgId}`;
+    if (this.retired.has(key)) return false;
+    this.retired.add(key);
+    for (const conn of [...this.drones.values()]) {
+      if ('droneId' in scope ? conn.droneId !== scope.droneId : conn.orgId !== scope.orgId) continue;
+      conn.removed = true;
+      conn.socket.close(4410, 'drone being deleted');
+    }
+    return true;
+  }
+
+  /** Links of a drone – or of an organisation's drones – are accepted again: deleting it failed, or it is gone (its key with it). */
+  release(scope: { droneId: string } | { orgId: string }): void {
+    this.retired.delete('droneId' in scope ? `drone:${scope.droneId}` : `org:${scope.orgId}`);
+  }
+
+  /** Whether the organisation – or, when given, the drone (of it) – is being deleted (see `retire`). */
+  beingDeleted(scope: { orgId: string; droneId?: string | null }): boolean {
+    return this.retired.has(`org:${scope.orgId}`) || (!!scope.droneId && this.retired.has(`drone:${scope.droneId}`));
   }
 
   /** The drone was deleted (its flights with it): its link is closed and nothing more is recorded. */

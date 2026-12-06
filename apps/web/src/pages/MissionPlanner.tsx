@@ -9,7 +9,7 @@ import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Cloud, CloudRain, CloudSun, Download, MapPin, PanelRightClose, PanelRightOpen, RotateCcw, RotateCw, Sun, X } from 'lucide-react';
 import * as Cesium from 'cesium';
 import 'cesium/Build/Cesium/Widgets/widgets.css';
-import { AIRFRAMES, DEFAULT_AIRFRAME_ID, centroidOf, destinationPoint, haversineDistance, initialBearing, missionPath, missionStats, newItemId, validateMission, type AirspaceCheckDto, type AirspaceZoneDto, type AuthorizationDto, type ConflictDto, type DroneDto, type FlightAuthorityStatusDto, type LatLon, type MemberDto, type MissionDto, type MissionItem, type MissionItemType, type MissionPlan, type SimulationSample, type TerrainSummary, type WeatherDto, type ZoneType, can as canRole, hasVisibleText } from '@athena-sky/shared';
+import { AIRFRAMES, DEFAULT_AIRFRAME_ID, centroidOf, destinationPoint, haversineDistance, initialBearing, missionPath, missionStats, newItemId, validateMission, type AirspaceCheckDto, type AirspaceZoneDto, type AuthorizationDto, type ConflictDto, type DroneDto, type FlightAuthorityStatusDto, type LatLon, type MemberDto, type MissionDto, type MissionItem, type MissionUploadResult, type MissionItemType, type MissionPlan, type SimulationSample, type TerrainSummary, type WeatherDto, type ZoneType, can as canRole, hasVisibleText } from '@athena-sky/shared';
 import { ApiError, api, download, errorMessage } from '../api/client';
 import { useApi, useLateNotice, useLocated, useOpening, useStillShown } from '../hooks';
 import { LiveLinkNote, lateLabel, linkState, type LinkState } from '../components/LiveLink';
@@ -85,7 +85,7 @@ export default function MissionPlannerPage() {
   // The mission the planner shows now (an answer about another one leaves it as it is).
   const shownMission = useRef(missionId);
   shownMission.current = missionId;
-  const { live, client } = useLive();
+  const { live } = useLive();
   const base = `/api/v2/organisations/${orgId}/missions/${missionId}`;
   // A mission of another of the user's organisations (a link, a bookmark): shown there – nothing is
   // asked of this one about it.
@@ -1311,11 +1311,14 @@ export default function MissionPlannerPage() {
             // Said in the dialog's page while it is shown – else on the page shown then.
             const say = (text: string, tone: 'ok' | 'error') => (still() && stillShown() ? toast(text, tone) : notice(text, tone));
             try {
-              await api(`${base}/upload`, { body: { droneId, ...(acceptAirspaceConflicts ? { acceptAirspaceConflicts: true } : {}) } });
+              // Uploaded and started in one request: a stop sent to the drone meanwhile (by anyone) is
+              // never overtaken by the start.
+              const r = await api<MissionUploadResult>(`${base}/upload`, {
+                body: { droneId, ...(acceptAirspaceConflicts ? { acceptAirspaceConflicts: true } : {}), ...(start ? { start: true } : {}) },
+              });
               say(`Mission "${name}" uploaded to ${droneName}`, 'ok');
-              if (start && client) {
-                const r = await client.command(droneId, 'mission_start');
-                say(`Mission "${name}" start on ${droneName}: ${r.result}${r.message ? ` – ${r.message}` : ''}`, r.result === 'accepted' ? 'ok' : 'error');
+              if (start && r.start) {
+                say(`Mission "${name}" start on ${droneName}: ${r.start.result}${r.start.message ? ` – ${r.start.message}` : ''}`, r.start.result === 'accepted' ? 'ok' : 'error');
               }
               if (still() && stillShown()) setModal(null);
               return null;

@@ -5,7 +5,7 @@
  */
 import { Readable } from 'node:stream';
 import type { FastifyReply } from 'fastify';
-import { SLICE_MS, runSliced, type Steps } from './slice';
+import { SLICE_MS, isSteps, runSliced, type Steps } from './slice';
 import { ownerOfWork, turns } from './turns';
 
 /** Array items written per part – fewer once a part is this long (characters): large items (a mission's plan) one or a few at a time. */
@@ -121,6 +121,18 @@ export async function sendJsonInParts(reply: FastifyReply, value: unknown): Prom
 }
 
 /**
+ * The pages of the indexes of `n` keys read beforehand (for `rowsInParts`): a list written in the
+ * order its keys had when it was asked for – a row changed meanwhile (moved in that order) is written
+ * once, where it was, never skipped nor twice.
+ */
+export function indexPages(n: number, pageSize: number): (after: number | null) => number[] {
+  return (after) => {
+    const from = after === null ? 0 : after + 1;
+    return Array.from({ length: Math.max(0, Math.min(pageSize, n - from)) }, (_, i) => from + i);
+  };
+}
+
+/**
  * A JSON array of rows read one by one: `keys(after)` gives the next page of rows' keys in order
  * (read without their large columns; fewer than `pageSize` – or none – at the end), `row(key)`
  * the row's JSON (null: gone meanwhile) – a long one as pieces (`ROW_PIECE_CHARS` at most each),
@@ -128,13 +140,15 @@ export async function sendJsonInParts(reply: FastifyReply, value: unknown): Prom
  * the owner's own (see turns.ts) and only as fast as the answer is taken: many large rows never
  * hold up the server. A turn begins no row it would likely end beyond `SLICE_MS` (by what the
  * latest rows took), nor one more once it wrote `PART_CHARS`: a long row (a mission's plan) is a
- * turn of its own, not one more at the end of a turn.
+ * turn of its own, not one more at the end of a turn. A row made in steps (`row` gives steps – a
+ * drone of a long history adding up its flights) is made a slice at a time, its slices in turns of
+ * their own.
  * `before` / `after` wrap the array (an object around it).
  */
 export function rowsInParts<K>(
   owner: string,
   keys: (after: K | null) => K[],
-  row: (key: K) => string | readonly string[] | null,
+  row: (key: K) => string | readonly string[] | null | Steps<string | readonly string[] | null>,
   pageSize: number,
   wrap: { before: string; after: string } = { before: '[', after: ']' },
 ): Readable {
@@ -163,9 +177,34 @@ export function rowsInParts<K>(
           rows = 0;
           written = 0;
         }
-        const began = performance.now();
-        const json = row(key);
-        rowMs = Math.max(performance.now() - began, rowMs * 0.75);
+        let began = performance.now();
+        const made = row(key);
+        let json: string | readonly string[] | null;
+        if (isSteps<string | readonly string[] | null>(made)) {
+          // Made a slice at a time: once this turn's slice is used up, what was written goes and the
+          // row goes on in a turn of its own.
+          let took = 0;
+          for (;;) {
+            const r = made.next();
+            if (r.done) {
+              json = r.value;
+              break;
+            }
+            if (performance.now() - start < SLICE_MS) continue;
+            took = Math.max(took, performance.now() - began);
+            if (text) yield text;
+            text = '';
+            await turns.next(owner);
+            start = began = performance.now();
+            rows = 0;
+            written = 0;
+          }
+          // What a slice of it took, at most: a row of many slices does not keep the next rows from sharing a turn.
+          rowMs = Math.max(Math.min(Math.max(took, performance.now() - began), SLICE_MS), rowMs * 0.75);
+        } else {
+          json = made;
+          rowMs = Math.max(performance.now() - began, rowMs * 0.75);
+        }
         rows++;
         if (json === null) continue;
         if (typeof json === 'string') {

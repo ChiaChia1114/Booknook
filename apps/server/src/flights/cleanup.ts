@@ -7,7 +7,8 @@ export type DeletionScope = { droneId: string } | { orgId: string };
 /**
  * Files on disk that go with what is deleted: the flight logs and payload images of its
  * flights (and, for an organisation, its firmware packages). Read before the rows are deleted
- * – the files are removed afterwards.
+ * – the files are removed afterwards. (Its flights deleted a batch at a time first – see
+ * `deleteFlightsInBatches` – these are those of the flights added meanwhile, if any.)
  */
 export function storedFilesOf(db: Db, scope: DeletionScope): string[] {
   const rows =
@@ -44,27 +45,55 @@ export function dronesInFlight(db: Db, scope: DeletionScope): string[] {
 
 /** Rows deleted at a time by `clearFlightRows`. */
 const CLEAR_BATCH = 1000;
+/** Flights deleted at a time by `deleteFlightsInBatches` (~20 µs each, with what refers to them), and cleared at a time by `clearFlightRows`. */
+export const FLIGHT_BATCH = 100;
 
 /**
- * Deletes the samples, events and payload records of flights a thousand rows at a time, the
- * event loop getting turns in between. Deleting a long flight – or a drone or an organisation
- * with many – then leaves the flight rows alone to the cascade, which is quick: a large delete
- * in one statement would stall every other request meanwhile.
+ * Deletes the samples, events and payload records of flights a thousand rows at a time (of a
+ * hundred flights at a time), the event loop getting turns in between. Deleting a long flight – or
+ * a drone or an organisation with many – then leaves the flight rows alone to the cascade, which is
+ * quick: a large delete in one statement would stall every other request meanwhile.
  */
 export async function clearFlightRows(db: Db, flightIds: string[]): Promise<void> {
   const pace = pacer();
-  for (const id of flightIds) {
+  for (let i = 0; i < flightIds.length; i += FLIGHT_BATCH) {
+    const part = flightIds.slice(i, i + FLIGHT_BATCH);
+    const marks = part.map(() => '?').join(',');
     for (const table of ['flight_samples', 'flight_events', 'payload_records'] as const) {
-      while (db.run(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE flight_id = ? LIMIT ${CLEAR_BATCH})`, id).changes > 0) await pace();
+      // A statement that deleted fewer than it may has deleted all there was.
+      while (db.run(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE flight_id IN (${marks}) LIMIT ${CLEAR_BATCH})`, ...part).changes >= CLEAR_BATCH) await pace();
     }
     await pace();
   }
 }
 
-/** The flights of a drone or an organisation. */
-export function flightsOf(db: Db, scope: DeletionScope): string[] {
-  return ('droneId' in scope
-    ? db.all<{ id: string }>('SELECT id FROM flights WHERE drone_id = ?', scope.droneId)
-    : db.all<{ id: string }>('SELECT id FROM flights WHERE org_id = ?', scope.orgId)
-  ).map((r) => r.id);
+/**
+ * Deletes the flights of a drone or an organisation a hundred at a time: the samples, events and
+ * payload records of a batch first (see `clearFlightRows`), then its flights – their analyses, files
+ * and images going with them – then their files on disk; the event loop gets turns in between, so a
+ * drone or an organisation of a long history never holds up the server. Flights still being recorded
+ * live are left (see `dronesInFlight`). Returns how many were deleted.
+ */
+export async function deleteFlightsInBatches(db: Db, storage: { remove(path: string): void }, scope: DeletionScope): Promise<number> {
+  const pace = pacer();
+  const [column, key] = 'droneId' in scope ? ['drone_id', scope.droneId] : ['org_id', scope.orgId];
+  const kept = `${column} = ? AND NOT (status = 'in_progress' AND source = 'live')`;
+  let deleted = 0;
+  for (;;) {
+    const ids = db.all<{ id: string }>(`SELECT id FROM flights WHERE ${kept} LIMIT ${FLIGHT_BATCH}`, key).map((r) => r.id);
+    if (!ids.length) return deleted;
+    await clearFlightRows(db, ids);
+    // The batch's files – read in the turn its flights are deleted in.
+    const marks = ids.map(() => '?').join(',');
+    const files = [
+      ...db.all<{ p: string }>(`SELECT storage_path AS p FROM flight_files WHERE flight_id IN (${marks})`, ...ids),
+      ...db.all<{ p: string }>(`SELECT storage_path AS p FROM payload_images WHERE flight_id IN (${marks})`, ...ids),
+    ];
+    // By their ids (`+` keeps the drone's or organisation's index out of it: read through, it would
+    // take as long as their flights are many). None may be left – deleted meanwhile by another: the
+    // next batch is read all the same.
+    deleted += db.run(`DELETE FROM flights WHERE id IN (${marks}) AND +${kept}`, ...ids, key).changes;
+    for (const f of files) storage.remove(f.p);
+    await pace();
+  }
 }

@@ -6,7 +6,7 @@ import { HttpFlightAuthority, authorityId, decisionOf, volumeRing, type Authorit
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { api, cookieHeader, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
+import { api, cookieHeader, signup, startServer, undoMigration26, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 const KEY = 'authority-key-1';
@@ -810,9 +810,10 @@ describe('upgrades and address changes', () => {
       first.ctx.db.run("UPDATE authorizations SET status = 'cancelled', authority_state = 'closed', authority_error = 'unreachable (fetch failed)' WHERE id = ?", stale.id);
       first.ctx.db.run("UPDATE authorizations SET status = 'cancelled', authority_state = 'closed', authority_error = 'Could not withdraw the flight plan: unreachable (fetch failed)' WHERE id = ?", givenUp.id);
       first.ctx.db.run("UPDATE authorizations SET authority_error = 'unreachable (fetch failed)' WHERE id = ?", open.id);
-      // Migrations 21 to 24 run again too: as before them, without their indexes, triggers and columns
-      // (migration 24 dropped two of migration 21's).
-      for (const index of ['missions_org_updated', 'authorizations_org_list', 'authorizations_org_open', 'flights_org_list', 'flights_drone_usage', 'drones_fleet', 'authorizations_ending']) first.ctx.db.run(`DROP INDEX ${index}`);
+      // Migrations 21 to 26 run again too: as before them, without their indexes, triggers and columns
+      // (migration 24 dropped two of migration 21's, migration 26 one of migration 23's).
+      undoMigration26(first.ctx.db);
+      for (const index of ['missions_org_updated', 'authorizations_org_list', 'authorizations_org_open', 'flights_org_list', 'drones_fleet', 'authorizations_ending']) first.ctx.db.run(`DROP INDEX ${index}`);
       for (const trigger of ['flights_compliant_inserted', 'flights_compliant_checked', 'missions_stats_stale']) first.ctx.db.run(`DROP TRIGGER ${trigger}`);
       first.ctx.db.run('DROP TABLE mission_stats');
       first.ctx.db.run('ALTER TABLE authorizations DROP COLUMN points');

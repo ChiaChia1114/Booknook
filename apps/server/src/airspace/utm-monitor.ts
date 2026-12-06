@@ -186,9 +186,15 @@ export class UtmMonitor {
     // Found by their end (those ended before never read: see in-effect.ts), read one by one.
     const q = { status: 'approved', orgId };
     for (const key of yield* inEffectSteps(this.deps.db, { ...q, from, to })) {
-      const r = inEffectRow<{ drone_id: string | null; geometry: string; max_alt_m: number; start_at: string; end_at: string }>(this.deps.db, key, q, 'a.drone_id, a.geometry, a.max_alt_m, a.start_at, a.end_at');
+      const r = inEffectRow<{ drone_id: string | null; drone_deleted: number; geometry: string; max_alt_m: number; start_at: string; end_at: string }>(
+        this.deps.db,
+        key,
+        q,
+        'a.drone_id, a.drone_deleted, a.geometry, a.max_alt_m, a.start_at, a.end_at',
+      );
       yield;
-      if (!r) continue;
+      // (One of a drone deleted since covers no other drone.)
+      if (!r || r.drone_deleted) continue;
       const shape = authShape(parseJson<AuthGeometry>(r.geometry, { kind: 'cylinder', center: { lat: 0, lon: 0 }, radiusM: 0 }));
       auths.push({ droneId: r.drone_id, shape, box: shapeBox(shape), maxAltM: r.max_alt_m, startAt: Date.parse(r.start_at), endAt: Date.parse(r.end_at) });
     }

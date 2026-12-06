@@ -445,12 +445,19 @@ describe('authorisations and the public safety map', () => {
     expect(inEffectRow(db, found, { status: 'approved', where: ' AND a.org_id != ?', args: [b.orgId] }, 'a.reference')).toBeNull();
     // Looked for without an organisation: as it is now.
     expect(inEffectRow<{ reference: string }>(db, found, { status: 'approved' }, 'a.reference')?.reference).toBe('B-NOW');
-    // Times past the last ISO year (as the API takes them – '+275760-…'): none, no failure; one in
-    // effect in the last days of year 9999 is found though a week after them is past it.
+    // Times past the last ISO year ('+275760-…'): none, no failure – the API takes the years 0000–9999
+    // alone; one in effect in the last days of year 9999 is found though a week after them is past it.
     expect(runAtOnce(inEffectSteps(db, { status: 'approved', from: '+275760-09-06T00:00:00.000Z', to: '+275760-09-13T00:00:00.000Z' }))).toEqual([]);
     const map = await s.app.inject({ method: 'GET', url: `/api/v2/public/safety-map?from=${encodeURIComponent('+275760-09-06T00:00:00.000Z')}&to=${encodeURIComponent('+275760-09-13T00:00:00.000Z')}` });
-    expect(map.statusCode).toBe(200);
-    expect(map.json().reservations).toEqual([]);
+    expect(map.statusCode).toBe(400);
+    expect(map.json().message).toBe('from must be a date of the years 0000 to 9999 (UTC)');
+    // One written with a year of four digits that a time zone's offset takes beyond them: the same.
+    const offset = await s.app.inject({ method: 'GET', url: `/api/v2/public/safety-map?from=${encodeURIComponent('9999-12-31T00:00:00Z')}&to=${encodeURIComponent('9999-12-31T23:00:00-14:00')}` });
+    expect(offset.statusCode).toBe(400);
+    expect(offset.json().message).toBe('to must be a date of the years 0000 to 9999 (UTC)');
+    const last = await s.app.inject({ method: 'GET', url: `/api/v2/public/safety-map?from=${encodeURIComponent('9999-12-30T00:00:00.000Z')}&to=${encodeURIComponent('9999-12-31T23:59:59.999Z')}` });
+    expect(last.statusCode).toBe(200);
+    expect(last.json().reservations).toEqual([]);
     db.run(
       `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, conflicts, is_public, created_at) VALUES (?, ?, 'LAST-YEAR', '{}', 100, '9999-12-20T00:00:00.000Z', '9999-12-25T00:00:00.000Z', 'approved', '[]', 1, ?)`,
       crypto.randomUUID(),
@@ -818,4 +825,74 @@ describe('a start being checked', () => {
       drone.handleCommand = handle;
     }
   }, 30_000);
+
+  it("a mission uploaded and started in one request (the planner's Resume now) is not started after a stop sent since the request was received", async () => {
+    const received: string[] = [];
+    const handle = drone.handleCommand.bind(drone);
+    drone.handleCommand = (c, p) => {
+      received.push(c);
+      return handle(c, p);
+    };
+    const me = { id: owner.userId, name: 'Zelda', role: 'owner' as const };
+    const hub = s.ctx.hub;
+    await waitFor(() => hub.telemetryOf(droneId)?.inAir === false && !hub.telemetryOf(droneId)?.armed, 30_000);
+    const items = [{ type: 'takeoff', alt: 20 }, { type: 'waypoint', ...destinationPoint(HOME, 90, 120), alt: 20 }, { type: 'land' }];
+    const missionId = (await call('POST', `${org}/missions`, { name: 'Resumed hop', plan: { home: { ...HOME, alt: 0 }, items, rallyPoints: [], geofence: null, defaultSpeed: 8, defaultAlt: 20 } })).json().id;
+    const sequence = hub.stopSequence.bind(hub);
+    const upload = hub.uploadMission.bind(hub);
+    try {
+      // Told to hold right after the request was received (it then waited for its turns), or while
+      // the mission was being uploaded: uploaded – not started.
+      for (const when of ['received', 'uploading'] as const) {
+        received.length = 0;
+        let stopped = false;
+        const stopNow = () => {
+          if (stopped) return;
+          stopped = true;
+          queueMicrotask(() => void hub.sendCommand(owner.orgId, droneId, me, 'hold'));
+        };
+        const spy =
+          when === 'received'
+            ? vi.spyOn(hub, 'stopSequence').mockImplementation(() => {
+                const n = sequence();
+                stopNow();
+                return n;
+              })
+            : vi.spyOn(hub, 'uploadMission').mockImplementation((...args) => {
+                stopNow();
+                return upload(...args);
+              });
+        try {
+          const res = await call('POST', `${org}/missions/${missionId}/upload`, { droneId, start: true });
+          expect(stopped, when).toBe(true);
+          expect(res.statusCode, when).toBe(200);
+          expect(res.json(), when).toEqual({
+            result: 'accepted',
+            message: null,
+            start: { result: 'rejected', message: 'Swift was told to stop (hold, land, return or pause) after the start was asked for – mission not started' },
+          });
+          await waitFor(() => received.length > 0, 5000);
+          expect(received, when).toEqual(['hold']);
+          expect(hub.droneState(droneId)?.mission?.missionId, when).toBe(missionId);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+      // No stop since it was asked for: uploaded and started – the drone takes off.
+      received.length = 0;
+      const res = await call('POST', `${org}/missions/${missionId}/upload`, { droneId, start: true });
+      expect(res.json()).toMatchObject({ result: 'accepted', start: { result: 'accepted' } });
+      expect(received).toEqual(['mission_start']);
+      await waitFor(() => hub.telemetryOf(droneId)?.inAir, 10_000);
+      // Not asked to start: only uploaded (as before).
+      await hub.sendCommand(owner.orgId, droneId, me, 'land');
+      await waitFor(() => hub.telemetryOf(droneId)?.inAir === false && !hub.telemetryOf(droneId)?.armed, 30_000);
+      received.length = 0;
+      const only = await call('POST', `${org}/missions/${missionId}/upload`, { droneId });
+      expect(only.json()).toEqual({ result: 'accepted', message: null });
+      expect(received).toEqual([]);
+    } finally {
+      drone.handleCommand = handle;
+    }
+  }, 60_000);
 });

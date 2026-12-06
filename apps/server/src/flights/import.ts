@@ -22,6 +22,9 @@ export class DuplicateLogError extends Error {
   }
 }
 
+/** What a log is told while its drone – or its organisation – is being deleted (see `refuseWhileDeleted`). */
+export const NO_LOG_WHILE_DELETED = { org: 'no log can be added to it', drone: 'no log can be added to it' };
+
 /** The flight was removed (its drone or organisation deleted) while its log was imported. */
 export class ImportGoneError extends Error {
   constructor() {
@@ -38,11 +41,16 @@ export interface ImportedFile {
   uploadedBy: string | null;
 }
 
-/** Creates the flight of an imported log; returns its id (see the module comment). */
+/**
+ * Creates the flight of an imported log; returns its id (see the module comment). `refuse` throws
+ * when the log may not be added after all – its drone or organisation being deleted (see
+ * `refuseWhileDeleted`): checked in the transaction that creates the flight. Its file is removed
+ * unless the log was imported already (`DuplicateLogError`).
+ */
 export async function importFlight(
   db: Db,
   storage: FileStorage,
-  input: { orgId: string; droneId: string; pilotId: string | null; notes: string; log: NormalizedLog; file: ImportedFile },
+  input: { orgId: string; droneId: string; pilotId: string | null; notes: string; log: NormalizedLog; file: ImportedFile; refuse?: () => void },
 ): Promise<string> {
   const { log, file } = input;
   const totals = await runSliced(computeTotalsSteps(log.samples));
@@ -95,10 +103,11 @@ export async function importFlight(
       const dup = db.get<{ flight_id: string }>('SELECT flight_id FROM flight_files WHERE org_id = ? AND sha256 = ?', input.orgId, file.sha256);
       if (dup) throw new DuplicateLogError(dup.flight_id);
       if (!db.get('SELECT 1 FROM drones WHERE id = ? AND org_id = ?', input.droneId, input.orgId)) throw new ImportGoneError();
+      input.refuse?.();
       insertFlight();
     });
   } catch (err) {
-    if (err instanceof ImportGoneError) storage.remove(file.storagePath);
+    if (!(err instanceof DuplicateLogError)) storage.remove(file.storagePath);
     throw err;
   }
   try {

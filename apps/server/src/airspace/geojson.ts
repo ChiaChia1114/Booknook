@@ -10,6 +10,7 @@
 import type { ZoneGeometry, ZoneType } from '@athena-sky/shared';
 import { ZONE_TYPES, cleanName } from '@athena-sky/shared';
 import { badRequest } from '../lib/errors';
+import { isoInstant } from '../lib/util';
 import { parseZoneGeometry } from './geometry';
 
 export interface ParsedZoneFeature {
@@ -126,32 +127,6 @@ const num = (...values: unknown[]): number | null => {
   return null;
 };
 
-/**
- * ISO 8601: a date (UTC), or a date and time with its time zone (Z, or an offset of hours –
- * +08 – or of hours and minutes) – never the server's local time.
- */
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}(?::?\d{2})?))?$/i;
-
-const isoOrNull = (v: unknown): string | null => {
-  if (typeof v !== 'string' || !ISO_TIME.test(v.trim())) return null;
-  // The offset written as ±hh:mm, the form every reader takes.
-  const text = v
-    .trim()
-    .replace(' ', 'T')
-    .replace(/(T[\d:.]+)([+-])(\d{2}):?(\d{2})?$/, (_m, time: string, sign: string, h: string, min?: string) => `${time}${sign}${h}:${min ?? '00'}`);
-  const offset = /[+-](\d{2}):(\d{2})$/.exec(text);
-  if (offset && (Number(offset[1]) > 14 || Number(offset[2]) > 59)) return null;
-  const t = Date.parse(text);
-  if (!Number.isFinite(t)) return null;
-  // A date that does not exist (30 February) is not rolled over to another one.
-  const [y, mo, d] = text.slice(0, 10).split('-').map(Number);
-  const day = new Date(Date.UTC(y!, mo! - 1, d!));
-  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo! - 1 || day.getUTCDate() !== d) return null;
-  const time = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(text);
-  if (time && (Number(time[1]) > 23 || Number(time[2]) > 59 || Number(time[3] ?? 0) > 59)) return null;
-  return new Date(t).toISOString();
-};
-
 /** Polygons of a MultiPolygon taken as zones of their own (more is skipped). */
 const MAX_PARTS = 100;
 
@@ -233,7 +208,7 @@ export function parseZoneFeatures(input: unknown, defaultType: ZoneType, maxFeat
     const window: Record<'activeFrom' | 'activeTo', string | null> = { activeFrom: null, activeTo: null };
     for (const key of ['activeFrom', 'activeTo'] as const) {
       const raw = props[key];
-      window[key] = isoOrNull(raw);
+      window[key] = isoInstant(raw);
       if (raw != null && raw !== '' && window[key] === null) notes.push(`${key} "${String(raw).slice(0, 40)}" is not an ISO 8601 date (a time needs its time zone) – ignored`);
     }
     if (window.activeFrom && window.activeTo && Date.parse(window.activeFrom) >= Date.parse(window.activeTo)) {

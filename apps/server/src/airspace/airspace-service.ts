@@ -5,7 +5,7 @@ import { authShape, type ReservationLike } from './geometry';
 import { boxesOverlap, shapeBox } from './zone-index';
 import { runAtOnce, type Steps } from '../lib/slice';
 import { inEffectRow, inEffectSteps } from './in-effect';
-import { feedOrigin } from '../lib/util';
+import { feedOrigin, isoInstant } from '../lib/util';
 
 export function zoneDto(r: any): AirspaceZoneDto {
   return {
@@ -15,8 +15,10 @@ export function zoneDto(r: any): AirspaceZoneDto {
     geometry: parseJson(r.geometry, { kind: 'polygon', polygon: [] }),
     floorM: r.floor_m,
     ceilingM: r.ceiling_m,
-    activeFrom: r.active_from,
-    activeTo: r.active_to,
+    // As `toISOString()` writes them (one stored by an earlier release as it was sent – with an
+    // offset of hours alone, say – read as the instant it is).
+    activeFrom: r.active_from === null ? null : (isoInstant(r.active_from) ?? r.active_from),
+    activeTo: r.active_to === null ? null : (isoInstant(r.active_to) ?? r.active_to),
     source: r.source,
     notes: r.notes,
     createdAt: r.created_at,
@@ -51,6 +53,7 @@ export function authorizationDto(r: any, decides = false): AuthorizationDto {
     status: r.status,
     droneId: r.drone_id,
     droneName: r.drone_name ?? null,
+    droneDeleted: r.drone_deleted === 1,
     missionId: r.mission_id,
     requestedBy: r.requested_by,
     requesterName: r.requester_name ?? null,
@@ -84,6 +87,7 @@ const reservationOf = (r: any): ReservationLike => ({
   id: r.id,
   orgId: r.org_id,
   droneId: r.drone_id ?? null,
+  droneDeleted: r.drone_deleted === 1,
   droneName: r.drone_name ?? null,
   isPublic: r.is_public === 1,
   reference: r.reference,

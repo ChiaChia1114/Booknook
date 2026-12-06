@@ -7,7 +7,7 @@ import { ZONE_TYPES, isValidLatLon } from '@athena-sky/shared';
 import type { AppContext } from '../context';
 import { orgAccess, requireAuth } from '../auth/auth';
 import { audit } from '../lib/audit';
-import { badRequest, conflict, forbidden, notFound } from '../lib/errors';
+import { badRequest, conflict, forbidden, notFound, refuseWhileDeleted } from '../lib/errors';
 import { nowIso, parseDate, uuid } from '../lib/util';
 import { authShape, parseAuthGeometry, parseZoneGeometry, verdictOf, zonePoints } from '../airspace/geometry';
 import { checkOrgVolumeAsync } from '../airspace/mission-check';
@@ -16,7 +16,7 @@ import { AUTH_SELECT, authorizationDto, publicReservationDto, zoneDto } from '..
 import { zoneDefaults } from '../airspace/geojson';
 import { runSliced } from '../lib/slice';
 import { decisions, ownerOfWork } from '../lib/turns';
-import { rowsInParts } from '../lib/json-parts';
+import { indexPages, rowsInParts } from '../lib/json-parts';
 import type { GeoJsonFeedProvider } from '../airspace/providers';
 import { chargeTiles } from '../geo/tile-store';
 import { can } from '@athena-sky/shared';
@@ -96,6 +96,9 @@ function checkWindow(from: string | null, to: string | null): void {
   if (from && to && Date.parse(from) >= Date.parse(to)) throw badRequest('activeTo must be after activeFrom');
 }
 
+/** A time of a zone's active window as it is stored – as `toISOString()` writes it (400 if it is none). */
+const windowTime = (v: string | null | undefined, field: string): string | null => (v ? parseDate(v, field).toISOString() : null);
+
 /** Most airspace zones an organisation keeps. */
 export const MAX_ORG_ZONES = 2000;
 /** Most points (vertices; one for a circle) of an organisation's zones together. */
@@ -171,7 +174,9 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       const floor = b.floorM ?? d.floor;
       const ceiling = b.ceilingM ?? d.ceiling;
       if (ceiling <= floor) throw badRequest('ceilingM must be above floorM');
-      checkWindow(b.activeFrom ?? null, b.activeTo ?? null);
+      const activeFrom = windowTime(b.activeFrom, 'activeFrom');
+      const activeTo = windowTime(b.activeTo, 'activeTo');
+      checkWindow(activeFrom, activeTo);
       const id = uuid();
       await editZones(a.orgId, async () => {
         await roomForZones(a.orgId, 1, zonePoints(geometry));
@@ -185,8 +190,8 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
           JSON.stringify(geometry),
           floor,
           ceiling,
-          b.activeFrom ?? null,
-          b.activeTo ?? null,
+          activeFrom,
+          activeTo,
           b.notes ?? '',
           nowIso(),
         );
@@ -268,7 +273,9 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
         const floor = b.floorM ?? z.floor_m;
         const ceiling = b.ceilingM ?? z.ceiling_m;
         if (ceiling <= floor) throw badRequest('ceilingM must be above floorM');
-        checkWindow(b.activeFrom === undefined ? z.active_from : b.activeFrom, b.activeTo === undefined ? z.active_to : b.activeTo);
+        const activeFrom = b.activeFrom === undefined ? zoneDto(z).activeFrom : windowTime(b.activeFrom, 'activeFrom');
+        const activeTo = b.activeTo === undefined ? zoneDto(z).activeTo : windowTime(b.activeTo, 'activeTo');
+        checkWindow(activeFrom, activeTo);
         const geometry = b.geometry === undefined ? null : parseZoneGeometry(b.geometry);
         if (geometry) await roomForZones(a.orgId, 0, zonePoints(geometry), zonePoints(zoneDto(z).geometry));
         db.run(
@@ -278,8 +285,8 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
           geometry ? JSON.stringify(geometry) : z.geometry,
           floor,
           ceiling,
-          b.activeFrom === undefined ? z.active_from : b.activeFrom,
-          b.activeTo === undefined ? z.active_to : b.activeTo,
+          activeFrom,
+          activeTo,
           b.notes ?? z.notes,
           z.id,
         );
@@ -334,16 +341,15 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       reply.header('x-total-count', String(total));
       // The order first (ids only), then each request by itself – written as it goes (see
       // json-parts.ts): many requests with long corridors and many conflicts never hold the server.
+      // Each read as it is then, if still one the list is for (one decided or cancelled meanwhile – no
+      // longer of the status asked for – left out).
       const ids = db.all<{ id: string }>(`SELECT a.id FROM authorizations a INDEXED BY authorizations_org_list WHERE ${where} ORDER BY a.created_at DESC, a.rowid DESC LIMIT ? OFFSET ?`, ...args, req.query.limit ?? 500, req.query.offset ?? 0).map((r) => r.id);
       const owner = ownerOfWork();
       const body = rowsInParts(
         owner,
-        (after: number | null) => {
-          const from = after === null ? 0 : after + 1;
-          return Array.from({ length: Math.max(0, Math.min(AUTH_PAGE, ids.length - from)) }, (_, i) => from + i);
-        },
+        indexPages(ids.length, AUTH_PAGE),
         (i) => {
-          const r = db.get<any>(`${AUTH_SELECT} WHERE a.id = ?`, ids[i]);
+          const r = db.get<any>(`${AUTH_SELECT} WHERE a.id = ? AND ${where}`, ids[i], ...args);
           return r ? JSON.stringify(authorizationDto(r, ctx.authority.decides(r))) : null;
         },
         AUTH_PAGE,
@@ -370,8 +376,15 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
       // An authorisation covers flights from now on: a window starting in the past would make
       // flights already flown look authorised (or another operator's flights look intruding).
       if (start.getTime() < Date.now() - AUTH_START_TOLERANCE_MS) throw badRequest('startAt is in the past – an authorisation can start now at the earliest');
-      if (b.droneId && !db.get('SELECT 1 FROM drones WHERE id = ? AND org_id = ?', b.droneId, a.orgId)) throw notFound('Drone');
-      if (b.missionId && !db.get('SELECT 1 FROM missions WHERE id = ? AND org_id = ?', b.missionId, a.orgId)) throw notFound('Mission');
+      const known = () => {
+        if (b.droneId && !db.get('SELECT 1 FROM drones WHERE id = ? AND org_id = ?', b.droneId, a.orgId)) throw notFound('Drone');
+        if (b.missionId && !db.get('SELECT 1 FROM missions WHERE id = ? AND org_id = ?', b.missionId, a.orgId)) throw notFound('Mission');
+        // None in an organisation – or for a drone – being deleted: a request recorded meanwhile would
+        // keep the deletion from finishing (a drone with an authorisation pending or in effect is not
+        // deleted), its flights already gone.
+        refuseWhileDeleted(ctx.hub, { orgId: a.orgId, droneId: b.droneId }, { org: 'no airspace can be requested in it', drone: 'no airspace can be requested for it' });
+      };
+      known();
       const id = uuid();
       const ref = reference();
       // With an external flight authority, requests that pass the local checks are decided there.
@@ -399,6 +412,9 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
         }
         const conflicts = await checkOrgVolumeAsync(db, ctx.airspace, a.orgId, authShape(geometry), 0, b.maxAltM, { from: start.getTime(), to: end.getTime() }, { droneId: b.droneId ?? null });
         dto = db.tx(() => {
+          // As things are now (the check took turns): the drone or the mission deleted meanwhile – or the
+          // drone being deleted – is refused.
+          known();
           const verdict = verdictOf(conflicts);
           const status = verdict === 'blocked' ? 'rejected' : authority || verdict === 'review' ? 'pending' : 'approved';
           const reason =

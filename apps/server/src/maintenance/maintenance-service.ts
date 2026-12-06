@@ -8,10 +8,11 @@ import { DEFAULT_MAINTENANCE_PLAN, HEALTH_INDICATORS, maintenanceDue, predictHea
 import type { Db } from '../db/database';
 import { parseJson } from '../db/database';
 import { badRequest, notFound } from '../lib/errors';
-import { nowIso, uuid } from '../lib/util';
+import { nowIso, parseDate, uuid } from '../lib/util';
 import { runAtOnce, runSliced, type Steps } from '../lib/slice';
 import { CLOUD_WORK, workOwner } from '../lib/turns';
 import { Sum } from '../flights/activity';
+import { droneFlightPages, droneUsageSteps } from '../flights/drone-totals';
 import type { NotificationService } from '../realtime/notifications';
 
 interface TaskRow {
@@ -81,15 +82,13 @@ export class MaintenanceService {
     clearInterval(this.timer);
   }
 
-  /** Flight hours and flights of a drone (optionally before a time). */
-  usage(droneId: string, before?: string): { hours: number; flights: number } {
-    const r = this.deps.db.get<{ s: number; n: number }>(
-      'SELECT COALESCE(SUM(duration_s), 0) AS s, COUNT(*) AS n FROM flights WHERE drone_id = ? AND (? IS NULL OR started_at < ?)',
-      droneId,
-      before ?? null,
-      before ?? null,
-    )!;
-    return { hours: r1(r.s / 3600), flights: r.n };
+  /**
+   * Flight hours and flights of a drone (optionally before a time) – its flights read a page at a
+   * time (see drone-totals.ts): a drone of a long history never holds up the server.
+   */
+  *usageSteps(droneId: string, before?: string): Steps<{ hours: number; flights: number }> {
+    const u = yield* droneUsageSteps(this.deps.db, droneId, before);
+    return { hours: r1(u.seconds / 3600), flights: u.flights };
   }
 
   private due(t: Pick<TaskRow, 'interval_hours' | 'interval_flights' | 'interval_days'>, last: MaintenanceUsage, now: MaintenanceUsage): MaintenanceDue {
@@ -136,20 +135,30 @@ export class MaintenanceService {
     if (input.assigneeId && !this.deps.db.get('SELECT 1 FROM memberships WHERE org_id = ? AND user_id = ?', orgId, input.assigneeId)) throw badRequest('The assignee is not a member of this organisation');
   }
 
-  tasks(orgId: string, droneId: string): MaintenanceTaskDto[] {
+  /** The drone's tasks, the most used up first – with its usage (`usage`: as added up already). */
+  *tasksSteps(orgId: string, droneId: string, usage?: { hours: number; flights: number }): Steps<MaintenanceTaskDto[]> {
     this.droneRow(orgId, droneId);
-    const usage = this.usage(droneId);
+    return this.taskList(orgId, droneId, usage ?? (yield* this.usageSteps(droneId)));
+  }
+
+  private taskList(orgId: string, droneId: string, usage: { hours: number; flights: number }): MaintenanceTaskDto[] {
     return this.deps.db
       .all<TaskRow>(`${TASK_SELECT} WHERE t.org_id = ? AND t.drone_id = ? ORDER BY t.created_at`, orgId, droneId)
       .map((t) => this.taskDto(t, usage))
       .sort((a, b) => b.due.used - a.due.used);
   }
 
-  createTask(orgId: string, droneId: string, input: TaskInput): MaintenanceTaskDto {
+  /** Creates a task, its interval counted from the drone's usage now (`usage`: as added up already). */
+  *createTaskSteps(orgId: string, droneId: string, input: TaskInput, usage?: { hours: number; flights: number }): Steps<MaintenanceTaskDto> {
     this.droneRow(orgId, droneId);
     this.validate(input, orgId);
     if (!input.intervalHours && !input.intervalFlights && !input.intervalDays) throw badRequest('Give at least one interval (hours, flights or days)');
-    const usage = this.usage(droneId);
+    if (!usage) {
+      usage = yield* this.usageSteps(droneId);
+      // As it is once its flights are added up: deleted meanwhile (or its assignee gone), not created.
+      this.droneRow(orgId, droneId);
+      this.validate(input, orgId);
+    }
     const id = uuid();
     const now = nowIso();
     this.deps.db.run(
@@ -177,7 +186,7 @@ export class MaintenanceService {
     return this.taskDto(this.taskRow(orgId, id), usage);
   }
 
-  updateTask(orgId: string, taskId: string, input: Partial<TaskInput>): MaintenanceTaskDto {
+  *updateTaskSteps(orgId: string, taskId: string, input: Partial<TaskInput>): Steps<MaintenanceTaskDto> {
     const t = this.taskRow(orgId, taskId);
     this.validate(input, orgId);
     const next = {
@@ -204,7 +213,8 @@ export class MaintenanceService {
       nowIso(),
       t.id,
     );
-    return this.taskDto(this.taskRow(orgId, taskId), this.usage(t.drone_id));
+    const usage = yield* this.usageSteps(t.drone_id);
+    return this.taskDto(this.taskRow(orgId, taskId), usage);
   }
 
   deleteTask(orgId: string, taskId: string): void {
@@ -213,11 +223,13 @@ export class MaintenanceService {
   }
 
   /** Records that a task was done and restarts its interval. */
-  completeTask(orgId: string, taskId: string, user: { id: string }, opts: { notes?: string; doneAt?: string } = {}): MaintenanceTaskDto {
+  *completeTaskSteps(orgId: string, taskId: string, user: { id: string }, opts: { notes?: string; doneAt?: string } = {}): Steps<MaintenanceTaskDto> {
     const t = this.taskRow(orgId, taskId);
-    const doneAt = opts.doneAt ? new Date(opts.doneAt).toISOString() : nowIso();
+    const doneAt = opts.doneAt ? parseDate(opts.doneAt, 'doneAt').toISOString() : nowIso();
     if (Date.parse(doneAt) > Date.now() + 60_000) throw badRequest('doneAt cannot be in the future');
-    const usage = this.usage(t.drone_id, doneAt);
+    const usage = yield* this.usageSteps(t.drone_id, doneAt);
+    // Deleted while the drone's flights were added up: nothing is recorded.
+    this.taskRow(orgId, taskId);
     this.deps.db.tx(() => {
       this.deps.db.run(
         'INSERT INTO maintenance_records (id, org_id, drone_id, task_id, title, done_at, done_by, hours, flights, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -233,8 +245,11 @@ export class MaintenanceService {
         opts.notes ?? '',
         nowIso(),
       );
-      // The interval restarts from the latest completion.
-      const latest = this.deps.db.get<{ done_at: string; hours: number; flights: number }>('SELECT done_at, hours, flights FROM maintenance_records WHERE task_id = ? ORDER BY done_at DESC LIMIT 1', t.id)!;
+      // The interval restarts from the latest completion (of those done at the same moment, the one recorded last).
+      const latest = this.deps.db.get<{ done_at: string; hours: number; flights: number }>(
+        'SELECT done_at, hours, flights FROM maintenance_records WHERE task_id = ? ORDER BY done_at DESC, rowid DESC LIMIT 1',
+        t.id,
+      )!;
       this.deps.db.run(
         'UPDATE maintenance_tasks SET last_done_at = ?, last_done_hours = ?, last_done_flights = ?, notified_status = NULL, updated_at = ? WHERE id = ?',
         latest.done_at,
@@ -244,15 +259,18 @@ export class MaintenanceService {
         t.id,
       );
     });
-    return this.taskDto(this.taskRow(orgId, taskId), this.usage(t.drone_id));
+    const now = yield* this.usageSteps(t.drone_id);
+    return this.taskDto(this.taskRow(orgId, taskId), now);
   }
 
   /** A maintenance record that is not tied to a scheduled task (repair, part replacement …). */
-  addRecord(orgId: string, droneId: string, user: { id: string }, input: { title: string; notes?: string; doneAt?: string }): MaintenanceRecordDto {
+  *addRecordSteps(orgId: string, droneId: string, user: { id: string }, input: { title: string; notes?: string; doneAt?: string }): Steps<MaintenanceRecordDto> {
     this.droneRow(orgId, droneId);
-    const doneAt = input.doneAt ? new Date(input.doneAt).toISOString() : nowIso();
+    const doneAt = input.doneAt ? parseDate(input.doneAt, 'doneAt').toISOString() : nowIso();
     if (Date.parse(doneAt) > Date.now() + 60_000) throw badRequest('doneAt cannot be in the future');
-    const usage = this.usage(droneId, doneAt);
+    const usage = yield* this.usageSteps(droneId, doneAt);
+    // Deleted while its flights were added up: nothing is recorded.
+    this.droneRow(orgId, droneId);
     const id = uuid();
     this.deps.db.run(
       'INSERT INTO maintenance_records (id, org_id, drone_id, task_id, title, done_at, done_by, hours, flights, notes, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)',
@@ -281,21 +299,22 @@ export class MaintenanceService {
       .map((r) => ({ id: r.id, droneId: r.drone_id, taskId: r.task_id, title: r.title, doneAt: r.done_at, doneBy: r.done_by, doneByName: r.done_by_name ?? null, hours: r.hours, flights: r.flights, notes: r.notes }));
   }
 
-  /** Creates the default plan's tasks the drone does not have yet. */
-  applyDefaultPlan(orgId: string, droneId: string): MaintenanceTaskDto[] {
-    const have = new Set(this.tasks(orgId, droneId).map((t) => t.name.toLowerCase()));
+  /** Creates the default plan's tasks the drone does not have yet (its usage added up once). */
+  *applyDefaultPlanSteps(orgId: string, droneId: string): Steps<MaintenanceTaskDto[]> {
+    this.droneRow(orgId, droneId);
+    const usage = yield* this.usageSteps(droneId);
+    const have = new Set((yield* this.tasksSteps(orgId, droneId, usage)).map((t) => t.name.toLowerCase()));
     for (const tpl of DEFAULT_MAINTENANCE_PLAN) {
       if (have.has(tpl.name.toLowerCase())) continue;
-      this.createTask(orgId, droneId, { name: tpl.name, intervalHours: tpl.interval.hours ?? null, intervalFlights: tpl.interval.flights ?? null, intervalDays: tpl.interval.days ?? null, notes: tpl.notes });
+      yield* this.createTaskSteps(orgId, droneId, { name: tpl.name, intervalHours: tpl.interval.hours ?? null, intervalFlights: tpl.interval.flights ?? null, intervalDays: tpl.interval.days ?? null, notes: tpl.notes }, usage);
     }
-    return this.tasks(orgId, droneId);
+    return yield* this.tasksSteps(orgId, droneId, usage);
   }
 
   // ---------------------------------------------------------------------------------------
   // Predictive maintenance
   // ---------------------------------------------------------------------------------------
 
-  /** Per-flight health metrics of the drone's latest flights, x = cumulative flight hours. */
   /**
    * The drone's health metrics over its flight hours – of its latest `maxFlights` flights – a page at
    * a time: the hours flown up to each flight count every flight of the drone (read from the index
@@ -303,33 +322,26 @@ export class MaintenanceService {
    */
   *seriesSteps(droneId: string, maxFlights = 60): Steps<Record<string, MetricPoint[]>> {
     const db = this.deps.db;
-    const n = db.get<{ n: number }>('SELECT COUNT(*) AS n FROM flights WHERE drone_id = ?', droneId)!.n;
     let hours = 0;
-    let skip = Math.max(0, n - maxFlights);
-    // After the last flight read: from its start on in the index (those started at the same moment
-    // told apart by their rowid).
-    let after: [string, number] = ['', -1];
-    while (skip > 0) {
-      const page = db.all<{ rid: number; started_at: string; duration_s: number }>(
-        'SELECT rowid AS rid, started_at, duration_s FROM flights WHERE drone_id = ? AND started_at >= ? AND (started_at > ? OR rowid > ?) ORDER BY started_at, rowid LIMIT ?',
-        droneId,
-        after[0],
-        ...after,
-        Math.min(skip, FLIGHTS_PAGE),
-      );
-      if (!page.length) break;
-      for (const r of page) hours += r.duration_s / 3600;
-      skip -= page.length;
-      const last = page[page.length - 1]!;
-      after = [last.started_at, last.rid];
+    // The latest flights read: where each is in the index and the hours flown before it.
+    let latest: { at: string; id: string; before: number }[] = [];
+    for (const page of droneFlightPages<{ id: string; started_at: string; duration_s: number }>(db, droneId, 'duration_s', undefined, FLIGHTS_PAGE)) {
+      for (const r of page) {
+        latest.push({ at: r.started_at, id: r.id, before: hours });
+        hours += r.duration_s / 3600;
+      }
+      if (latest.length > maxFlights) latest = latest.slice(-maxFlights);
       yield;
     }
+    // From the first of the latest on (in the index – flights added meanwhile come last).
+    const first = latest[0];
+    hours = first?.before ?? 0;
     const rows = db.all<{ started_at: string; duration_s: number; health_score: number | null; metrics: string | null }>(
       `SELECT f.started_at, f.duration_s, f.health_score, a.metrics FROM flights f LEFT JOIN flight_analyses a ON a.flight_id = f.id
-        WHERE f.drone_id = ? AND f.started_at >= ? AND (f.started_at > ? OR f.rowid > ?) ORDER BY f.started_at, f.rowid`,
+        WHERE f.drone_id = ? AND (f.started_at, f.id) >= (?, ?) ORDER BY f.started_at, f.id`,
       droneId,
-      after[0],
-      ...after,
+      first?.at ?? '',
+      first?.id ?? '',
     );
     const all: { hours: number; at: string; metrics: Record<string, number> }[] = [];
     for (const r of rows) {
@@ -347,14 +359,12 @@ export class MaintenanceService {
     return out;
   }
 
-  series(droneId: string, maxFlights = 60): Record<string, MetricPoint[]> {
-    return runAtOnce(this.seriesSteps(droneId, maxFlights));
-  }
-
-  droneMaintenance(orgId: string, droneId: string): DroneMaintenanceDto {
+  /** A drone's maintenance: its usage, tasks, latest records and the trends of its health metrics. */
+  *droneMaintenanceSteps(orgId: string, droneId: string): Steps<DroneMaintenanceDto> {
     const d = this.droneRow(orgId, droneId);
-    const series = this.series(droneId);
-    return { droneId, droneName: d.name, usage: this.usage(droneId), tasks: this.tasks(orgId, droneId), records: this.records(orgId, droneId, 50), health: predictHealth(series), series };
+    const series = yield* this.seriesSteps(droneId);
+    const usage = yield* this.usageSteps(droneId);
+    return { droneId, droneName: d.name, usage, tasks: yield* this.tasksSteps(orgId, droneId, usage), records: this.records(orgId, droneId, 50), health: predictHealth(series), series };
   }
 
   /** The maintenance of every drone of the organisation, a drone at a time (see `runSliced`). */
@@ -366,15 +376,18 @@ export class MaintenanceService {
     const fleet = new Sum();
     for (const d of drones) {
       yield;
-      fleet.add(this.deps.db.get<{ s: number }>('SELECT COALESCE(SUM(duration_s), 0) AS s FROM flights WHERE drone_id = ?', d.id)!.s);
-      const tasks = this.tasks(orgId, d.id);
+      // Its flight time, a page of its flights at a time.
+      const u = yield* droneUsageSteps(this.deps.db, d.id);
+      fleet.add(u.seconds);
+      const usage = { hours: r1(u.seconds / 3600), flights: u.flights };
+      const tasks = this.taskList(orgId, d.id, usage);
       const health = predictHealth(yield* this.seriesSteps(d.id))
         .filter((h) => h.level !== 'ok')
         .map((h) => ({ metric: h.indicator.metric, label: h.indicator.label, level: h.level, remainingHours: h.remainingHours }));
       out.push({
         droneId: d.id,
         droneName: d.name,
-        usage: this.usage(d.id),
+        usage,
         overdue: tasks.filter((t) => t.due.status === 'overdue').length,
         dueSoon: tasks.filter((t) => t.due.status === 'due_soon').length,
         next: tasks[0] ?? null,
@@ -404,10 +417,17 @@ export class MaintenanceService {
   overdueAt(droneId: string, at: string): string[] {
     const tasks = this.deps.db.all<TaskRow>('SELECT * FROM maintenance_tasks WHERE drone_id = ? AND base_at <= ?', droneId, at);
     if (!tasks.length) return [];
-    const usage = this.usage(droneId, at);
+    // In one go – the definition `OverdueLookup` answers for many flights (and is checked against).
+    const r = this.deps.db.get<{ s: number; n: number }>('SELECT COALESCE(SUM(duration_s), 0) AS s, COUNT(*) AS n FROM flights WHERE drone_id = ? AND started_at < ?', droneId, at)!;
+    const usage = { hours: r1(r.s / 3600), flights: r.n };
     const out: string[] = [];
     for (const t of tasks) {
-      const rec = this.deps.db.get<{ done_at: string; hours: number; flights: number }>('SELECT done_at, hours, flights FROM maintenance_records WHERE task_id = ? AND done_at <= ? ORDER BY done_at DESC LIMIT 1', t.id, at);
+      // (Of those done at the same moment, the one recorded last.)
+      const rec = this.deps.db.get<{ done_at: string; hours: number; flights: number }>(
+        'SELECT done_at, hours, flights FROM maintenance_records WHERE task_id = ? AND done_at <= ? ORDER BY done_at DESC, rowid DESC LIMIT 1',
+        t.id,
+        at,
+      );
       const last = rec ? { hours: rec.hours, flights: rec.flights, at: Date.parse(rec.done_at) } : { hours: t.base_hours, flights: t.base_flights, at: Date.parse(t.base_at) };
       if (this.due(t, last, { ...usage, at: Date.parse(at) }).status === 'overdue') out.push(t.name);
     }
@@ -432,7 +452,6 @@ export class MaintenanceService {
   *checkSteps(droneId?: string): Steps<void> {
     const db = this.deps.db;
     const usageCache = new Map<string, { hours: number; flights: number }>();
-    const usageOf = (id: string) => usageCache.get(id) ?? (usageCache.set(id, this.usage(id)), usageCache.get(id)!);
     let n = 0;
     for (const t of this.checkedSteps<TaskRow>(droneId, `${TASK_SELECT.replace('SELECT t.*', 'SELECT t.rowid AS rid, t.*')} WHERE t.drone_id = ?`, `${TASK_SELECT.replace('SELECT t.*', 'SELECT t.rowid AS rid, t.*')} WHERE t.rowid > ? ORDER BY t.rowid`)) {
       if (t === null) {
@@ -440,7 +459,9 @@ export class MaintenanceService {
         continue;
       }
       if (++n % 64 === 0) yield;
-      const dto = this.taskDto(t, usageOf(t.drone_id));
+      let usage = usageCache.get(t.drone_id);
+      if (!usage) usageCache.set(t.drone_id, (usage = yield* this.usageSteps(t.drone_id)));
+      const dto = this.taskDto(t, usage);
       const status = dto.due.status === 'ok' ? null : dto.due.status;
       if (status === t.notified_status) continue;
       db.run('UPDATE maintenance_tasks SET notified_status = ? WHERE id = ?', status, t.id);
@@ -539,22 +560,12 @@ export class OverdueLookup {
     const starts: string[] = [];
     const seconds = [0];
     const sum = new Sum();
-    let after: [string, number] = ['', -1];
-    for (;;) {
-      const page = this.db.all<{ rid: number; started_at: string; duration_s: number }>(
-        `SELECT rowid AS rid, started_at, duration_s FROM flights WHERE drone_id = ? AND started_at >= ? AND (started_at > ? OR rowid > ?) ORDER BY started_at, rowid LIMIT ${FLIGHTS_PAGE}`,
-        droneId,
-        after[0],
-        ...after,
-      );
+    for (const page of droneFlightPages<{ id: string; started_at: string; duration_s: number }>(this.db, droneId, 'duration_s', undefined, FLIGHTS_PAGE)) {
       for (const r of page) {
         starts.push(r.started_at);
         sum.add(r.duration_s);
         seconds.push(sum.value);
       }
-      if (page.length < FLIGHTS_PAGE) break;
-      const last = page[page.length - 1]!;
-      after = [last.started_at, last.rid];
       yield;
     }
     this.drones.set(droneId, { tasks, records, starts, seconds });
