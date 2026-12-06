@@ -4,35 +4,49 @@
  * it – whether the link is slow, far away (a long round trip) or both.
  *
  * From the acknowledgements the cloud learns the link's shortest round trip and its delivery rate –
- * also from each video frame: its round trip beyond the shortest is how long it held the link up at
+ * also from each message: its round trip beyond the shortest is how long it held the link up at
  * most, so that its bytes tell the link's rate however far away it is (what is in flight alone
  * would tell no more than a frame a round trip on a far link). The shortest round trip is that of
  * any message of the last 10–20 s – a measurement of the round trip again never makes it longer –
- * and the frames are reckoned again whenever a shorter one is seen: on a link whose delay varies,
- * the first round trips (as long as the delay happened to be) do not make a slow link look fast. Video frames go only while what is
- * in flight stays within what the link delivers in a round trip plus a short queue
- * (`FLOW_QUEUE_MS` at its rate, at most `FLOW_QUEUE_BYTES` – or the frames of all its streams that
- * come at once; at least one frame at a time): the queue in front of the viewer – in the cloud's
- * and the network's buffers, invisible to the socket – stays a fraction of a second however far
- * away the viewer is. On a link that takes its frames a while (`FRAME_TAKES_MS`), a frame goes only
- * once what was sent before it has (nearly) left the link's queue, as its rate tells: what follows
- * never waits behind two frames. A frame that would hold the link up longer than `MAX_FRAME_MS` at
- * its rate is not sent (what follows it would wait that long) – but one now and then. Video is
- * paced at the delivery rate (a quarter faster), so that a window refilled at once – after a pause
- * – never queues up in front of what follows.
+ * and the messages are reckoned again whenever a shorter one is seen: on a link whose delay varies,
+ * the first round trips (as long as the delay happened to be) do not make a slow link look fast.
+ *
+ * What was sent before the viewer first acknowledged anything (the hello, the snapshot, what came
+ * in the first round trip) counts from the start: until it is acknowledged – the link's first round
+ * trip – no video goes and of what only matters at its latest (a drone's telemetry, its detections)
+ * no more than `INITIAL_LATEST_WINDOW` is in flight; a slow link is not filled before its rate is
+ * known. Once a message is seen to wait in a queue in front of the viewer (`QUEUE_SEEN_MS` beyond
+ * the round trip), the link is slower than what is sent: its delivery rate is its own, and of what
+ * only matters at its latest no more is in flight than the link delivers in its round trip and a
+ * short queue (`FLOW_QUEUE_MS`; on a link far away for its messages, one more than its round trip
+ * holds at least – messages go whole) – the latest of each kind waits (`held`), the one waiting longest
+ * going first: on a link too slow for all the telemetry each drone's comes as often as the link
+ * carries it, never late.
+ *
+ * Video frames go only while what is in flight stays within what the link delivers in a round trip
+ * plus a short queue (`FLOW_QUEUE_MS` at its rate, at most `FLOW_QUEUE_BYTES` – or the frames of all
+ * its streams that come at once; at least one frame at a time), and while no telemetry waits: the
+ * queue in front of the viewer – in the cloud's and the network's buffers, invisible to the socket –
+ * stays a fraction of a second however far away the viewer is. On a link that takes its frames a
+ * while (`FRAME_TAKES_MS`), a frame goes only once what was sent before it has (nearly) left the
+ * link's queue, as its rate tells: what follows never waits behind two frames. A frame that would
+ * hold the link up longer than `MAX_FRAME_MS` at its rate is not sent (what follows it would wait
+ * that long) – but one now and then (`VIDEO_PROBE_MS`), so that a link that became faster is seen
+ * to. Video is paced at the delivery rate (a quarter faster), so that a window refilled at once –
+ * after a pause – never queues up in front of what follows.
  *
  * Should a message still wait for its acknowledgement `FLOW_LAG_MS` after it should have come –
  * once it left the link's queue at the link's rate (what was sent before it going first) and the
  * round trip passed – the link slowed down, became farther or stalled (or the page is busy): it is
  * congested. Then no video goes, and – once that lasts `HOLD_AFTER_MS` – of what only matters at
- * its latest (a drone's telemetry, its detections) only the latest of each is kept back until the
- * acknowledgements catch up. What was in flight is waited for (no more video until it is
- * acknowledged); the rate at which it came meanwhile is the link's rate from then on – should it
- * have come slower than it was sent (it waited in front of the link; what came as it was sent, at
- * the pace it was made, tells only that pace) – (a link that slowed down is sent no more than it
- * carries now: what was on its way as it slowed down passes at its new rate first – about a round
- * trip of video – and no new queue builds up behind it), and the round trip is measured again: a
- * link that became farther starts again (its video comes back within a few round trips).
+ * its latest only the latest of each is kept back until the acknowledgements catch up. What was in
+ * flight is waited for (no more video until it is acknowledged); the rate at which it came
+ * meanwhile is the link's rate from then on – should it have come slower than it was sent (it
+ * waited in front of the link; what came as it was sent, at the pace it was made, tells only that
+ * pace) – (a link that slowed down is sent no more than it carries now: what was on its way as it
+ * slowed down passes at its new rate first – about a round trip of video – and no new queue builds
+ * up behind it), and the round trip is measured again: a link that became farther starts again (its
+ * video comes back within a few round trips).
  *
  * Like BBR (Cardwell et al., "BBR: Congestion-Based Congestion Control", ACM Queue 2016): the
  * delivery rate is the highest measured lately; starting, what is in flight may double each round
@@ -55,11 +69,28 @@ export const HOLD_AFTER_MS = 1000;
 /** A message may come this long after it should have before the link is congested (ms). */
 export const FLOW_LAG_MS = 500;
 /**
- * A video frame that would hold the link up longer than this at its rate is not sent (ms) – but
- * one every `VIDEO_PROBE_MS`, so that a link that became faster again is seen to.
+ * A video frame that would hold the link up longer than this at its rate is not sent (ms): what
+ * follows it would wait that long.
  */
-export const MAX_FRAME_MS = 1500;
-const VIDEO_PROBE_MS = 30_000;
+export const MAX_FRAME_MS = 500;
+/**
+ * But one goes now and then, so that a link that became faster is seen to: every `VIDEO_PROBE_MS`
+ * one that holds the link up no longer than `PROBE_FRAME_MS` (one that holds it up longer, the more
+ * seldom) – none that, with the link's round trip, holds what follows it up longer than
+ * `MAX_PROBE_MS` (the viewer's page takes a link whose probes come back after 3 s as delayed: a
+ * probe frame never makes it so) – and only once the link has carried what only matters at its
+ * latest for `PROBE_QUIET_MS` without keeping any of it back (counted from its first round trip).
+ */
+export const VIDEO_PROBE_MS = 30_000;
+export const PROBE_FRAME_MS = 1500;
+export const MAX_PROBE_MS = 2500;
+const PROBE_QUIET_MS = 5000;
+/**
+ * What only matters at its latest may be in flight before the link's first round trip is measured
+ * (bytes; one message at least – the telemetry of three drones): a slow link is not filled with
+ * what would wait in front of it.
+ */
+export const INITIAL_LATEST_WINDOW = 2048;
 /** What may be in flight before the link's delivery rate is known (bytes). */
 const INITIAL_WINDOW = 64 * 1024;
 /** The round trip assumed before one is measured (ms). */
@@ -83,8 +114,40 @@ const FARTHER_MS = 50;
 const ACK_SPACING_MS = 50;
 /** Frames that hold the link up longer than this (ms) are not let wait behind each other. */
 const FRAME_TAKES_MS = 2 * ACK_SPACING_MS;
-/** Video frames acknowledged lately whose round trips are kept (see `frameRate`). */
-const FRAMES_SEEN = 256;
+/** Messages acknowledged lately whose round trips are kept (see `boundRate`), in each window. */
+const MESSAGES_SEEN = 256;
+/**
+ * A message tells the link's rate by its round trip beyond the shortest only if it is this many
+ * times the size of the message of the shortest (whose round trip holds its own time on the link):
+ * the rate it tells is then at most a seventh too high.
+ */
+const BOUND_SIZE_RATIO = 8;
+/**
+ * A message that waits this much longer than the shortest round trip for its acknowledgement waited
+ * in a queue in front of the viewer (ms) – beyond the spacing of the acknowledgements and a delay
+ * that varies by a few tenths of a second.
+ */
+const QUEUE_SEEN_MS = FLOW_QUEUE_MS + 3 * ACK_SPACING_MS;
+/** The first video frame goes only while nothing sent waits longer than this beyond the round trip (ms). */
+const FIRST_FRAME_WAIT_MS = 2 * ACK_SPACING_MS;
+
+/** What a message is to flow control: a video frame, what only matters at its latest (telemetry, detections), or anything else. */
+export type SentKind = 'frame' | 'latest' | 'other';
+
+/** A message sent before flow control started (before the viewer's first acknowledgement): its count, size, when, what. */
+export interface EarlyMessage {
+  n: number;
+  bytes: number;
+  at: number;
+  kind: SentKind;
+}
+
+/** The latest of a kind of message kept back (see `FlowControl.held`), and since when one of its kind waits. */
+export interface Held {
+  out: string;
+  bytes: number;
+  since: number;
+}
 
 interface Mark {
   /** The count of messages sent, this one included. */
@@ -99,7 +162,20 @@ interface Mark {
   size: number;
   /** When it leaves the link's queue, as the link's rate tells (what was sent before it going first). */
   dep: number;
-  frame: boolean;
+  kind: SentKind;
+}
+
+/** The shortest round trip of any message (ms), and that message's size (bytes). */
+interface Path {
+  rtt: number;
+  bytes: number;
+}
+
+/** A message acknowledged: its size, its round trip, and the shortest round trip of any message known then. */
+interface Seen {
+  size: number;
+  rtt: number;
+  path: Path;
 }
 
 /** A congestion: what was in flight is waited for, the rate it is delivered at measured. */
@@ -128,6 +204,8 @@ export class FlowControl {
   private lastAckAt: number;
   /** When the latest message sent leaves the link's queue (see `Mark.dep`). */
   private lastDep = 0;
+  /** A message was sent once the link's rate was known: `lastDep` tells when what was sent leaves the link's queue. */
+  private paced = false;
   /** The message from which on the link's queue (as its rate tells) has not been empty: their times hang together. */
   private queuedFrom = Infinity;
   /**
@@ -139,6 +217,9 @@ export class FlowControl {
   private lastFrameAt = -Infinity;
   private readonly marks: Mark[] = [];
   private frames = 0;
+  /** What only matters at its latest in flight: messages, bytes. */
+  private latestCount = 0;
+  private latestBytes = 0;
   /** The size of the latest video frame sent (bytes). */
   private frameBytes = 0;
   /** Shortest round trip lately (ms), and when a round trip confirmed it last. */
@@ -150,23 +231,33 @@ export class FlowControl {
   /**
    * The shortest round trip of any message of the current and the previous window (ms) – never set
    * longer by a measurement of the round trip again (one probe's round trip can be a moment's
-   * delay): video frames are measured from it.
+   * delay): messages are measured from it.
    */
-  private pathCur = Infinity;
-  private pathPrev = Infinity;
+  private pathCur: Path = { rtt: Infinity, bytes: 0 };
+  private pathPrev: Path = { rtt: Infinity, bytes: 0 };
   /**
-   * Video frames acknowledged in the current and the previous window: their size and round trip.
-   * The rate they tell is reckoned from the shortest round trip known now (`frameRate`): one that
-   * looked shorter than it was – a delay that varies (jitter) made the first round trips long –
-   * tells a lower rate as soon as a shorter round trip is seen.
+   * Messages acknowledged in the current and the previous window: their size, round trip, and the
+   * shortest round trip known then. The rate they tell is reckoned from the shortest round trip
+   * known now, should it be shorter (`boundRate`): one that looked shorter than it was – a delay
+   * that varies (jitter) made the first round trips long – tells a lower rate as soon as a shorter
+   * round trip is seen; one measured before the link became farther still tells what it did.
    */
-  private framesCur: { size: number; rtt: number }[] = [];
-  private framesPrev: { size: number; rtt: number }[] = [];
-  private frameRateNow = 0;
+  private seenCur: Seen[] = [];
+  private seenPrev: Seen[] = [];
+  private boundRateNow = 0;
   private rateWindowAt: number;
   private limitedInWindow = false;
   /** The rate is the link's – measured while it was kept busy (not only what little was sent). */
   private rateKnown = false;
+  /** A message was seen to wait in a queue in front of the viewer (`QUEUE_SEEN_MS`): the delivery rate is the link's. */
+  private queueSeen = false;
+  /** The link's first round trip passed: what was sent before flow control started is acknowledged. */
+  private settled = false;
+  /**
+   * When what only matters at its latest was last kept back (the link did not carry it all) – or
+   * the link's first round trip passed, if later: it is not known to carry it all before.
+   */
+  private latestHeldAt = -Infinity;
   /** Delivery-rate samples are taken of the messages after this one only (those before were in flight as it was measured again). */
   private sampleFrom: number;
   /** Starting: what is in flight may double each round trip until the delivery rate stops growing. */
@@ -200,37 +291,83 @@ export class FlowControl {
   private readonly offered: { at: number; bytes: number }[] = [];
   private burst = 0;
   private burstAt = 0;
-  /** The latest of each kind of message kept back while the link is congested. */
-  readonly held = new Map<string, string>();
+  /**
+   * The latest of each kind of message that only matters at its latest, kept back (by key: the kind
+   * and the drone) while the link does not carry it – in the order they began to wait (one replaced
+   * by a newer keeps its place): the one waiting longest goes first.
+   */
+  readonly held = new Map<string, Held>();
 
-  /** `sent`: the messages sent on the connection before flow control started. */
-  constructor(now: number, sent: number) {
-    this.acked = sent;
-    this.lastSent = sent;
-    this.lastAckAt = now;
+  /**
+   * `sent`: the messages sent on the connection before flow control started; `early`: those of
+   * them (the last ones, up to `sent`) that are counted in flight from when they were sent – the
+   * rest count as acknowledged.
+   */
+  constructor(now: number, sent: number, early: readonly EarlyMessage[] = []) {
+    const first = early.length && early.at(-1)!.n === sent ? early[0]!.n - 1 : sent;
+    this.acked = first;
+    this.lastSent = first;
+    this.lastAckAt = early.length && first < sent ? early[0]!.at : now;
     this.rateWindowAt = now;
-    this.roundEnd = sent;
     this.tokensAt = now;
-    this.sampleFrom = sent;
+    this.sampleFrom = first;
+    if (first < sent) for (const m of early) this.sent(m.n, m.bytes, m.at, m.kind);
+    this.roundEnd = sent;
+  }
+
+  /**
+   * Flow control from the connection on – the viewer said it acknowledges what it receives: its
+   * first round ends once the connection's first messages (those sent before anything else was
+   * asked for or acknowledged: the hello, the snapshot, the users online) are acknowledged.
+   */
+  static fromConnection(now: number): FlowControl {
+    const flow = new FlowControl(now, 0);
+    flow.roundEnd = Infinity;
+    return flow;
+  }
+
+  /** The connection's first messages were sent (see `fromConnection`). */
+  private firstRound(): void {
+    if (this.roundEnd === Infinity) this.roundEnd = this.lastSent;
   }
 
   /** The delivery rate (bytes/ms; 0: not known yet). */
   get rate(): number {
-    return Math.max(this.rateCur, this.ratePrev, this.frameRateNow);
+    return Math.max(this.rateCur, this.ratePrev, this.boundRateNow);
   }
 
   /**
-   * The rate the video frames acknowledged lately tell: how long each held the link up at most is
-   * its round trip beyond the shortest of any message (what it waited for, and its
-   * acknowledgement's spacing, included) – the link carries its bytes in that time at least,
-   * however far away it is.
+   * The rate the messages acknowledged lately tell: how long each held the link up at most is its
+   * round trip beyond the shortest of any message (what it waited for, and its acknowledgement's
+   * spacing, included) – the link carries its bytes in that time at least, however far away it is.
    */
-  private frameRate(): number {
-    const path = Math.min(this.pathCur, this.pathPrev);
-    if (!Number.isFinite(path)) return 0;
+  private boundRate(): number {
+    const now = this.path();
     let best = 0;
-    for (const list of [this.framesCur, this.framesPrev]) for (const f of list) best = Math.max(best, f.size / (Math.max(0, f.rtt - path) + ACK_SPACING_MS));
+    for (const list of [this.seenCur, this.seenPrev]) {
+      for (const m of list) {
+        const path = m.path.rtt <= now.rtt ? m.path : now;
+        if (m.size >= BOUND_SIZE_RATIO * path.bytes) best = Math.max(best, m.size / (Math.max(0, m.rtt - path.rtt) + ACK_SPACING_MS));
+      }
+    }
     return best;
+  }
+
+  /** The shortest round trip of any message of the current and the previous window. */
+  private path(): Path {
+    return this.pathCur.rtt <= this.pathPrev.rtt ? this.pathCur : this.pathPrev;
+  }
+
+  /**
+   * Whether the link is far away for a message of `bytes`: its shortest round trip of any message,
+   * without that message's time on the link at its rate, is a quarter of this one's time on it at
+   * least – with one such message alone in flight, the link would be idle a fifth of the time or
+   * more. (On a link near, one that followed it would wait for it a while instead.)
+   */
+  private farFor(bytes: number): boolean {
+    const path = this.path();
+    const rate = this.rate;
+    return Number.isFinite(path.rtt) && rate > 0 && path.rtt - path.bytes / rate >= (0.25 * bytes) / rate;
   }
 
   /** Bytes sent and not acknowledged yet. */
@@ -254,24 +391,46 @@ export class FlowControl {
     return pipe + Math.max(this.frameBytes, queue);
   }
 
+  /**
+   * When what was sent leaves the link's queue (`lastDep`), within what is in flight (`inflight`
+   * bytes) tells at the link's `rate`: no later than all of it leaves; no sooner than what the link
+   * cannot hold – beyond its rate times its round trip – does (should the rate have been measured
+   * higher since, or the acknowledgements have told of a shorter queue before it was).
+   */
+  private queueWithin(lastDep: number, now: number, inflight: number, rate: number): number {
+    const atLeast = Number.isFinite(this.rttMin) ? Math.max(0, inflight - rate * this.rttMin) / rate : 0;
+    return Math.min(Math.max(lastDep, now + atLeast), now + inflight / rate);
+  }
+
   /** The `n`-th message of the connection, of `bytes`, was sent at `now`. */
-  sent(n: number, bytes: number, now: number, frame = false): void {
+  sent(n: number, bytes: number, now: number, kind: SentKind = 'other'): void {
     this.lastSent = n;
     this.sentBytes += bytes;
     const rate = this.rate;
     // (While the link's rate is not known, it may wait for `MAX_DELIVERY_MS`.)
     let dep = now + MAX_DELIVERY_MS;
     if (rate > 0) {
+      // What was sent before the link's rate was known (the snapshot…) is reckoned to wait in front
+      // of what follows, all of it – until the acknowledgements tell it does not (see `ack`).
+      if (!this.paced) {
+        this.paced = true;
+        this.lastDep = now + (this.sentBytes - bytes - this.ackedBytes) / rate;
+        this.queuedFrom = n;
+      }
+      this.lastDep = this.queueWithin(this.lastDep, now, this.sentBytes - bytes - this.ackedBytes, rate);
       if (this.lastDep <= now) this.queuedFrom = n;
       dep = this.lastDep = Math.max(now, this.lastDep) + bytes / rate;
     }
-    this.marks.push({ n, at: now, bytes: this.sentBytes, delivered: this.ackedBytes, deliveredAt: this.lastAckAt, size: bytes, dep, frame });
-    if (frame) {
+    this.marks.push({ n, at: now, bytes: this.sentBytes, delivered: this.ackedBytes, deliveredAt: this.lastAckAt, size: bytes, dep, kind });
+    if (kind === 'frame') {
       this.frames++;
       this.frameBytes = bytes;
       this.lastFrameAt = now;
+    } else if (kind === 'latest') {
+      this.latestCount++;
+      this.latestBytes += bytes;
     }
-    if (this.probe === 'next' && !frame) {
+    if (this.probe === 'next' && kind !== 'frame') {
       this.probe = n;
       this.probeAt = now;
     }
@@ -279,64 +438,82 @@ export class FlowControl {
     // the marks after it are thinned out.
     if (this.marks.length > 4096) {
       this.marks.splice(1, 2048);
-      this.frames = this.marks.reduce((k, m) => k + (m.frame ? 1 : 0), 0);
+      this.frames = 0;
+      this.latestCount = 0;
+      this.latestBytes = 0;
+      for (const m of this.marks) {
+        if (m.kind === 'frame') this.frames++;
+        else if (m.kind === 'latest') {
+          this.latestCount++;
+          this.latestBytes += m.size;
+        }
+      }
     }
   }
 
   /** The viewer acknowledged the first `n` messages at `now` (n: at most what was sent). */
   ack(n: number, now: number): void {
+    this.firstRound();
     if (n < this.acked) return;
     this.acked = n;
     let last: Mark | undefined;
     let minRtt = Infinity;
-    const frames: Mark[] = [];
+    let maxRtt = 0;
+    const acked: Mark[] = [];
     while (this.marks.length && this.marks[0]!.n <= n) {
       last = this.marks.shift()!;
-      if (last.frame) {
-        this.frames--;
-        frames.push(last);
+      acked.push(last);
+      if (last.kind === 'frame') this.frames--;
+      else if (last.kind === 'latest') {
+        this.latestCount--;
+        this.latestBytes -= last.size;
       }
       minRtt = Math.min(minRtt, now - last.at);
+      maxRtt = Math.max(maxRtt, now - last.at);
     }
     if (last) {
       this.ackedBytes = last.bytes;
       if (now - this.rateWindowAt > WINDOW_MS) {
-        // A window in which the link never held video back says nothing new of its rate.
+        // A window in which the link never held anything back says nothing new of its rate.
         this.ratePrev = this.limitedInWindow ? this.rateCur : Math.max(this.rateCur, this.ratePrev);
         this.rateCur = 0;
         this.pathPrev = this.pathCur;
-        this.pathCur = Infinity;
-        this.framesPrev = this.limitedInWindow ? this.framesCur : [...this.framesPrev, ...this.framesCur].slice(-FRAMES_SEEN);
-        this.framesCur = [];
+        this.pathCur = { rtt: Infinity, bytes: 0 };
+        this.seenPrev = this.limitedInWindow ? this.seenCur : [...this.seenPrev, ...this.seenCur].slice(-MESSAGES_SEEN);
+        this.seenCur = [];
         this.rateWindowAt = now;
         this.limitedInWindow = false;
       }
       const dt = now - last.deliveredAt;
       if (dt > 0 && last.n > this.sampleFrom && !this.episode) this.rateCur = Math.max(this.rateCur, (this.ackedBytes - last.delivered) / dt);
-      // How long a frame held the link up at most: its round trip beyond the shortest of any message
-      // (what it waited for, and its acknowledgement's spacing, included) – the link carries its
-      // bytes in that time at least, however far away it is (a frame alone in flight tells no more
-      // than its bytes in a round trip otherwise). Measured from the shortest round trip of the
-      // acknowledgements before (not from one of this one, which may have waited behind the frame),
-      // and reckoned again whenever a shorter one is seen (see `frameRate`).
-      const path = Math.min(this.pathCur, this.pathPrev);
-      if (Number.isFinite(path) && !this.episode) {
-        const base = Math.min(path, minRtt);
-        for (const f of frames) {
-          if (f.n <= this.sampleFrom) continue;
-          this.framesTake = now - f.at - base > FRAME_TAKES_MS;
-          this.framesCur.push({ size: f.size, rtt: now - f.at });
-          if (this.framesCur.length > FRAMES_SEEN) this.framesCur.shift();
+      // How long a message held the link up at most: its round trip beyond the shortest of any
+      // message (what it waited for, and its acknowledgement's spacing, included) – the link carries
+      // its bytes in that time at least, however far away it is (a frame alone in flight tells no
+      // more than its bytes in a round trip otherwise). Measured from the shortest round trip of the
+      // acknowledgements before (not from one of this one, which may have waited behind the
+      // message), and reckoned again whenever a shorter one is seen (see `boundRate`).
+      const path = this.path();
+      if (Number.isFinite(path.rtt) && !this.episode) {
+        const base = Math.min(path.rtt, minRtt);
+        for (const m of acked) {
+          if (m.n <= this.sampleFrom) continue;
+          if (m.kind === 'frame') this.framesTake = now - m.at - base > FRAME_TAKES_MS;
+          if (m.size < BOUND_SIZE_RATIO * path.bytes) continue;
+          this.seenCur.push({ size: m.size, rtt: now - m.at, path });
+          if (this.seenCur.length > MESSAGES_SEEN) this.seenCur.shift();
         }
       }
-      this.pathCur = Math.min(this.pathCur, minRtt);
-      this.frameRateNow = this.frameRate();
+      // One of them waited in a queue in front of the viewer: the link is slower than what was sent.
+      if (maxRtt - Math.min(this.rttMin, path.rtt, minRtt) > QUEUE_SEEN_MS) this.queueSeen = true;
+      // (The message of the shortest round trip of these is the last one sent.)
+      if (minRtt < this.pathCur.rtt) this.pathCur = { rtt: minRtt, bytes: last.size };
+      this.boundRateNow = this.boundRate();
       // It left the link's queue a round trip ago at the latest: what is reckoned to wait there yet
       // is no more than that tells (a rate measured low before kept no queue that is not there) –
       // should it have queued with what waits there now (what was sent once the queue was empty
       // waits for nothing before).
-      if (last.n >= this.queuedFrom && Number.isFinite(this.rttMin) && last.dep > now - this.rttMin && this.lastDep > now) {
-        this.lastDep = Math.max(now, this.lastDep - (last.dep - (now - this.rttMin)));
+      if (last.n >= this.queuedFrom && Number.isFinite(this.rttMin) && last.dep > now - this.rttMin && this.lastDep > now && this.rate > 0) {
+        this.lastDep = this.queueWithin(this.lastDep - (last.dep - (now - this.rttMin)), now, this.sentBytes - this.ackedBytes, this.rate);
       }
       const rtt = now - last.at;
       if (!Number.isFinite(this.rttMin) || rtt <= this.rttMin * (1 + RTT_CONFIRM_FRACTION) + RTT_CONFIRM_MS) {
@@ -374,10 +551,12 @@ export class FlowControl {
     // A round trip passed: starting ends once a queue builds up (the shortest round trip of the
     // round grew) or the delivery rate stopped growing while the window held video back.
     if (n >= this.roundEnd) {
+      if (!this.settled) this.latestHeldAt = Math.max(this.latestHeldAt, now);
+      this.settled = true;
       if (this.startup && Number.isFinite(this.roundRtt) && Number.isFinite(this.lastRoundRtt) && this.roundRtt > this.lastRoundRtt + Math.max(STARTUP_RTT_GROWTH_MS, this.lastRoundRtt / 4)) {
         this.startup = false;
       }
-      // A round in which the window held video back kept the link busy: its rate is the link's.
+      // A round in which the window held something back kept the link busy: its rate is the link's.
       if (this.limitedInRound) this.rateKnown = true;
       if (this.startup) {
         // Starting ends once the rate stopped growing for three rounds the window held video back in.
@@ -438,9 +617,9 @@ export class FlowControl {
       this.rateKnown = true;
       this.rateCur = rate;
       this.ratePrev = rate;
-      this.framesCur = [];
-      this.framesPrev = [];
-      this.frameRateNow = 0;
+      this.seenCur = [];
+      this.seenPrev = [];
+      this.boundRateNow = 0;
       this.rateWindowAt = now;
       this.limitedInWindow = false;
     }
@@ -478,13 +657,70 @@ export class FlowControl {
     return this.congested(now) && !!this.episode && now - this.episode.since >= HOLD_AFTER_MS;
   }
 
+  /** How long the oldest message in flight has waited for its acknowledgement beyond the shortest round trip (ms). */
+  private waiting(now: number): number {
+    const oldest = this.marks[0];
+    return oldest && Number.isFinite(this.rttMin) ? now - oldest.at - this.rttMin : 0;
+  }
+
+  /** Whether the delivery rate is the link's: it kept the link busy, or a queue in front of the viewer was seen. */
+  private trusted(now: number): boolean {
+    if (!this.queueSeen && this.waiting(now) > QUEUE_SEEN_MS) this.queueSeen = true;
+    return this.rateKnown || this.queueSeen;
+  }
+
   /**
-   * Whether a video frame of `bytes` may go now: not while congested or measuring the round trip;
-   * not one that would hold the link up longer than `MAX_FRAME_MS`; paced at the delivery rate
-   * (starting, twice; then a quarter more – so that a refilled window never arrives at once); within
-   * the window (or the only frame in flight).
+   * Whether a message of `bytes` that only matters at its latest may go now: not while it is kept
+   * back (`holdsLatest`); one at a time at least; before the link's first round trip passed, no
+   * more in flight than `INITIAL_LATEST_WINDOW`; on a link seen to be slower than what is sent, no
+   * more than it delivers in its round trip and `FLOW_QUEUE_MS` (on a link far away for this
+   * message, one more than it holds in its round trip at least).
+   */
+  allowsLatest(bytes: number, now: number): boolean {
+    this.firstRound();
+    if (this.holdsLatest(now)) {
+      this.latestHeldAt = now;
+      return false;
+    }
+    const trusted = this.trusted(now);
+    if (this.latestCount === 0) return true;
+    if (!this.settled) {
+      if (this.latestBytes + bytes <= INITIAL_LATEST_WINDOW) return true;
+      this.latestHeldAt = now;
+      return false;
+    }
+    if (!trusted) return true;
+    // Measuring the round trip again: no more in flight than the link holds without a queue (a
+    // quarter less), so that what waits in front of the viewer drains – the round trip measured is
+    // the link's, not its queue's (else what may be in flight would grow with it). Else what the
+    // link delivers in its round trip and `FLOW_QUEUE_MS` – on a link far away for this message
+    // (`farFor`), one message more than it holds in its round trip at least: messages go whole, and
+    // with one alone in flight such a link would wait idle for its acknowledgement (and its rate,
+    // measured meanwhile, would tell no more than one message a round trip).
+    const measuring = this.drainUntil !== null || this.probe === 'next';
+    const limit =
+      this.rate <= 0
+        ? INITIAL_LATEST_WINDOW
+        : measuring
+          ? 0.75 * this.rate * this.rttMin
+          : Math.max(this.rate * (this.rttMin + FLOW_QUEUE_MS), this.farFor(bytes) ? Math.max(this.rate * this.rttMin, bytes) + bytes : 0);
+    if (this.latestBytes + bytes <= limit) return true;
+    // The link is kept busy: what it delivers meanwhile is its rate.
+    this.latestHeldAt = now;
+    this.limitedInRound = true;
+    this.limitedInWindow = true;
+    return false;
+  }
+
+  /**
+   * Whether a video frame of `bytes` may go now: not before the link's first round trip passed;
+   * not while congested, measuring the round trip, or while what only matters at its latest waits;
+   * on a link whose rate is its own, not one that would hold the link up longer than `MAX_FRAME_MS`
+   * (but a probe now and then); paced at the delivery rate (starting, twice; then a quarter more – so
+   * that a refilled window never arrives at once); within the window (or the only frame in flight).
    */
   allowsFrame(bytes: number, now: number): boolean {
+    this.firstRound();
     // The frames that come at once (one of each stream) fit in the queue.
     this.offered.push({ at: now, bytes });
     while (this.offered[0]!.at < now - PACING_BURST_MS) this.offered.shift();
@@ -493,9 +729,20 @@ export class FlowControl {
       this.burst = burst;
       this.burstAt = now;
     }
-    if (this.congested(now) || this.drainUntil !== null || this.probe === 'next') return false;
+    if (!this.settled || this.held.size > 0 || this.congested(now) || this.drainUntil !== null || this.probe === 'next') return false;
     const rate = this.rate;
-    if (this.rateKnown && rate > 0 && bytes / rate > MAX_FRAME_MS && now - this.lastFrameAt < VIDEO_PROBE_MS) return false;
+    if (this.trusted(now)) {
+      // A frame that would hold the link up too long goes only as a probe: now and then, while the
+      // link carries all of what only matters at its latest.
+      if (rate <= 0) return false;
+      const takes = bytes / rate;
+      if (takes > MAX_FRAME_MS && (this.rttMin + takes > MAX_PROBE_MS || now - this.lastFrameAt < VIDEO_PROBE_MS * Math.max(1, takes / PROBE_FRAME_MS) || now - this.latestHeldAt < PROBE_QUIET_MS)) {
+        return false;
+      }
+    } else if (this.lastFrameAt === -Infinity && this.waiting(now) > FIRST_FRAME_WAIT_MS) {
+      // Not the first frame on a link that queues what was sent before it.
+      return false;
+    }
     // A frame goes once what was sent before it has (nearly) left the link's queue at its rate: what
     // follows never waits behind more than one frame and a short queue – on a link that takes its
     // frames a while (on a faster one the window and the pacing do: its rate is not known so well).

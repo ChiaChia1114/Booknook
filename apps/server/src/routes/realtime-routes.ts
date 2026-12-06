@@ -25,8 +25,9 @@ export function registerRealtimeRoutes(app: FastifyInstance, ctx: AppContext, al
     hub.handleLinkConnection(socket, req);
   });
 
-  // Athena Live: browsers and integrations connect here (session cookie or API token), ?org=<organisation id>.
-  app.get<{ Querystring: { org?: string } }>(
+  // Athena Live: browsers and integrations connect here (session cookie or API token), ?org=<organisation id>
+  // – and &flow=1 from a viewer that acknowledges what it receives (flow control from the connection on).
+  app.get<{ Querystring: { org?: string; flow?: string } }>(
     '/api/v2/live',
     {
       websocket: true,
@@ -46,7 +47,7 @@ export function registerRealtimeRoutes(app: FastifyInstance, ctx: AppContext, al
         role: a.role,
         via: req.auth!.via,
         authKey: req.auth!.sessionId ?? req.auth!.tokenId ?? '',
-      });
+      }, { flowControl: req.query.flow === '1' });
     },
   );
 }

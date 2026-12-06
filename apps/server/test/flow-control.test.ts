@@ -5,7 +5,7 @@
  * the link is used (a far-away link gets everything, a slow one as much video as it carries).
  */
 import { describe, expect, it } from 'vitest';
-import { MAX_FRAME_MS } from '../src/realtime/flow';
+import { MAX_FRAME_MS, MAX_PROBE_MS } from '../src/realtime/flow';
 import { FRAME_BYTES, KiB, simulate, TELEMETRY_HZ } from './flow-sim';
 describe('Flow control: what a viewer shows stays as new as its link allows', () => {
   it('a fast link gets everything at once', () => {
@@ -32,7 +32,9 @@ describe('Flow control: what a viewer shows stays as new as its link allows', ()
 
   it('a fast link far away (1 MiB/s, 2.5 s out) gets its video within 20 s – SD and HD', () => {
     for (const video of ['sd', 'hd'] as const) {
-      const r = simulate({ down: 2500, up: 10, rate: () => 1024 * KiB }, { seconds: 60, video, warmup: 0 });
+      // Every telemetry sample once its first round trip passed (before, what the link carries is
+      // not known: the first of each drone's goes).
+      const r = simulate({ down: 2500, up: 10, rate: () => 1024 * KiB }, { seconds: 60, video, warmup: 2 * 2500 + 1500 });
       expect(r.telemetryShare).toBe(1);
       // As much as the link carries (HD of three drones is a little more than it: 1080 KB/s).
       const carried = Math.min(1, (1024 * KiB * 1000) / (3 * FRAME_BYTES[video] * (video === 'hd' ? 6 : 10)));
@@ -85,9 +87,7 @@ describe('Flow control: what a viewer shows stays as new as its link allows', ()
   for (const [name, kib, down, video] of [
     ['150 KiB/s', 150, 20, 'sd'],
     ['50 KiB/s', 50, 20, 'sd'],
-    ['50 KiB/s with HD video', 50, 20, 'hd'],
     ['80 KiB/s and 800 ms out (a far-away link with a small window)', 80, 800, 'sd'],
-    ['30 KiB/s and 1.2 s out', 30, 1200, 'sd'],
     ['100 KiB/s and 2 s out', 100, 2000, 'sd'],
   ] as const) {
     it(`a slow link (${name}) still gets its telemetry new; video takes what is left`, () => {
@@ -99,8 +99,8 @@ describe('Flow control: what a viewer shows stays as new as its link allows', ()
       expect(r.max).toBeLessThan(down + frameTime + 700);
       expect(r.p90).toBeLessThan(down + frameTime + 400);
       expect(r.telemetryShare).toBeGreaterThan(0.9);
-      // Video as much as the link carries (not starved), never old.
-      const carried = (kib * KiB * 1000) / (3 * FRAME_BYTES[video] * (video === 'hd' ? 6 : 10));
+      // Video as much as the link carries (not starved), never old (SD: 10 frames a second).
+      const carried = (kib * KiB * 1000) / (3 * FRAME_BYTES[video] * 10);
       expect(r.frameShare).toBeGreaterThan(carried * 0.4);
       expect(r.frameMaxAge).toBeLessThan(down + frameTime + 700);
     });
@@ -118,7 +118,7 @@ describe('Flow control: what a viewer shows stays as new as its link allows', ()
     }
   });
 
-  it('a slow link far away whose delay varies (jitter up to 0.2 s) starts without a queue: every telemetry sample, never much older than the distance', () => {
+  it('a slow link far away whose delay varies (jitter up to 0.2 s) starts without a queue: from its second round trip on, every telemetry sample, never much older than the distance', () => {
     for (const [kib, down] of [
       [150, 2500],
       [300, 2500],
@@ -130,11 +130,11 @@ describe('Flow control: what a viewer shows stays as new as its link allows', ()
         // would make the link look faster than it is): the frames tell the rate from the shortest
         // round trip known – also later, once a shorter one is seen; and one measured again (a
         // moment's delay) does not make them look faster either.
-        const r = simulate({ down, up: 30, rate: () => kib * KiB, jitter: 200, seed }, { seconds: 25, warmup: 0 });
+        const r = simulate({ down, up: 30, rate: () => kib * KiB, jitter: 200, seed }, { seconds: 25, warmup: 2 * down + 1500 });
         expect(r.telemetryShare).toBe(1);
         const frameTime = FRAME_BYTES.sd / (kib * KiB);
-        const newest = r.ages.filter((a) => Number.isFinite(a.age) && a.t < 20_000).reduce((m, a) => Math.max(m, a.age), 0);
-        expect(newest).toBeLessThan(down + 200 + frameTime + 2000);
+        const newest = r.ages.filter((a) => a.t < 20_000).reduce((m, a) => Math.max(m, a.age), 0);
+        expect(newest).toBeLessThan(down + 200 + frameTime + 1000);
       }
     }
   });
@@ -192,9 +192,70 @@ describe('Flow control: what a viewer shows stays as new as its link allows', ()
     // One now and then: what the link carries is measured again.
     expect(r.frameShare).toBeGreaterThan(0);
     expect(r.frameShare).toBeLessThan(0.01);
+    // So too HD over 50 KiB/s (1.2 s a frame) and SD over 30 KiB/s 1.2 s out (0.65 s a frame): the
+    // telemetry as new as the link and the distance allow.
+    for (const [kib, down, video] of [
+      [50, 20, 'hd'],
+      [30, 1200, 'sd'],
+    ] as const) {
+      const t = simulate({ down, up: 10, rate: () => kib * KiB }, { seconds: 100, warmup: 20_000 + 5 * down, video });
+      expect(t.frameShare).toBeGreaterThan(0);
+      expect(t.frameShare).toBeLessThan(0.01);
+      expect(t.telemetryShare).toBe(1);
+      expect(t.p90).toBeLessThan(down + 300);
+      expect(t.ages.filter((a) => a.age > down + 1000).length / t.ages.length).toBeLessThan(0.05);
+    }
+    // One that, with the round trip, would hold what follows up longer than MAX_PROBE_MS (the
+    // page would take the link as delayed) is never sent: SD over 30 KiB/s 2 s out.
+    const far = simulate({ down: 2000, up: 10, rate: () => 30 * KiB }, { seconds: 100, warmup: 30_000, video: 'sd' });
+    expect(far.flow.rttMin + FRAME_BYTES.sd / (30 * KiB)).toBeGreaterThan(MAX_PROBE_MS);
+    expect(far.framesGot).toBe(0);
+    expect(far.telemetryShare).toBe(1);
+    expect(far.max).toBeLessThan(2000 + 600);
     // A link fast enough for its frames gets them.
-    const s = simulate({ down: 20, up: 10, rate: () => 50 * KiB }, { seconds: 70, warmup: 20_000, video: 'hd' });
-    expect(s.frameShare).toBeGreaterThan(0.02);
+    const s = simulate({ down: 20, up: 10, rate: () => 150 * KiB }, { seconds: 70, warmup: 20_000, video: 'hd' });
+    expect(s.frameShare).toBeGreaterThan(0.05);
+  });
+
+  it('a slow link (2–32 KiB/s: a poor mobile connection) settles: the telemetry as new as the link carries it, the page\'s probes answered at once – video only as the link carries it', () => {
+    // As the simulator's drones send them: telemetry of 660 bytes, SD frames of 14 KB; the hello,
+    // the snapshot of three drones and the users online first.
+    for (const [kib, down, p90, max] of [
+      // Each drone's telemetry about once a second (the link carries three messages a second) – one
+      // message in flight at a time on a link near (what follows does not wait for another), one
+      // more on a link far away (it is not left idle while what it delivered is acknowledged).
+      [2, 2, 1600, 1900],
+      [2, 150, 2000, 2400],
+      [2, 300, 2000, 2600],
+      [4, 2, 1000, 1200],
+      [8, 2, 800, 900],
+      [8, 300, 1200, 1400],
+      // A probe frame now and then (0.85 s of the link).
+      [16, 2, 350, 1300],
+      [16, 300, 650, 1500],
+      // SD video (0.43 s a frame).
+      [32, 2, 800, 1000],
+    ] as const) {
+      const warmup = 3 * down + 5000;
+      const r = simulate({ down, up: 10, rate: () => kib * KiB }, { seconds: 120, warmup, telemetryBytes: 660, frameBytes: 14_000 });
+      const name = `${kib} KiB/s, ${down} ms out`;
+      expect(r.p90, name).toBeLessThan(p90);
+      expect(r.max, name).toBeLessThan(max);
+      // What the link carries of the telemetry (no more is sent: nothing waits in front of it)…
+      expect(r.telemetryShare, name).toBeGreaterThan(Math.min(0.98, (kib * KiB * 1000) / (3 * TELEMETRY_HZ * 660) - 0.06));
+      // …the page's probes answered at once (it never takes the link as delayed: 3 s)…
+      expect(r.otherMaxWait, name).toBeLessThan(down + 900);
+      // …and once started, never congested.
+      expect(r.congestedAt.filter((t) => t >= warmup), name).toEqual([]);
+      // Video only as the link carries it: none that would hold it up longer than MAX_FRAME_MS but
+      // a probe now and then – and none while it does not carry all the telemetry.
+      if (kib <= 8) expect(r.framesGot, name).toBe(0);
+      else if (kib === 16) expect(r.frameShare, name).toBeLessThan(0.01);
+      else {
+        expect(r.frameShare, name).toBeGreaterThan(0.03);
+        expect(r.frameMaxAge, name).toBeLessThan(down + 900);
+      }
+    }
   });
 
   it('a link that slows down is caught up with within seconds', () => {

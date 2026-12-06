@@ -40,7 +40,7 @@ import { audit } from '../lib/audit';
 import { sha256Hex } from '../lib/crypto';
 import { binaryCompare, nowIso, uuid } from '../lib/util';
 import { EventEmitter } from 'node:events';
-import { FlowControl } from './flow';
+import { FlowControl, type EarlyMessage, type SentKind } from './flow';
 
 interface Logger {
   info(obj: unknown, msg?: string): void;
@@ -175,8 +175,17 @@ interface ViewerConn {
   missedPongs: number;
   /** Messages sent on the connection (counted from its start, as the viewer counts them). */
   sent: number;
-  /** Flow control, once the viewer acknowledges what it receives (`ack`). */
+  /**
+   * Flow control: from the connection on, for a viewer that said it acknowledges what it receives
+   * (`flow=1`, the web app); else once it first acknowledges anything (`ack`).
+   */
   flow: FlowControl | null;
+  /**
+   * What was sent before that to a viewer that did not say so (the hello, the snapshot, the first
+   * round trip's messages): flow control counts it in flight from when it was sent. Null once flow
+   * control started – or once more were sent than `MAX_EARLY` (a viewer that does not acknowledge).
+   */
+  early: EarlyMessage[] | null;
   /** Messages the viewer may still send now (they accrue at `VIEWER_MESSAGES_PER_S`); more are ignored. */
   allowance: number;
   allowanceAt: number;
@@ -200,6 +209,8 @@ const MAX_MISSED_PONGS = 2;
 const LONG_COMMAND_TIMEOUT_MS = 120_000;
 const MAX_VIEWER_BUFFER = 1_000_000;
 const MAX_TELEMETRY_BUFFER = 256_000;
+/** Messages sent to a viewer before it first acknowledges what it receives that flow control is told of (see `ViewerConn.early`). */
+const MAX_EARLY = 256;
 /** Clock probes of each drone (its clock and round trip): one this often, at most this many waiting, each given up after a while. */
 const DRONE_PROBE_MS = 2000;
 const MAX_DRONE_PROBES = 16;
@@ -742,7 +753,7 @@ export class Hub {
     const out = JSON.stringify({ type: 'telemetry', droneId: conn.droneId, data: t, at: conn.telemetryAt } satisfies LiveDownMessage);
     for (const v of this.viewersFor(conn.orgId, conn.droneId)) {
       if (v.flow) this.sendLatest(v, `telemetry:${conn.droneId}`, out);
-      else if (v.socket.readyState === 1 && v.socket.bufferedAmount < MAX_TELEMETRY_BUFFER) this.toViewer(v, out);
+      else if (v.socket.readyState === 1 && v.socket.bufferedAmount < MAX_TELEMETRY_BUFFER) this.toViewer(v, out, 'latest');
     }
     const now = Date.now();
     if (now - conn.lastPersistAt > PERSIST_INTERVAL_MS) this.persistPosition(conn);
@@ -772,7 +783,7 @@ export class Hub {
       // (see `FlowControl`), or – a viewer that does not acknowledge – when its socket's buffer is full.
       if (!v || v.socket.readyState !== 1 || v.socket.bufferedAmount >= MAX_VIEWER_BUFFER) continue;
       if (v.flow && !v.flow.allowsFrame(out.byteLength, now)) continue;
-      this.toViewer(v, out, true);
+      this.toViewer(v, out, 'frame');
     }
   }
 
@@ -1393,9 +1404,15 @@ export class Hub {
   // Viewer side (Athena Live)
   // =======================================================================================
 
+  /**
+   * A viewer connected. `flowControl`: it said it acknowledges what it receives (`flow=1`) – flow
+   * control starts with the connection, so that not even its first round trip sends it more than a
+   * slow link carries (see `FlowControl.fromConnection`).
+   */
   handleLiveConnection(
     socket: WebSocket,
     viewer: { orgId: string; userId: string; userName: string; role: Role; via: 'session' | 'token'; authKey: string },
+    opts: { flowControl?: boolean } = {},
   ): void {
     const now = Date.now();
     const v: ViewerConn = {
@@ -1407,7 +1424,8 @@ export class Hub {
       alive: true,
       missedPongs: 0,
       sent: 0,
-      flow: null,
+      flow: opts.flowControl ? FlowControl.fromConnection(now) : null,
+      early: opts.flowControl ? null : [],
       allowance: VIEWER_MESSAGE_BURST,
       allowanceAt: now,
     };
@@ -1673,20 +1691,25 @@ export class Hub {
     for (const v of this.viewersFor(orgId, droneId)) {
       // A drone's state carries its latest telemetry: what was kept back of it is older.
       if (msg.type === 'status') v.flow?.held.delete(`telemetry:${msg.drone.droneId}`);
-      // Detections come with each analysed frame: only the latest waits for a congested link.
+      // Detections come with each analysed frame: only the latest waits for a link that does not carry them all.
       if (msg.type === 'detections' && v.flow) this.sendLatest(v, `detections:${msg.droneId}`, out);
-      else this.toViewer(v, out);
+      else this.toViewer(v, out, msg.type === 'detections' ? 'latest' : 'other');
     }
   }
 
   // ----- Sending to viewers (flow control) -------------------------------------------------
 
-  /** Sends to a viewer, counting the message (and its bytes) for the viewer's acknowledgements. */
-  private toViewer(v: ViewerConn, data: string | Uint8Array, frame = false): void {
+  /** Sends to a viewer, counting the message (and its bytes, as what it is) for the viewer's acknowledgements. */
+  private toViewer(v: ViewerConn, data: string | Uint8Array, kind: SentKind = 'other'): void {
     if (v.socket.readyState !== 1) return;
     v.socket.send(data);
     v.sent++;
-    v.flow?.sent(v.sent, typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength, Date.now(), frame);
+    const bytes = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength;
+    if (v.flow) v.flow.sent(v.sent, bytes, Date.now(), kind);
+    else if (v.early) {
+      v.early.push({ n: v.sent, bytes, at: Date.now(), kind });
+      if (v.early.length > MAX_EARLY) v.early = null;
+    }
   }
 
   private sendViewer(v: ViewerConn, msg: LiveDownMessage): void {
@@ -1694,30 +1717,44 @@ export class Hub {
   }
 
   /**
-   * Sends a message of which only the latest matters (a drone's telemetry, its detections): it
-   * waits, replacing the one before, while the viewer's link is congested (see `FlowControl`).
+   * Sends a message of which only the latest matters (a drone's telemetry, its detections) to a
+   * viewer with flow control: while its link does not carry it (see `FlowControl.allowsLatest`) it
+   * waits, replacing the one of its kind before (keeping its place: the kind waiting longest goes
+   * first).
    */
   private sendLatest(v: ViewerConn, key: string, out: string): void {
-    const f = v.flow;
-    if (f?.holdsLatest(Date.now())) {
-      f.held.set(key, out);
-      return;
-    }
-    f?.held.delete(key);
-    this.toViewer(v, out);
+    const f = v.flow!;
+    const now = Date.now();
+    const bytes = Buffer.byteLength(out);
+    if (f.held.size === 0 && f.allowsLatest(bytes, now)) return this.toViewer(v, out, 'latest');
+    const waiting = f.held.get(key);
+    if (waiting) {
+      waiting.out = out;
+      waiting.bytes = bytes;
+    } else f.held.set(key, { out, bytes, since: now });
+    this.flushHeld(v, now);
   }
 
-  /** The viewer acknowledged the first `n` messages of the connection (flow control from then on). */
+  /** Sends what waits of what only matters at its latest, the kind waiting longest first, as far as the viewer's link carries it. */
+  private flushHeld(v: ViewerConn, now: number): void {
+    const f = v.flow!;
+    for (const [key, h] of f.held) {
+      if (!f.allowsLatest(h.bytes, now)) return;
+      f.held.delete(key);
+      this.toViewer(v, h.out, 'latest');
+    }
+  }
+
+  /** The viewer acknowledged the first `n` messages of the connection (flow control from then on, should it not have begun with the connection). */
   private onViewerAck(v: ViewerConn, n: unknown): void {
     if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) return;
     const now = Date.now();
-    const f = (v.flow ??= new FlowControl(now, v.sent));
-    f.ack(Math.min(n, v.sent), now);
-    if (f.held.size && !f.holdsLatest(now)) {
-      const held = [...f.held.values()];
-      f.held.clear();
-      for (const out of held) this.toViewer(v, out);
+    if (!v.flow) {
+      v.flow = new FlowControl(now, v.sent, v.early ?? []);
+      v.early = null;
     }
+    v.flow.ack(Math.min(n, v.sent), now);
+    if (v.flow.held.size) this.flushHeld(v, now);
   }
 
   private broadcastStatus(conn: DroneConn): void {

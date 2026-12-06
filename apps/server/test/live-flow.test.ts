@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { encodeLinkVideoFrame, decodeLiveVideoFrame } from '@athena-sky/shared';
-import { HOLD_AFTER_MS } from '../src/realtime/flow';
+import { HOLD_AFTER_MS, INITIAL_LATEST_WINDOW } from '../src/realtime/flow';
 import { addMember, api, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 /** The test drone's clock runs a minute ahead of the cloud's. */
@@ -99,9 +99,10 @@ afterAll(async () => {
   await s.close();
 });
 
-/** A viewer whose acknowledgements the test controls. */
-async function viewer(): Promise<Viewer & { count(): number; ack(): void }> {
-  const v = new Viewer(`${s.wsBase}/api/v2/live?org=${owner.orgId}`, { cookie: owner.cookie }) as Viewer & { count(): number; ack(): void };
+/** A viewer whose acknowledgements the test controls (`flow`: it says it acknowledges what it receives, as the web app does). */
+async function viewer(flow = false): Promise<Viewer & { count(): number; ack(): void }> {
+  const url = `${s.wsBase}/api/v2/live?org=${owner.orgId}${flow ? '&flow=1' : ''}`;
+  const v = new Viewer(url, { cookie: owner.cookie }) as Viewer & { count(): number; ack(): void };
   v.count = () => v.messages.length + v.frames.length;
   v.ack = () => v.send({ type: 'ack', n: v.count() });
   await v.opened;
@@ -184,6 +185,26 @@ describe('Live link: flow control', () => {
     acking = true;
     const framesBack = v.frames.length;
     await waitFor(() => v.frames.length >= framesBack + 5, 5000);
+    clearInterval(acker);
+    v.send({ type: 'video', droneId, enabled: false });
+    v.close();
+  });
+
+  it('a viewer that says it acknowledges what it receives (flow=1, the web app) has flow control from the connection on: before its link\'s first round trip, no video and no more telemetry than a slow link carries at once', async () => {
+    const v = await viewer(true);
+    v.send({ type: 'video', droneId, enabled: true, quality: 'sd' });
+    // It acknowledges nothing yet: its link's first round trip has not passed.
+    await sleep(1500);
+    const early = telemetryOf(v);
+    expect(early.length).toBeGreaterThan(0);
+    expect(early.reduce((sum, m) => sum + Buffer.byteLength(JSON.stringify(m)), 0)).toBeLessThanOrEqual(INITIAL_LATEST_WINDOW);
+    expect(v.frames.length).toBe(0);
+    // Its first acknowledgements: telemetry and video flow.
+    const acker = setInterval(() => v.ack(), 50);
+    await waitFor(() => v.frames.length >= 5, 10_000);
+    const t0 = telemetryOf(v).length;
+    await sleep(500);
+    expect(telemetryOf(v).length - t0).toBeGreaterThan(5);
     clearInterval(acker);
     v.send({ type: 'video', droneId, enabled: false });
     v.close();

@@ -239,7 +239,9 @@ export class LiveClient {
   private connect(): void {
     if (this.closed) return;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/api/v2/live?org=${encodeURIComponent(this.orgId)}`);
+    // flow=1: it acknowledges what it receives (`scheduleAck`) – the cloud sends no more than the
+    // link carries from the connection on, however slow it is.
+    const ws = new WebSocket(`${proto}//${location.host}/api/v2/live?org=${encodeURIComponent(this.orgId)}&flow=1`);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
     this.connectStartedAt = this.now();

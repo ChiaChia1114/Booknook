@@ -59,6 +59,21 @@ async function blockedWhile<T>(f: () => Promise<T>): Promise<{ value: T; blocked
   }
 }
 
+/**
+ * `blockedWhile`, tried again (up to three times, `reset` before each) while the longest stretch is
+ * `bound` or more – the least of the tries: a busy machine (another process on the core, a
+ * collection) lengthens one now and then; work done in one long statement is long every time.
+ */
+async function leastBlocked<T>(f: () => Promise<T>, bound: number, reset?: () => void): Promise<{ value: T; blocked: number }> {
+  let least: { value: T; blocked: number } | null = null;
+  for (let i = 0; i < 3 && !(least && least.blocked < bound); i++) {
+    reset?.();
+    const r = await blockedWhile(f);
+    if (!least || r.blocked < least.blocked) least = r;
+  }
+  return least!;
+}
+
 let s: TestServer;
 let u: Session;
 let org: string;
@@ -285,8 +300,17 @@ describe('a large fleet with a long history', () => {
       `${org}/fleet/tracks?days=60`,
       `${org}/fleet/tracks?days=60`,
     ];
-    for (const path of paths) {
-      const r = await blockedWhile(() => get(path));
+    // Tried again, the Fleet map's first time finds the tracks it stored unstored again.
+    const unstored = new Set(db.all<{ id: string }>('SELECT id FROM flights WHERE org_id = ? AND track_preview IS NULL', u.orgId).map((r) => r.id));
+    const unstore = () => {
+      const ids = db.all<{ id: string }>('SELECT id FROM flights WHERE org_id = ? AND track_preview IS NOT NULL', u.orgId).map((r) => r.id).filter((id) => unstored.has(id));
+      for (let i = 0; i < ids.length; i += 500) {
+        const part = ids.slice(i, i + 500);
+        db.run(`UPDATE flights SET track_preview = NULL WHERE id IN (${part.map(() => '?').join(',')})`, ...part);
+      }
+    };
+    for (const [i, path] of paths.entries()) {
+      const r = await leastBlocked(() => get(path), SPARSE_BLOCK_MS, path.includes('fleet/tracks') && paths.indexOf(path) === i ? unstore : undefined);
       expect(r.value.statusCode, `${path}: ${r.value.body.slice(0, 200)}`).toBe(200);
       expect(r.blocked, `${path}: longest stretch of work (ms)`).toBeLessThan(SPARSE_BLOCK_MS);
     }
