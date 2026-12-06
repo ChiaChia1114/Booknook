@@ -686,6 +686,16 @@ export class SwarmService {
     if (t.inAir) m.airborne = true;
     if (op.state !== 'running' && op.state !== 'paused' && op.state !== 'returning') return;
     if (m.airborne && !t.inAir && !t.armed) {
+      // Landed: it completed the operation – at the end of its mission, or brought home by the
+      // operation ("Return all", "Land all"). Down before that by itself (its failsafe, a switch
+      // the operation had not judged yet): it left the operation.
+      const finished = op.state === 'returning' || m.state === 'returning' || (m.syncPassed >= m.syncTotal && m.seq >= m.total - 1);
+      if (!finished) {
+        this.detach(op, m, 'Landed before the end of its mission');
+        this.evaluate(op);
+        this.changed(op);
+        return;
+      }
       m.state = 'done';
       m.waitingAt = null;
       this.evaluate(op);

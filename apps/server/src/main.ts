@@ -23,11 +23,19 @@ if (config.demo) {
   stopDemo = await startDemo(ctx, `ws://127.0.0.1:${config.port}/api/v2/link`);
 }
 
+/** What is under way when the server is told to stop is let finish – for this long at most. */
+const SHUTDOWN_GRACE_MS = 20_000;
+
 let closing = false;
 const shutdown = async (signal: string) => {
   if (closing) return;
   closing = true;
   app.log.info(`${signal} received, shutting down`);
+  // A request that does not end (a client that stopped sending) does not keep the server running.
+  setTimeout(() => {
+    app.log.warn(`Not shut down within ${SHUTDOWN_GRACE_MS / 1000} s – stopping now`);
+    process.exit(1);
+  }, SHUTDOWN_GRACE_MS).unref();
   await stopDemo?.();
   await app.close();
   process.exit(0);

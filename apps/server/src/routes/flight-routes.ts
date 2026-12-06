@@ -130,7 +130,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
           limit,
         }),
       );
-      const items = await runSliced(flightsByRowid(db, a.orgId, rowids, flightDto));
+      const items = await runSliced(flightsByRowid(db, a.orgId, rowids, flightDto, { from: range ? range.from.toISOString() : null, to: range ? range.to.toISOString() : null, where, args }));
       return { items, total: sums.n, limit, offset };
     },
   );

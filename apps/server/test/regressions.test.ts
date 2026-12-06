@@ -291,7 +291,7 @@ describe('anomaly detection against history (review defect 7)', () => {
 describe('analytics period cap (review defect 9)', () => {
   it('refuses multi-century ranges and accepts a year, or two (as its heatmap and trends)', async () => {
     const call = api(s.app, owner);
-    const huge = await call('GET', `/api/v2/organisations/${owner.orgId}/analytics/dashboard?from=0001-01-01&to=9999-12-31`);
+    const huge = await call('GET', `/api/v2/organisations/${owner.orgId}/analytics/dashboard?from=0001-01-01&to=9999-12-30`);
     expect(huge.statusCode).toBe(400);
     expect(huge.json().message).toMatch(/cannot exceed 731 days/);
     const year = await call('GET', `/api/v2/organisations/${owner.orgId}/analytics/dashboard?from=2026-01-01&to=2026-12-31`);
@@ -305,6 +305,41 @@ describe('analytics period cap (review defect 9)', () => {
     expect(two.json().flightsPerDay).toHaveLength(731);
     expect((await call('GET', `/api/v2/organisations/${owner.orgId}/analytics/dashboard?from=2024-01-01T00:00:00.000Z&to=2026-01-01T00:59:59.999Z`)).statusCode).toBe(200);
     expect((await call('GET', `/api/v2/organisations/${owner.orgId}/analytics/dashboard?from=2024-01-01T00:00:00.000Z&to=2026-01-01T23:59:59.999Z`)).statusCode).toBe(400);
+  });
+
+  it('takes dates of the years 0000–9999 only – none beyond fails (500) or is compared out of order', async () => {
+    const call = api(s.app, owner);
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const paths = ['analytics/dashboard', 'analytics/drones-operators', 'analytics/locations', 'flights', 'reports/flights/count', 'reports/flights', 'analytics/heatmap', 'analytics/trends?metric=routeMeanM', 'schedules'];
+    const q = (p: string) => (p.includes('?') ? `${p}&` : `${p}?`);
+    for (const p of paths) {
+      const path = q(p);
+      // The earliest dates JavaScript knows (the default start, a period before them, is no date),
+      // the last, and the first and last days of the years 0000 and 9999 (a day in some time zone
+      // of another year): refused as such.
+      for (const to of ['-271821-04-20T00:00:00.000Z', '-271821-04-27T00:00:00.000Z', '+275760-09-13T00:00:00.000Z', '-000001-12-31T00:00:00.000Z', '+010000-01-01T00:00:00.000Z', '0000-01-01T23:59:59.999Z', '9999-12-31T00:00:00.000Z']) {
+        const res = await call('GET', `${org}/${path}to=${encodeURIComponent(to)}`);
+        expect(res.statusCode, `${p} to=${to}`).toBe(400);
+        expect(res.json().message).toBe('to must be a date from 0000-01-02 to 9999-12-30');
+      }
+      const from = await call('GET', `${org}/${path}from=${encodeURIComponent('+010000-01-01T00:00:00.000Z')}&to=${encodeURIComponent('+010000-01-02T00:00:00.000Z')}`);
+      expect(from.statusCode, p).toBe(400);
+      expect((await call('GET', `${org}/${path}from=${encodeURIComponent('0000-01-02T00:00:00.000Z')}&to=${encodeURIComponent('0000-01-15T00:00:00.000Z')}`)).statusCode, p).toBe(200);
+      expect((await call('GET', `${org}/${path}from=${encodeURIComponent('9999-12-01T00:00:00.000Z')}&to=${encodeURIComponent('9999-12-30T23:59:59.999Z')}`)).statusCode, p).toBe(200);
+      // The default period ending in the first days of the year 0000 starts with them.
+      if (p !== 'schedules') expect((await call('GET', `${org}/${path}to=${encodeURIComponent('0000-01-15T00:00:00.000Z')}`)).statusCode, p).toBe(200);
+    }
+    // Its days – also in a time zone a day away from UTC – with four-digit years, in order.
+    for (const tz of ['UTC', 'Pacific/Kiritimati', 'Pacific/Pago_Pago']) {
+      const days = (await call('GET', `${org}/analytics/dashboard?to=${encodeURIComponent('0000-01-15T23:59:59.999Z')}&tz=${tz}`)).json().flightsPerDay.map((d: { date: string }) => d.date);
+      expect(days[0], tz).toMatch(/^0000-01-0[12]$/);
+      expect(days.length, tz).toBeGreaterThanOrEqual(14);
+      expect(days.every((d: string) => /^0000-01-\d\d$/.test(d)), tz).toBe(true);
+      expect([...days].sort(), tz).toEqual(days);
+      const late = (await call('GET', `${org}/analytics/dashboard?from=${encodeURIComponent('9999-12-20T00:00:00.000Z')}&to=${encodeURIComponent('9999-12-30T23:59:59.999Z')}&tz=${tz}`)).json().flightsPerDay.map((d: { date: string }) => d.date);
+      expect(late.every((d: string) => /^9999-12-\d\d$/.test(d)), tz).toBe(true);
+      expect(late.length, tz).toBeGreaterThanOrEqual(11);
+    }
   });
 });
 

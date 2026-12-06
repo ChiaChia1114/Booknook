@@ -346,6 +346,35 @@ describe('swarm operations', () => {
     const listed: SwarmDto[] = (await call('GET', `/api/v2/organisations/${owner.orgId}/swarms`)).json();
     expect(listed[0]).toMatchObject({ id: op.id, state: 'completed' });
   }, 120_000);
+  it('lets a member its own failsafe takes home leave the operation – the others go on without waiting for it', async () => {
+    const start = standing();
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const op: SwarmDto = (await call('POST', `${org}/swarms`, body({ name: 'Failsafe' }))).json();
+    await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
+    await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 1)), 60_000);
+    // Its battery below the low-battery threshold: the drone returns to launch by itself.
+    const c = drones[2]!;
+    const sim = c.sim as unknown as { remainingWh: number; opts: { capacityWh: number } };
+    sim.remainingWh = sim.opts.capacityWh * 0.2;
+    await waitFor(() => (s.ctx.hub.droneState(c.id)?.telemetry?.mode === 'RTL' ? true : null), 10_000);
+    // Out of the operation – seen in another mode, or (back home quickly) landed before the end of
+    // its mission: not counted as having completed it.
+    const left = await waitFor(() => swarmUpdates(op.id).find((u) => u.members.find((m) => m.droneId === c.id)?.state === 'detached'), 15_000);
+    expect(['Switched to RTL mode', 'Landed before the end of its mission']).toContain(left.members.find((m) => m.droneId === c.id)!.message);
+    const rec = recordCommands(s.ctx);
+    try {
+      // The others fly the operation to its end; the operation sends it nothing more.
+      const end = await finalState(op.id, 90_000);
+      expect(end.state).toBe('completed');
+      expect(end.members.filter((m) => m.state === 'done').map((m) => m.droneId).sort()).toEqual([drones[0]!.id, drones[1]!.id].sort());
+      expect(rec.log.filter((x) => x.droneId === c.id)).toEqual([]);
+    } finally {
+      rec.restore();
+    }
+    await landed();
+    backWhereTheyStarted(start);
+  }, 150_000);
+
   it("refuses a member's own mission commands while the operation flies; other commands take it out first", async () => {
     const org = `/api/v2/organisations/${owner.orgId}`;
     const op: SwarmDto = (await call('POST', `${org}/swarms`, body({ name: 'Member commands' }))).json();

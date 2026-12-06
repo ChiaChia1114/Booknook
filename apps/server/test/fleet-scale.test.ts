@@ -5,14 +5,14 @@
  * overview and the drone list answer as plain SQL over the flights would – a page or a drone at
  * a time, the event loop never held long.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { checkCompliance } from '../src/flights/compliance';
 import { OverdueLookup } from '../src/maintenance/maintenance-service';
 import { REPORT_MAX_FLIGHTS } from '../src/reports/report';
 import { runAtOnce } from '../src/lib/slice';
 import { flightsByRowid, flightsInWindows, periodPageSteps, windows } from '../src/flights/windows';
-import { signup, startServer, type Session, type TestServer } from './helpers';
+import { api, signup, startServer, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 const DAY = 86_400_000;
@@ -487,6 +487,109 @@ describe('flights read by their rowid in a later step', () => {
     expect(theirs.rid).toBe(mine.rid);
     expect(runAtOnce(flightsByRowid(db, a.orgId, [mine.rid], (r) => r.id))).toEqual([]);
     expect(runAtOnce(flightsByRowid(db, b.orgId, [mine.rid], (r) => r.id))).toEqual([theirs.id]);
+  });
+
+  it("are only those the lookup still keeps – a rowid taken by another drone's flight of another time, or another fleet's drone, is not listed", async () => {
+    const { db } = s.ctx;
+    const o = await signup(s.app, { name: 'Lou Lookup' });
+    const call = api(s.app, o);
+    const org = `/api/v2/organisations/${o.orgId}`;
+    const fleet = (name: string) => {
+      const id = randomUUID();
+      db.run('INSERT INTO fleets (id, org_id, name, created_at) VALUES (?, ?, ?, ?)', id, o.orgId, name, iso(now));
+      return id;
+    };
+    const [f1, f2] = [fleet('One'), fleet('Two')];
+    const drone = (fleetId: string, name: string) => {
+      const id = randomUUID();
+      db.run('INSERT INTO drones (id, org_id, fleet_id, name, link_key_hash, link_key_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', id, o.orgId, fleetId, name, randomUUID(), 'k', iso(now));
+      return id;
+    };
+    const x = drone(f1, 'X');
+    const y = drone(f2, 'Y');
+    const fly = (droneId: string, at: string, located: boolean) => {
+      const id = randomUUID();
+      db.run(
+        `INSERT INTO flights (id, org_id, drone_id, source, status, started_at, start_lat, start_lon, created_at) VALUES (?, ?, ?, 'upload', 'completed', ?, ?, ?, ?)`,
+        id,
+        o.orgId,
+        droneId,
+        at,
+        located ? 25 : null,
+        located ? 121 : null,
+        iso(now),
+      );
+      return id;
+    };
+    const from = iso(now - 2 * DAY);
+    const to = iso(now + 60_000);
+    // Right after the rows were found (before they are read): the newest of X's (the highest rowid)
+    // deleted, and another flight – kept by all but one condition of the lookup – takes its rowid.
+    // (`nth`: after the lookup of that many – the dashboard looks for its alerts first, reading them
+    // in the same step, then for its recent flights.)
+    const swapped = async <T>(request: () => Promise<T>, next: { droneId: string; at: string; located: boolean }, nth = 1): Promise<{ res: T; theirs: string }> => {
+      const mine = [fly(x, iso(now - DAY), true), fly(x, iso(now - DAY / 2), true), fly(x, iso(now - 60_000), true)];
+      const all = db.all.bind(db);
+      let theirs = '';
+      let seen = 0;
+      const spy = vi.spyOn(db, 'all').mockImplementation(((sql: string, ...args: unknown[]) => {
+        const out = all(sql, ...(args as never[]));
+        if (!theirs && sql.startsWith('SELECT f.rowid AS rid FROM flights f WHERE f.org_id = ?') && args[0] === o.orgId && ++seen === nth) {
+          const rid = db.get<{ r: number }>('SELECT rowid AS r FROM flights WHERE id = ?', mine[2])!.r;
+          db.run('DELETE FROM flights WHERE id = ?', mine[2]);
+          theirs = fly(next.droneId, next.at, next.located);
+          expect(db.get<{ r: number }>('SELECT rowid AS r FROM flights WHERE id = ?', theirs)!.r).toBe(rid);
+        }
+        return out;
+      }) as typeof db.all);
+      try {
+        const res = await request();
+        expect(theirs).not.toBe('');
+        return { res, theirs };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    const q = `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+    // X's own flight – of 2019, before the period.
+    const list = await swapped(() => call('GET', `${org}/flights?droneId=${x}&${q}`), { droneId: x, at: '2019-06-01T10:00:00.000Z', located: true });
+    const items = list.res.json().items as { id: string; droneId: string; startedAt: string }[];
+    expect(items.length).toBeGreaterThan(0);
+    expect(items.every((f) => f.droneId === x && f.startedAt >= from)).toBe(true);
+    expect(items.map((f) => f.id)).not.toContain(list.theirs);
+    // Y's – of the period, with no position (as the review found it: a point with no position).
+    const places = await swapped(() => call('GET', `${org}/analytics/locations?droneId=${x}&${q}`), { droneId: y, at: iso(now - DAY / 4), located: false });
+    const points = places.res.json().points as { flightId: string; lat: number | null }[];
+    expect(points.length).toBeGreaterThan(0);
+    expect(points.every((p) => p.lat !== null)).toBe(true);
+    expect(points.map((p) => p.flightId)).not.toContain(places.theirs);
+    // Y's – of the period, in fleet Two.
+    const dash = await swapped(() => call('GET', `${org}/analytics/dashboard?fleetId=${f1}&${q}`), { droneId: y, at: iso(now - DAY / 4), located: true }, 2);
+    const recent = dash.res.json().recentFlights as { id: string; droneId: string }[];
+    expect(recent.length).toBeGreaterThan(0);
+    expect(recent.every((f) => f.droneId === x)).toBe(true);
+    expect(recent.map((f) => f.id)).not.toContain(dash.theirs);
+    // The drones of a fleet: the last of fleet One deleted once its rows were found – fleet Two's new
+    // drone takes its rowid.
+    const last = drone(f1, 'Z');
+    const all = db.all.bind(db);
+    let other = '';
+    const spy = vi.spyOn(db, 'all').mockImplementation(((sql: string, ...args: unknown[]) => {
+      const out = all(sql, ...(args as never[]));
+      if (!other && sql.startsWith('SELECT d.name, d.rowid AS rid FROM drones d') && args[0] === o.orgId) {
+        db.run('DELETE FROM drones WHERE id = ?', last);
+        other = drone(f2, 'Not of One');
+      }
+      return out;
+    }) as typeof db.all);
+    let fleetOne;
+    try {
+      fleetOne = (await call('GET', `${org}/drones?fleetId=${f1}`)).json() as { id: string; name: string }[];
+    } finally {
+      spy.mockRestore();
+    }
+    expect(other).not.toBe('');
+    expect(fleetOne.map((d) => d.name)).toEqual(['X']);
   });
 });
 

@@ -130,20 +130,26 @@ describe('aerial imagery fetched for each user', () => {
 
 describe('the simulated camera over real imagery', () => {
   it('shows the imagery under the drone once its tiles are loaded (and the procedural landscape before)', async () => {
-    const service = new ImageryService({ urlTemplate: upstreamUrl, cacheDir: join(process.env.TMPDIR ?? '/tmp', `athena-imagery-${Date.now()}`) });
-    const imagery = new GroundImagery((z, x, y) => service.tile(z, x, y));
-    const renderer = new FrameRenderer(VIDEO_PRESETS.sd, imagery);
-    const t = { lat: HOME.lat, lon: HOME.lon, altRel: 40, heading: 30 };
-    const pixel = (buf: Buffer, x: number, y: number) => Array.from(buf.subarray((y * 640 + x) * 4, (y * 640 + x) * 4 + 3));
-    const before = pixel(renderer.renderRaw(t, HOME), 320, 300);
-    expect(before).not.toEqual([200, 30, 160]);
-    await waitFor(() => imagery.size >= 2, 10_000);
-    await new Promise((r) => setTimeout(r, 300));
-    const after = pixel(renderer.renderRaw(t, HOME), 320, 300);
-    // Magenta (JPEG-encoded, slightly hazed in the distance).
-    expect(Math.abs(after[0]! - 200)).toBeLessThan(25);
-    expect(Math.abs(after[1]! - 30)).toBeLessThan(25);
-    expect(Math.abs(after[2]! - 160)).toBeLessThan(25);
+    const cacheDir = join(process.env.TMPDIR ?? '/tmp', `athena-imagery-${Date.now()}`);
+    const service = new ImageryService({ urlTemplate: upstreamUrl, cacheDir });
+    try {
+      const imagery = new GroundImagery((z, x, y) => service.tile(z, x, y));
+      const renderer = new FrameRenderer(VIDEO_PRESETS.sd, imagery);
+      const t = { lat: HOME.lat, lon: HOME.lon, altRel: 40, heading: 30 };
+      const pixel = (buf: Buffer, x: number, y: number) => Array.from(buf.subarray((y * 640 + x) * 4, (y * 640 + x) * 4 + 3));
+      const before = pixel(renderer.renderRaw(t, HOME), 320, 300);
+      expect(before).not.toEqual([200, 30, 160]);
+      await waitFor(() => imagery.size >= 2, 10_000);
+      await new Promise((r) => setTimeout(r, 300));
+      const after = pixel(renderer.renderRaw(t, HOME), 320, 300);
+      // Magenta (JPEG-encoded, slightly hazed in the distance).
+      expect(Math.abs(after[0]! - 200)).toBeLessThan(25);
+      expect(Math.abs(after[1]! - 30)).toBeLessThan(25);
+      expect(Math.abs(after[2]! - 160)).toBeLessThan(25);
+    } finally {
+      // Its tile cache goes with it (nothing is left in the temporary directory).
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 
   it('detects on board the people and vehicles in view', () => {

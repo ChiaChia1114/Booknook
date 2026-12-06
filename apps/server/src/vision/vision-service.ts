@@ -382,7 +382,11 @@ export class VisionService {
   // Follow-me
   // =======================================================================================
 
-  startFollow(orgId: string, droneId: string, trackId: number, user: VisionActor, opts: { altM?: number; standoffM?: number } = {}): AiStatus | null {
+  /**
+   * `opts.stops`: `Hub.stopsSentTo` of the drone when following was asked for (an API request waits
+   * for its turns) – told to stop since, it does not start following (see `followTick`).
+   */
+  startFollow(orgId: string, droneId: string, trackId: number, user: VisionActor, opts: { altM?: number; standoffM?: number; stops?: number } = {}): AiStatus | null {
     const s = this.sessions.get(droneId);
     if (!s || s.orgId !== orgId || !s.enabled) throw new Error('Turn on AI detection first');
     const tr = s.tracker.get(trackId);
@@ -402,7 +406,7 @@ export class VisionService {
       lostSince: null,
       target: tr.lat !== null && tr.lon !== null ? { lat: tr.lat, lon: tr.lon, t: Date.now() } : null,
       vel: { e: 0, n: 0 },
-      stops: this.deps.hub.stopsSentTo(droneId),
+      stops: opts.stops ?? this.deps.hub.stopsSentTo(droneId),
     };
     this.droneEvent(s, 'info', 'follow', `Follow-me: following ${tr.cls} #${trackId} at ${altM} m, ${Math.round(standoffM)} m behind`);
     this.deps.hub.refreshStatus(droneId);

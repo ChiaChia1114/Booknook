@@ -161,17 +161,27 @@ const ROWS_PER_STEP = 200;
 /**
  * The organisation's flights of `rowids` – in that order, those still there – read as
  * `FLIGHT_SELECT` reads them (with their rowid as `rid`), each made into `make(row)`:
- * `ROWS_PER_STEP` a step. Only the organisation's: a flight deleted after its rowid was found can
- * have left the rowid to another organisation's new flight. (`+f.org_id`: checked on the rows the
- * rowids give – not looked for through the organisation's flights.)
+ * `ROWS_PER_STEP` a step. Only those still of the lookup that found them – the organisation's,
+ * started in [from, to], kept by `where`: a flight deleted after its rowid was found can have left
+ * the rowid to another flight (of another drone, pilot, period – or organisation). (`NOT INDEXED`:
+ * the rows are the rowids' – checked, not looked for through an index of the conditions.)
  */
-export function* flightsByRowid<T>(db: Db, orgId: string, rowids: readonly number[], make: (row: any) => T): Steps<T[]> {
+export function* flightsByRowid<T>(
+  db: Db,
+  orgId: string,
+  rowids: readonly number[],
+  make: (row: any) => T,
+  lookup: { from?: string | null; to?: string | null; where?: string; args?: readonly (string | number)[] } = {},
+): Steps<T[]> {
   const out: T[] = [];
+  const period = `${lookup.from ? ' AND f.started_at >= ?' : ''}${lookup.to ? ' AND f.started_at <= ?' : ''}`;
+  const periodArgs = [...(lookup.from ? [lookup.from] : []), ...(lookup.to ? [lookup.to] : [])];
+  const select = FLIGHT_SELECT.replace('SELECT f.*', 'SELECT f.rowid AS rid, f.*').replace('FROM flights f ', 'FROM flights f NOT INDEXED ');
   for (let i = 0; i < rowids.length; i += ROWS_PER_STEP) {
     const part = rowids.slice(i, i + ROWS_PER_STEP);
     const rows = new Map(
       db
-        .all<any>(`${FLIGHT_SELECT.replace('SELECT f.*', 'SELECT f.rowid AS rid, f.*')} WHERE f.rowid IN (${part.map(() => '?').join(',')}) AND +f.org_id = ?`, ...part, orgId)
+        .all<any>(`${select} WHERE f.rowid IN (${part.map(() => '?').join(',')}) AND f.org_id = ?${period}${lookup.where ?? ''}`, ...part, orgId, ...periodArgs, ...(lookup.args ?? []))
         .map((r) => [r.rid as number, r]),
     );
     for (const id of part) {

@@ -96,7 +96,12 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
             if (rids.length >= 10) break;
             yield;
           }
-          return yield* flightsByRowid(db, a.orgId, rids, flightDto);
+          return yield* flightsByRowid(db, a.orgId, rids, flightDto, {
+            from: f,
+            to: t,
+            where: fleetId ? ' AND f.drone_id IN (SELECT id FROM drones WHERE fleet_id = ?)' : '',
+            args: fleetId ? [fleetId] : [],
+          });
         })(),
       );
       const topDrones = droneStatsOf(db, a.orgId, fleetId, activity).slice(0, 5);
@@ -208,7 +213,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, ctx: AppContext): 
         }),
       );
       const total = kept(sum);
-      const rows = await runSliced(flightsByRowid(db, a.orgId, rowids, (r) => r));
+      const rows = await runSliced(flightsByRowid(db, a.orgId, rowids, (r) => r, { from: from.toISOString(), to: to.toISOString(), where: where + filterSql, args }));
       const points: LocationPointDto[] = [];
       // A turn at a time (each flight's track is made the first time it is shown).
       const pace = pacer();

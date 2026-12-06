@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -128,6 +129,35 @@ describe('Deleting drones and organisations', () => {
   }, 60_000);
 });
 
+describe('Closing the server', () => {
+  it('answers a request under way – on a connection it then closes – and closes within seconds, not after the keep-alive time', async () => {
+    const t = await startServer();
+    const agent = new http.Agent({ keepAlive: true });
+    const body = JSON.stringify({ email: 'nobody@example.com', password: 'not-the-password' });
+    const req = http.request(`${t.baseUrl}/api/v2/auth/login`, { method: 'POST', agent, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } });
+    const answered = new Promise<http.IncomingMessage>((resolve, reject) => {
+      req.on('response', resolve);
+      req.on('error', reject);
+    });
+    // Under way (half its body sent) when the server is told to close.
+    req.write(body.slice(0, 10));
+    await new Promise((r) => setTimeout(r, 300));
+    const started = Date.now();
+    let closedAt = 0;
+    const closing = t.close().then(() => (closedAt = Date.now()));
+    await new Promise((r) => setTimeout(r, 300));
+    req.end(body.slice(10));
+    const res = await answered;
+    res.resume();
+    expect(res.statusCode).toBe(401);
+    expect(res.headers.connection).toBe('close');
+    await Promise.race([closing, new Promise((r) => setTimeout(r, 10_000))]);
+    agent.destroy();
+    expect(closedAt, 'closed within 10 s').toBeGreaterThan(0);
+    expect(closedAt - started).toBeLessThan(10_000);
+  }, 30_000);
+});
+
 describe('A flight goes on over a server restart', () => {
   let dataDir: string;
   let s: TestServer | null = null;
@@ -147,9 +177,7 @@ describe('A flight goes on over a server restart', () => {
     const owner = await signup(s.app, { name: 'Rita Restart' });
     const call = () => api(s!.app, owner);
     const swift = (await call()('POST', `/api/v2/organisations/${owner.orgId}/drones`, { name: 'Swift', model: 'X4' })).json();
-    // (Its on-board log is not uploaded after landing – an upload still being taken in when the
-    // test ends would keep the server from closing for as long, under a full run's load.)
-    client = new LinkClient({ url: `${s.wsBase}/api/v2/link`, key: swift.linkKey, drone: new VirtualDrone({ home: HOME, groundAltMsl: 8, seed: 9 }), timeScale: 4, onboardLog: false });
+    client = new LinkClient({ url: `${s.wsBase}/api/v2/link`, key: swift.linkKey, drone: new VirtualDrone({ home: HOME, groundAltMsl: 8, seed: 9 }), timeScale: 4 });
     client.start();
     await waitFor(() => s!.ctx.hub.telemetryOf(swift.id), 10_000);
     const a = destinationPoint(HOME, 0, 250);

@@ -30,11 +30,15 @@ export function dayKey(d: Date | number | string): string {
  * the day they were flown where the viewer is, not on the UTC day. Throws on an unknown zone.
  */
 export function zonedDayKey(timeZone: string): (d: Date | number | string) => string {
-  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', era: 'short' });
   return (d) => {
     const parts = fmt.formatToParts(new Date(d));
     const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
-    return `${get('year')}-${get('month')}-${get('day')}`;
+    // The year as ISO 8601 writes it: astronomical (1 BC is 0000), four digits also before 1000 –
+    // the keys order as text like the days they name.
+    const year = get('era') === 'BC' ? 1 - Number(get('year')) : Number(get('year'));
+    const y = year >= 0 && year <= 9999 ? String(year).padStart(4, '0') : `${year < 0 ? '-' : '+'}${String(Math.abs(year)).padStart(6, '0')}`;
+    return `${y}-${get('month')}-${get('day')}`;
   };
 }
 

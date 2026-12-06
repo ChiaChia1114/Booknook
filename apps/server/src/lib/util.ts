@@ -41,6 +41,13 @@ export function parseDate(v: unknown, field: string): Date {
   return d;
 }
 
+/**
+ * The first and last instants a period may start or end at: their ISO 8601 text – and the day they
+ * fall on in any time zone (at most a day away) – has a four-digit year, so they order right as text.
+ */
+export const FIRST_TIME_MS = Date.parse('0000-01-02T00:00:00.000Z');
+export const LAST_TIME_MS = Date.parse('9999-12-30T23:59:59.999Z');
+
 export interface DateRange {
   from: Date;
   to: Date;
@@ -66,9 +73,16 @@ export function zonedDay(tz: string | undefined | null): (d: Date | number | str
  * passes the end of daylight saving time is an hour longer, which is still allowed.
  */
 export function resolveRange(from: unknown, to: unknown, defaultDays = 30, maxDays = 3660): DateRange {
-  const end = typeof to === 'string' && to ? parseDate(to, 'to') : new Date();
+  // Times are compared as text (ISO 8601): only years 0000–9999 order right ('+010000-…' and
+  // '-000001-…' sort before every other) – and a default start before the earliest date JavaScript
+  // knows would be no date at all.
+  const within = (d: Date, field: string): Date => {
+    if (d.getTime() < FIRST_TIME_MS || d.getTime() > LAST_TIME_MS) throw badRequest(`${field} must be a date from 0000-01-02 to 9999-12-30`);
+    return d;
+  };
+  const end = typeof to === 'string' && to ? within(parseDate(to, 'to'), 'to') : new Date();
   const start =
-    typeof from === 'string' && from ? parseDate(from, 'from') : new Date(end.getTime() - defaultDays * 86_400_000);
+    typeof from === 'string' && from ? within(parseDate(from, 'from'), 'from') : new Date(Math.max(FIRST_TIME_MS, end.getTime() - defaultDays * 86_400_000));
   if (start.getTime() > end.getTime()) throw badRequest('from must be before to');
   if (end.getTime() - start.getTime() > maxDays * 86_400_000 + 3_600_000) throw badRequest(`The period cannot exceed ${maxDays} days`);
   return { from: start, to: end };

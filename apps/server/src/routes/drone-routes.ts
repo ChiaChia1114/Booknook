@@ -219,8 +219,10 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
             fleetId,
             ...(after ? [after.name, after.rid] : []),
           ),
+        // Read again only if still of the organisation and the fleet: a drone deleted after its rowid
+        // was found can have left it to another drone.
         ({ rid }) => {
-          const r = db.get<any>(`${DRONE_SELECT} WHERE d.rowid = ? AND d.org_id = ?`, rid, a.orgId);
+          const r = db.get<any>(`${DRONE_SELECT} WHERE d.rowid = ? AND d.org_id = ? AND (? IS NULL OR d.fleet_id = ?)`, rid, a.orgId, fleetId, fleetId);
           return r ? JSON.stringify(droneDto(r)) : null;
         },
         200,

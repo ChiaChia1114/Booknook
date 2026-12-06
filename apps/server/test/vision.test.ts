@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { readFileSync, writeFileSync } from 'node:fs';
 import jpeg from 'jpeg-js';
 import WebSocket from 'ws';
@@ -307,6 +307,36 @@ describe('live AI vision: detection, tracking and follow-me', () => {
       await new Promise((r) => setTimeout(r, 2500));
       expect(rec.log.filter((c) => c.command === 'goto' && c.at > held.at)).toHaveLength(0);
       expect(viewer.find((m) => m.type === 'event' && m.code === 'follow' && /was told to stop \(hold, land, return or pause\)/.test(m.message))).toBeTruthy();
+      // Asked for over the API – and told to hold (as over the live link) right after the request was
+      // received, while it waited for its turns: following is not started, nothing sets it moving.
+      const hub = s.ctx.hub;
+      const stops = hub.stopsSentTo.bind(hub);
+      let stopped = false;
+      const spy = vi.spyOn(hub, 'stopsSentTo').mockImplementation((id: string) => {
+        const n = stops(id);
+        if (!stopped && id === droneId) {
+          stopped = true;
+          queueMicrotask(() => void hub.sendCommand(owner.orgId, droneId, { id: owner.userId, name: 'Vision Pilot', role: 'owner' }, 'hold'));
+        }
+        return n;
+      });
+      let late;
+      try {
+        late = await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai/follow`, { trackId: obj.trackId, altM: 14 });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(stopped).toBe(true);
+      expect(late.statusCode).toBe(409);
+      expect(late.json().message).toBe('Eye-1 was told to stop (hold, land, return or pause) after following was asked for – not started');
+      expect(s.ctx.vision.status(droneId)?.following).toBeNull();
+      await new Promise((r) => setTimeout(r, 2500));
+      expect(rec.log.filter((c) => c.command === 'goto' && c.at > held.at)).toHaveLength(0);
+      // Asked for after the hold: it follows.
+      const now = await waitFor(() => s.ctx.vision.objects(droneId).find((o) => o.cls === 'person' && o.lat !== null), 10_000);
+      expect((await call('POST', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai/follow`, { trackId: now.trackId, altM: 14 })).statusCode).toBe(200);
+      expect(s.ctx.vision.status(droneId)?.following).not.toBeNull();
+      expect((await call('DELETE', `/api/v2/organisations/${owner.orgId}/drones/${droneId}/ai/follow`)).statusCode).toBe(200);
     } finally {
       rec.restore();
     }

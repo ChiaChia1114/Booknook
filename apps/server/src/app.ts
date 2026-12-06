@@ -323,7 +323,15 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     reply.serializer((written: unknown) => written as string);
     return partsBody(parts);
   });
+  // Closing (see main.ts): what is answered from now on is answered on a connection then closed –
+  // Fastify closes the connections idle when closing begins; one busy then (an upload being taken
+  // in) would be kept open for its next request, the server waiting its keep-alive time (72 s).
+  let closing = false;
+  app.addHook('preClose', async () => {
+    closing = true;
+  });
   app.addHook('onSend', async (req, reply, payload) => {
+    if (closing) reply.header('connection', 'close');
     reply.header('x-content-type-options', 'nosniff');
     // Other sites get the origin only (never a path or query, which can carry a token): map tile
     // servers require it – OpenStreetMap answers requests without a Referer with "Access blocked".
