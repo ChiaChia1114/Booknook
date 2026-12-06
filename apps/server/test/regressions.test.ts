@@ -23,7 +23,7 @@ import { isoInstant } from '../src/lib/util';
 import { AUTH_SELECT } from '../src/airspace/airspace-service';
 import { Db, type Param } from '../src/db/database';
 import { randomUUID } from 'node:crypto';
-import { addMember, api, cookieHeader, multipart, signup, startServer, undoMigration26, Viewer, waitFor, type Session, type TestServer } from './helpers';
+import { addMember, api, cookieHeader, multipart, signup, startServer, undoMigration26, undoMigration28, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 // 1×1 transparent PNG
@@ -866,6 +866,7 @@ describe('dates as they are written, and lists as they were when asked for (roun
       const offset = zone('Offset', '2017-01-01T07:59:60+08:00', '2099-01-01T08:00:00+0800');
       const unread = zone('Unread', 'not a time', '2099-01-01T00:00:00Z', 'Mast');
       const ended = zone('Ended', '2016-12-31T00:00:00Z', '2016-12-31T23:59:60Z');
+      undoMigration28(first.ctx.db);
       first.ctx.db.run('UPDATE schema_version SET version = 26');
       await first.close();
       const second = await startServer({ dataDir });

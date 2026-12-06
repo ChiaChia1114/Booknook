@@ -10,6 +10,7 @@ import { isChunkLoadError, reloadForUpdate } from '../src/lib/update';
 import { calendarBounds, customProblem, daysIncluded, periodProblem, plausibleDay, shiftDay } from '../src/lib/period';
 import { requestOutcome } from '../src/lib/authorization';
 import { liveCounts } from '../src/lib/live-counts';
+import { areaAround, bboxParam, holds, type MapBounds } from '../src/lib/map-area';
 import type { AuthorizationDto } from '@athena-sky/shared';
 import { VISIBLE_NAME_PATTERN, cleanName, hasVisibleText, invisibleCodePoints } from '@athena-sky/shared';
 
@@ -184,6 +185,61 @@ describe('the top bar\'s count of the live drones', () => {
     ];
     expect(liveCounts(drones, true)).toEqual({ online: 4, flying: 1, noData: 2 });
     expect(liveCounts(drones, false)).toEqual({ online: 0, flying: 0, noData: 0 });
+  });
+});
+
+describe('the area of the safety map asked for around the view', () => {
+  const NUMBER = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*$/i;
+  const onGrid = (v: number, span: number) => {
+    const step = 2 ** Math.ceil(Math.log2(span / 4));
+    return Number.isInteger(v / step) && step >= span / 4 && step < span / 2;
+  };
+  it('holds the view and a quarter of it more on each side, its edges on a grid of a power of two degrees', () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    for (let i = 0; i < 2000; i++) {
+      const lonSpan = 10 ** (-3 + rnd() * 5.3);
+      const latSpan = Math.min(170, lonSpan * (0.3 + rnd()));
+      const west = -540 + rnd() * 1000;
+      const south = -85 + rnd() * (170 - latSpan);
+      const view: MapBounds = { west, south, east: west + lonSpan, north: south + latSpan };
+      const a = areaAround(view);
+      expect(holds(a, view)).toBe(true);
+      expect(a.south).toBeGreaterThanOrEqual(-90);
+      expect(a.north).toBeLessThanOrEqual(90);
+      expect(a.south === -90 || a.south <= view.south - latSpan / 4).toBe(true);
+      expect(a.north === 90 || a.north >= view.north + latSpan / 4).toBe(true);
+      expect(a.south === -90 || onGrid(a.south, latSpan)).toBe(true);
+      if (a.east - a.west < 360) {
+        expect(a.west).toBeLessThanOrEqual(view.west - lonSpan / 4);
+        expect(a.east).toBeGreaterThanOrEqual(view.east + lonSpan / 4);
+        expect(onGrid(a.west, lonSpan) && onGrid(a.east, lonSpan)).toBe(true);
+        // Not much more than asked for: at most a step more on each side.
+        expect(a.east - a.west).toBeLessThanOrEqual(lonSpan * 2.5);
+      } else expect([a.west, a.east]).toEqual([-180, 180]);
+      // As the API reads it: four numbers, the same ones.
+      const param = bboxParam(a);
+      expect(param.split(',').every((p) => NUMBER.test(p))).toBe(true);
+      expect(param.split(',').map(Number)).toEqual([a.west, a.south, a.east, a.north].map((n) => n + 0));
+    }
+  });
+  it('a small move asks for the same area, a larger one for another', () => {
+    const view = { west: 121.5, south: 25.0, east: 121.6, north: 25.06 };
+    const a = areaAround(view);
+    const moved = (d: number) => areaAround({ ...view, west: view.west + d, east: view.east + d });
+    expect([-0.005, 0.005].filter((d) => bboxParam(moved(d)) === bboxParam(a)).length).toBeGreaterThan(0);
+    expect(holds(a, { ...view, west: view.west + 0.2, east: view.east + 0.2 })).toBe(false);
+    expect(bboxParam(moved(0.2))).not.toBe(bboxParam(a));
+  });
+  it('a view of all the world (or more) asks for every longitude; one across the antimeridian as it is', () => {
+    expect(areaAround({ west: -300, south: -80, east: 300, north: 80 })).toEqual({ west: -180, south: -90, east: 180, north: 90 });
+    const across = areaAround({ west: 170, south: -10, east: 190, north: 10 });
+    expect(across.west).toBeLessThan(170);
+    expect(across.east).toBeGreaterThan(190);
+    expect(holds({ west: -180, south: -90, east: 180, north: 90 }, { west: 400, south: 0, east: 420, north: 1 })).toBe(true);
+    expect(across).toEqual({ west: 160, south: -16, east: 200, north: 16 });
+    expect(holds(across, { west: 150, south: -10, east: 165, north: 10 })).toBe(false);
+    expect(holds(across, { west: 165, south: -10, east: 195, north: 10 })).toBe(true);
   });
 });
 

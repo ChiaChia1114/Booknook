@@ -1,5 +1,6 @@
 import { invisibleCodePoints } from '@athena-sky/shared';
 import { storedIso } from '../lib/util';
+import { storedAuthBox } from '../airspace/auth-box';
 
 /**
  * Migration 12's characters that show nothing (kept as released): white space, control and format characters (zero
@@ -34,10 +35,27 @@ const INVISIBLE_ALL = sqlChars(invisibleCodePoints());
  * A migration: SQL – or, where what earlier releases stored must be read as they wrote it, a
  * function given the database (in the migration's transaction).
  */
+/**
+ * The R*Tree entry (`public_reservations`, migration 28) of an approved public reservation – `t` its
+ * row (`a`, or a trigger's NEW): its rowid; the box of its volume (none known: everywhere); the hours
+ * of its window since 1970 (a time that cannot be read: the whole of time) – rounded outward by the
+ * R*Tree, which keeps 32-bit floats – and, as they are, its start and end; the points of its volume
+ * and the characters of its JSON, as the volume has them (what the map writes of it).
+ */
+export const PUBLIC_RESERVATION_ENTRY = (t: string): string => {
+  const hours = (c: string, none: number) => `COALESCE((julianday(${t}.${c}) - 2440587.5) * 24, ${none})`;
+  const lo = (min: string, max: string, a: number, b: number) => `MIN(COALESCE(${t}.${min}, ${a}), COALESCE(${t}.${max}, ${b}))`;
+  const hi = (min: string, max: string, a: number, b: number) => `MAX(COALESCE(${t}.${min}, ${a}), COALESCE(${t}.${max}, ${b}))`;
+  return `${t}.rowid, ${lo('min_lon', 'max_lon', -180, 180)}, ${hi('min_lon', 'max_lon', -180, 180)}, ${lo('min_lat', 'max_lat', -90, 90)}, ${hi('min_lat', 'max_lat', -90, 90)},
+    MIN(${hours('start_at', -1e8)}, ${hours('end_at', 1e8)}), MAX(${hours('start_at', -1e8)}, ${hours('end_at', 1e8)}), ${t}.start_at, ${t}.end_at,
+    MAX(1, CASE WHEN json_valid(${t}.geometry) THEN COALESCE(json_array_length(${t}.geometry, '$.line'), 1) ELSE 1 END), length(${t}.geometry)`;
+};
+
 export type Migration = string | ((db: MigrationDb) => void);
 export interface MigrationDb {
   all<T = Record<string, unknown>>(sql: string, ...params: (string | number | null)[]): T[];
   run(sql: string, ...params: (string | number | null)[]): { changes: number };
+  exec(sql: string): void;
 }
 
 export const MIGRATIONS: Migration[] = [
@@ -796,5 +814,56 @@ UPDATE notification_reads SET read_until = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
       const note = unread.length ? `${z.notes ? `${z.notes}\n` : ''}[Upgrade: ${unread.join(' and ')} is no time that exists – the zone is in force without it]` : z.notes;
       db.run('UPDATE airspace_zones SET active_from = ?, active_to = ?, notes = ? WHERE id = ?', from, to, note, z.id);
     }
+  },
+  // 28: the public safety map finds the approved public reservations of a window – and of an area –
+  // in an R*Tree (`public_reservations`: an entry per reservation, the box of its volume and the
+  // hours of its window, kept by triggers): what it reads and writes is bounded by what it shows
+  // (see airspace/public-map.ts), however many there are. The boxes are kept with the authorisations
+  // (`min_lat` … `max_lon`, none: anywhere); a count of the changes to what the map shows
+  // (`change_counters`) tells when an answer it keeps is out of date.
+  (db) => {
+    db.exec(`
+ALTER TABLE authorizations ADD COLUMN min_lat REAL;
+ALTER TABLE authorizations ADD COLUMN max_lat REAL;
+ALTER TABLE authorizations ADD COLUMN min_lon REAL;
+ALTER TABLE authorizations ADD COLUMN max_lon REAL;
+`);
+    // Those that are or can still be approved (requested or in effect, and every approved one).
+    for (let after = 0; ; ) {
+      const rows = db.all<{ rid: number; geometry: string }>("SELECT rowid AS rid, geometry FROM authorizations WHERE rowid > ? AND status IN ('pending', 'approved') ORDER BY rowid LIMIT 1000", after);
+      for (const r of rows) {
+        const box = storedAuthBox(r.geometry);
+        if (box) db.run('UPDATE authorizations SET min_lat = ?, max_lat = ?, min_lon = ?, max_lon = ? WHERE rowid = ?', box.minLat, box.maxLat, box.minLon, box.maxLon, r.rid);
+      }
+      if (rows.length < 1000) break;
+      after = rows[rows.length - 1]!.rid;
+    }
+    db.exec(`
+CREATE VIRTUAL TABLE public_reservations USING rtree(id, min_lon, max_lon, min_lat, max_lat, min_h, max_h, +start_at, +end_at, +points, +chars);
+CREATE TABLE change_counters (name TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
+INSERT INTO change_counters (name, n) VALUES ('public_reservations', 0);
+INSERT INTO public_reservations (id, min_lon, max_lon, min_lat, max_lat, min_h, max_h, start_at, end_at, points, chars)
+  SELECT ${PUBLIC_RESERVATION_ENTRY('a')} FROM authorizations a WHERE a.status = 'approved' AND a.is_public = 1;
+CREATE TRIGGER authorizations_public_added AFTER INSERT ON authorizations WHEN NEW.status = 'approved' AND NEW.is_public = 1 BEGIN
+  DELETE FROM public_reservations WHERE id = NEW.rowid;
+  INSERT INTO public_reservations (id, min_lon, max_lon, min_lat, max_lat, min_h, max_h, start_at, end_at, points, chars) SELECT ${PUBLIC_RESERVATION_ENTRY('NEW')};
+  UPDATE change_counters SET n = n + 1 WHERE name = 'public_reservations';
+END;
+CREATE TRIGGER authorizations_public_changed
+  AFTER UPDATE OF status, is_public, org_id, reference, geometry, max_alt_m, start_at, end_at, min_lat, max_lat, min_lon, max_lon ON authorizations
+  WHEN (OLD.status = 'approved' AND OLD.is_public = 1) OR (NEW.status = 'approved' AND NEW.is_public = 1) BEGIN
+  DELETE FROM public_reservations WHERE id = OLD.rowid;
+  INSERT INTO public_reservations (id, min_lon, max_lon, min_lat, max_lat, min_h, max_h, start_at, end_at, points, chars)
+    SELECT ${PUBLIC_RESERVATION_ENTRY('NEW')} WHERE NEW.status = 'approved' AND NEW.is_public = 1;
+  UPDATE change_counters SET n = n + 1 WHERE name = 'public_reservations';
+END;
+CREATE TRIGGER authorizations_public_removed AFTER DELETE ON authorizations WHEN OLD.status = 'approved' AND OLD.is_public = 1 BEGIN
+  DELETE FROM public_reservations WHERE id = OLD.rowid;
+  UPDATE change_counters SET n = n + 1 WHERE name = 'public_reservations';
+END;
+CREATE TRIGGER organisations_public_name AFTER UPDATE OF name ON organisations BEGIN
+  UPDATE change_counters SET n = n + 1 WHERE name = 'public_reservations';
+END;
+`);
   },
 ];

@@ -345,11 +345,16 @@ describe('authorisations and the public safety map', () => {
     expect(all.json()[0].geometry.line).toHaveLength(2000);
     const some = (await theirs('GET', `${at}/airspace/authorizations?limit=120&offset=100`)).json().map((x: { reference: string }) => x.reference);
     expect(some).toEqual(refs.slice(100, 220));
-    // The safety map: every public one in the window, the earliest start first.
-    const map = (await s.app.inject({ method: 'GET', url: '/api/v2/public/safety-map' })).json();
-    const mine = map.reservations.filter((r: { operator: string }) => r.operator === 'Lena Lists' || r.operator?.includes('Lena'));
-    expect(mine).toHaveLength(250);
-    expect(mine.slice(0, 2).map((r: { reference: string }) => r.reference)).toEqual(['R-249', 'R-248']);
+    // The safety map of their area: as many as an answer shows (25 of these corridors of 2000 points
+    // make its 50 000), the earliest start first – saying there are more (see safety-map.test.ts).
+    const box = [away.lon - 0.5, away.lat - 0.5, away.lon + 0.5, away.lat + 0.5].join(',');
+    const map = (await s.app.inject({ method: 'GET', url: `/api/v2/public/safety-map?bbox=${box}` })).json();
+    expect(map.truncated).toBe(true);
+    expect(map.reservations).toHaveLength(25);
+    expect(map.reservations.every((r: { operator: string }) => r.operator.includes('Lena'))).toBe(true);
+    const shownStarts = map.reservations.map((r: { startAt: string }) => r.startAt);
+    expect(shownStarts).toEqual([...shownStarts].sort());
+    expect(map.reservations[0].geometry.line).toHaveLength(2000);
     expect(typeof map.from).toBe('string');
   });
 

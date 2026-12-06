@@ -536,6 +536,20 @@ export interface PublicReservationDto {
   endAt: string;
 }
 
+/**
+ * The public drone safety map: the approved public reservations in effect at some time of
+ * [from, to] – whose volume's box overlaps `bbox` (west, south, east, north; null: everywhere) –
+ * the earliest start first. At most so many are written at once: `truncated` when there are more
+ * (a smaller area or a shorter window shows them all).
+ */
+export interface PublicSafetyMapDto {
+  from: string;
+  to: string;
+  bbox: [number, number, number, number] | null;
+  truncated: boolean;
+  reservations: PublicReservationDto[];
+}
+
 export interface AirspaceCheckDto {
   conflicts: ConflictDto[];
   verdict: 'clear' | 'review' | 'blocked';

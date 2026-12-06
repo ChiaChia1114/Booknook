@@ -6,6 +6,7 @@ import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { ESRI_IMAGERY_URL, SERVER_IMAGERY_URL, clientConfig } from '../lib/client-config';
+import type { MapBounds } from '../lib/map-area';
 import { useAuth } from '../state/auth';
 
 /**
@@ -106,7 +107,8 @@ export interface MapViewProps {
   zoom?: number;
   className?: string;
   onClick?(lat: number, lon: number): void;
-  onMove?(center: { lat: number; lon: number }, zoom: number): void;
+  /** After the map moved (or was fitted, or resized): its centre, zoom and the edges of its view. */
+  onMove?(center: { lat: number; lon: number }, zoom: number, bounds: MapBounds): void;
   cursor?: string;
   testId?: string;
   /** Density heatmap cells (cell size in degrees); colour on a log scale of the count. */
@@ -186,7 +188,8 @@ export function MapView(props: MapViewProps) {
     m.on('click', (e: L.LeafletMouseEvent) => onClick.current?.(e.latlng.lat, e.latlng.lng));
     m.on('moveend', () => {
       const c = m.getCenter();
-      onMove.current?.({ lat: c.lat, lon: c.lng }, m.getZoom());
+      const b = m.getBounds();
+      onMove.current?.({ lat: c.lat, lon: c.lng }, m.getZoom(), { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() });
     });
     map.current = m;
     const ro = new ResizeObserver(() => {

@@ -26,8 +26,17 @@ export interface TestServer {
 /** The indexes migration 26 creates – dropped to make a database as it was before it. */
 const MIGRATION_26_INDEXES = [...(MIGRATIONS[25] as string).matchAll(/CREATE INDEX (\w+)/g)].map((m) => m[1]!);
 
-/** Makes the database as it was before migration 26: without its indexes, its trigger and its column. */
+/** Makes the database as it was before migration 28: without the R*Tree of public reservations, its triggers and the boxes. */
+export function undoMigration28(db: Db): void {
+  for (const trigger of ['authorizations_public_added', 'authorizations_public_changed', 'authorizations_public_removed', 'organisations_public_name']) db.run(`DROP TRIGGER ${trigger}`);
+  db.run('DROP TABLE public_reservations');
+  db.run('DROP TABLE change_counters');
+  for (const column of ['min_lat', 'max_lat', 'min_lon', 'max_lon']) db.run(`ALTER TABLE authorizations DROP COLUMN ${column}`);
+}
+
+/** Makes the database as it was before migration 26 (and those after it): without its indexes, its trigger and its column. */
 export function undoMigration26(db: Db): void {
+  undoMigration28(db);
   for (const index of MIGRATION_26_INDEXES) db.run(`DROP INDEX ${index}`);
   db.run('DROP TRIGGER drones_authorizations_kept');
   db.run('ALTER TABLE authorizations DROP COLUMN drone_deleted');

@@ -23,6 +23,7 @@ import type { AppContext } from '../context';
 import type { DemoWorkerData, DemoWorkerMessage } from './demo-worker';
 import { hashPassword, randomToken, sha256Hex } from '../lib/crypto';
 import { nowIso, uuid } from '../lib/util';
+import { authBox } from '../airspace/auth-box';
 import { createOrganisation } from '../orgs/org-service';
 import { insertLogSteps } from '../flights/flight-service';
 import { runAtOnce } from '../lib/slice';
@@ -342,12 +343,14 @@ export async function seedDemo(ctx: Pick<AppContext, 'db' | 'config' | 'webhooks
   }
   const tomorrow = new Date(Date.now() + day);
   tomorrow.setUTCHours(1, 0, 0, 0);
+  const towerVolume = { kind: 'cylinder' as const, center: tower, radiusM: 200 };
+  const towerBox = authBox(towerVolume);
   db.run(
-    `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, drone_id, mission_id, requested_by, conflicts, decision_reason, decided_at, is_public, created_at, approved_at)
-     VALUES (?, ?, 'ATH-DEMO0001', ?, 120, ?, ?, 'approved', ?, ?, ?, '[]', 'Automatically approved – no conflicts', ?, 1, ?, ?)`,
+    `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, drone_id, mission_id, requested_by, conflicts, decision_reason, decided_at, is_public, created_at, approved_at, min_lat, max_lat, min_lon, max_lon)
+     VALUES (?, ?, 'ATH-DEMO0001', ?, 120, ?, ?, 'approved', ?, ?, ?, '[]', 'Automatically approved – no conflicts', ?, 1, ?, ?, ?, ?, ?, ?)`,
     uuid(),
     orgId,
-    JSON.stringify({ kind: 'cylinder', center: tower, radiusM: 200 }),
+    JSON.stringify(towerVolume),
     tomorrow.toISOString(),
     new Date(tomorrow.getTime() + 2 * 3_600_000).toISOString(),
     drones[0]!.id,
@@ -356,6 +359,10 @@ export async function seedDemo(ctx: Pick<AppContext, 'db' | 'config' | 'webhooks
     nowIso(),
     nowIso(),
     nowIso(),
+    towerBox.minLat,
+    towerBox.maxLat,
+    towerBox.minLon,
+    towerBox.maxLon,
   );
   // Maintenance plans: the default schedule plus demo tasks that are due soon / overdue, and a log.
   const DAY_MS = 86_400_000;

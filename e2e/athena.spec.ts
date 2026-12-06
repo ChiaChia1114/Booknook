@@ -1007,6 +1007,72 @@ test.describe('Athena-sky end-to-end', () => {
     }
   });
 
+  test('F8f the public safety map with more reservations than one answer shows: those around the view, asked for as the map moves', async ({ page, consoleErrors }) => {
+    void consoleErrors;
+    const asked: URLSearchParams[] = [];
+    const at = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
+    const reservation = (reference: string, lat: number, lon: number) => ({ reference, operator: 'Many Ops', geometry: { kind: 'cylinder', center: { lat, lon }, radiusM: 100 }, maxAltM: 120, startAt: at(1), endAt: at(2) });
+    // The API answers for all the map with as many as it shows at once (`truncated`); for an area of
+    // it: one reservation in its middle – and more than that in an area wider than 0.2°.
+    let worldTruncated = true;
+    await page.route(/\/api\/v2\/public\/safety-map/, (route) => {
+      const q = new URL(route.request().url()).searchParams;
+      asked.push(q);
+      const box = q.get('bbox')?.split(',').map(Number);
+      const answer = box
+        ? { from: at(0), to: q.get('to'), bbox: box, truncated: box[2]! - box[0]! > 0.2, reservations: [reservation(`ATH-AREA-${asked.length}`, (box[1]! + box[3]!) / 2, (box[0]! + box[2]!) / 2)] }
+        : { from: at(0), to: q.get('to'), bbox: null, truncated: worldTruncated, reservations: [reservation('ATH-WORLD-A', 25.07, 121.53), reservation('ATH-WORLD-B', 25.08, 121.55)] };
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(answer) });
+    });
+    const areas = () => asked.filter((q) => q.has('bbox')).map((q) => q.get('bbox')!.split(',').map(Number));
+    await page.goto('/safety-map');
+    // First the answer for all the map – said to be short of some – fitted …
+    await expect(page.getByTestId('safety-map-truncated')).toHaveText('Showing 2 – more reservations than can be shown at once: zoom in or choose a shorter window.');
+    await expect(page.getByText('ATH-WORLD-A')).toBeVisible();
+    // … then, once the map rests, those around its view: an area holding both.
+    await expect(page.getByText('ATH-AREA-2')).toBeVisible();
+    await expect(page.getByTestId('safety-map-area')).toHaveText("Those around the map's view – move the map to see others.");
+    await expect(page.getByTestId('safety-map-truncated')).toHaveCount(0);
+    expect(asked.length).toBe(2);
+    const [w, s, e, n] = areas()[0]!;
+    expect(w! < 121.53 && e! > 121.55 && s! < 25.07 && n! > 25.08).toBe(true);
+    // Zoomed in, or moved a little, the view stays in that area (all of whose reservations are shown): nothing more asked for.
+    await page.getByRole('button', { name: 'Zoom in' }).click();
+    await page.getByTestId('safety-map').focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(1500);
+    expect(asked.length).toBe(2);
+    // Zoomed out: the area around the new view – wider, with more than one answer shows: said so.
+    for (let i = 0; i < 4; i++) await page.getByRole('button', { name: 'Zoom out' }).click();
+    await expect(page.getByTestId('safety-map-truncated')).toHaveText('Showing 1 – more reservations than can be shown at once: zoom in or choose a shorter window.');
+    expect(areas().length).toBe(2);
+    expect(areas()[1]![2]! - areas()[1]![0]!).toBeGreaterThan(0.2);
+    // Zoomed in again: that area showed only some – the smaller one around the view is asked for.
+    for (let i = 0; i < 3; i++) await page.getByRole('button', { name: 'Zoom in' }).click();
+    await expect(page.getByTestId('safety-map-area')).toBeVisible();
+    expect(areas().length).toBe(3);
+    expect(areas()[2]![2]! - areas()[2]![0]!).toBeLessThan(0.2);
+    // Another window: its answer for all the map first, then the area around the view it is fitted to.
+    await page.getByLabel('Window').selectOption('1');
+    await expect(page.getByTestId('safety-map-area')).toBeVisible();
+    const last = asked.slice(-2);
+    expect(last[0]!.has('bbox')).toBe(false);
+    expect(last[1]!.has('bbox')).toBe(true);
+    expect(last[1]!.get('to')).toBe(last[0]!.get('to'));
+    expect(Date.parse(last[0]!.get('to')!) - Date.now()).toBeLessThan(86_400_000);
+    // A window whose answer shows them all: nothing more asked for as the map moves.
+    worldTruncated = false;
+    const before = asked.length;
+    await page.getByLabel('Window').selectOption('30');
+    await expect(page.getByText('Reserved airspace (2)')).toBeVisible();
+    for (let i = 0; i < 2; i++) await page.getByRole('button', { name: 'Zoom out' }).click();
+    await page.waitForTimeout(1500);
+    expect(asked.slice(before).map((q) => q.has('bbox'))).toEqual([false]);
+    await expect(page.getByTestId('safety-map-area')).toHaveCount(0);
+    await expect(page.getByTestId('safety-map-truncated')).toHaveCount(0);
+    await page.unroute(/\/api\/v2\/public\/safety-map/);
+  });
+
   // Without the check for browser errors: the failures answered below are logged by the browser.
   test('F8e the Airspace page says what could not be loaded – never "no data" – and keeps the requests shown when more fail to load', async ({ page }) => {
     await login(page);

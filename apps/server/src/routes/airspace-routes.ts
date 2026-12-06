@@ -11,12 +11,13 @@ import { badRequest, conflict, forbidden, notFound, refuseWhileDeleted } from '.
 import { nowIso, parseDate, uuid } from '../lib/util';
 import { authShape, parseAuthGeometry, parseZoneGeometry, verdictOf, zonePoints } from '../airspace/geometry';
 import { checkOrgVolumeAsync } from '../airspace/mission-check';
-import { inEffectRow, inEffectSteps, type InEffectKey } from '../airspace/in-effect';
-import { AUTH_SELECT, authorizationDto, publicReservationDto, zoneDto } from '../airspace/airspace-service';
+import { AUTH_SELECT, authorizationDto, zoneDto } from '../airspace/airspace-service';
+import { authBox } from '../airspace/auth-box';
+import { MAP_MAX_POINTS, MAP_MAX_RESERVATIONS, PublicMap, parseMapArea } from '../airspace/public-map';
 import { zoneDefaults } from '../airspace/geojson';
 import { runSliced } from '../lib/slice';
 import { decisions, ownerOfWork } from '../lib/turns';
-import { indexPages, rowsInParts } from '../lib/json-parts';
+import { indexPages, partsBody, rowsInParts } from '../lib/json-parts';
 import type { GeoJsonFeedProvider } from '../airspace/providers';
 import { chargeTiles } from '../geo/tile-store';
 import { can } from '@athena-sky/shared';
@@ -65,6 +66,11 @@ const DecisionBody = Type.Object({
   reason: Type.Optional(Type.String({ maxLength: 1000 })),
 });
 
+const SafetyMapQuery = Type.Object({
+  from: Type.Optional(Type.String({ maxLength: 64, description: 'Start of the window (ISO 8601 date and time with its time zone; default: the start of this minute)' })),
+  to: Type.Optional(Type.String({ maxLength: 64, description: 'End of the window (default: 7 days after its start; 31 days at most)' })),
+  bbox: Type.Optional(Type.String({ maxLength: 200, description: 'Only those whose volume is in this area – west,south,east,north in degrees (a west beyond its east: across the antimeridian); default: everywhere' })),
+});
 const tag = { tags: ['airspace'] };
 
 function window(startAt: string, endAt: string): { start: Date; end: Date } {
@@ -405,6 +411,7 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
           throw conflict(`An organisation can have at most ${MAX_ORG_OPEN_AUTHORIZATIONS} authorisations requested or in effect (this one has ${open.n}) – cancel some first, or wait until some end`);
         }
         const points = authPoints(geometry);
+        const box = authBox(geometry);
         if (open.points + points > MAX_ORG_AUTHORIZATION_POINTS) {
           throw conflict(
             `The volumes of an organisation's authorisations requested or in effect can have at most ${MAX_ORG_AUTHORIZATION_POINTS} points in all (this one's have ${open.points}, ${points} more were asked for) – cancel some first, or wait until some end`,
@@ -428,8 +435,9 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
           const toAuthority = authority !== null && status === 'pending';
           db.run(
             `INSERT INTO authorizations (id, org_id, reference, geometry, max_alt_m, start_at, end_at, status, drone_id, mission_id, requested_by,
-                                         conflicts, decision_reason, decided_at, is_public, created_at, approved_at, authority, authority_id, authority_state, points)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                         conflicts, decision_reason, decided_at, is_public, created_at, approved_at, authority, authority_id, authority_state, points,
+                                         min_lat, max_lat, min_lon, max_lon)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             id,
             a.orgId,
             ref,
@@ -451,6 +459,10 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
             toAuthority ? authorityId : null,
             toAuthority ? 'submitting' : null,
             points,
+            box.minLat,
+            box.maxLat,
+            box.minLon,
+            box.maxLon,
           );
           const row = db.get<any>(`${AUTH_SELECT} WHERE a.id = ?`, id);
           return authorizationDto(row, ctx.authority.decides(row));
@@ -583,34 +595,29 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
 
   // --- Public drone safety map (no authentication) --------------------------------------------
 
-  app.get<{ Querystring: { from?: string; to?: string } }>(
+  const publicMap = new PublicMap(db);
+  app.get<{ Querystring: Static<typeof SafetyMapQuery> }>(
     '/api/v2/public/safety-map',
-    { schema: { tags: ['public'], summary: 'Approved, public airspace reservations (drone safety map)' }, config: { rateLimit: { max: 120, timeWindow: '1 minute' } } },
+    {
+      schema: {
+        tags: ['public'],
+        summary: `Approved, public airspace reservations (drone safety map) – of an area when asked: at most ${MAP_MAX_RESERVATIONS} of ${MAP_MAX_POINTS} points in all (more: truncated)`,
+        querystring: SafetyMapQuery,
+      },
+      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    },
     async (req, reply) => {
-      const from = req.query.from ? parseDate(req.query.from, 'from') : new Date();
-      const to = req.query.to ? parseDate(req.query.to, 'to') : new Date(Date.now() + 7 * 86_400_000);
+      // By default from the start of this minute (an answer asked for again within it is the one
+      // kept) for 7 days.
+      const from = req.query.from ? parseDate(req.query.from, 'from') : new Date(Math.floor(Date.now() / 60_000) * 60_000);
+      const to = req.query.to ? parseDate(req.query.to, 'to') : new Date(from.getTime() + 7 * 86_400_000);
+      if (from.getTime() > to.getTime()) throw badRequest('from must be before to');
       if (to.getTime() - from.getTime() > 31 * 86_400_000) throw badRequest('Window cannot exceed 31 days');
-      const window = { from: from.toISOString(), to: to.toISOString() };
-      // The public ones in effect then – found by their end (the ended ones never read: see
-      // airspace/in-effect.ts) – read and written a page at a time (see json-parts.ts): many
-      // reservations with long corridors never hold the server.
-      const q = { status: 'approved', where: ' AND a.is_public = 1' };
-      const keys = await runSliced(inEffectSteps(db, { ...q, from: window.from, to: window.to }));
-      const body = rowsInParts<InEffectKey & { i: number }>(
-        ownerOfWork(),
-        (after) => {
-          const i = after ? after.i + 1 : 0;
-          return keys.slice(i, i + AUTH_PAGE).map((k, j) => ({ ...k, i: i + j }));
-        },
-        (key) => {
-          // As it still is: public and approved (another's rowid never shown in its place).
-          const r = inEffectRow<any>(db, key, q, 'a.reference, a.geometry, a.max_alt_m, a.start_at, a.end_at, a.is_public, o.name AS org_name', ' JOIN organisations o ON o.id = a.org_id');
-          return r ? JSON.stringify(publicReservationDto(r)) : null;
-        },
-        AUTH_PAGE,
-        { before: `${JSON.stringify(window).slice(0, -1)},"reservations":[`, after: ']}' },
-      );
-      return reply.type('application/json; charset=utf-8').send(body);
+      const area = parseMapArea(req.query.bbox);
+      // Found in the R*Tree of them, at most so many (see airspace/public-map.ts): what an answer
+      // costs is bounded by what it shows, however many there are.
+      const parts = await publicMap.answer(from.toISOString(), to.toISOString(), area);
+      return reply.type('application/json; charset=utf-8').send(partsBody(parts));
     },
   );
 
