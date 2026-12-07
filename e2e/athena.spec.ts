@@ -840,15 +840,25 @@ test.describe('Athena-sky end-to-end', () => {
     await page.unroute(/\/airspace\/authorizations$/);
 
     // An edit made while Save is under way is not taken for saved: Save stays offered, Resume waits.
+    // The save is held until the edit is in – however busy the planner's page is (its 3D view can
+    // take the main thread for half a second at a time), the answer comes after the edit.
     const missionPut = /\/api\/v2\/organisations\/[^/]+\/missions\/[^/?]+$/;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let sent!: (name: string) => void;
+    const sentName = new Promise<string>((r) => (sent = r));
     await page.route(missionPut, async (route) => {
       if (route.request().method() !== 'PUT') return route.continue();
-      await new Promise((r) => setTimeout(r, 2000));
+      sent(route.request().postDataJSON().name);
+      await held;
       await route.continue();
     });
     await page.getByLabel('Mission name').fill('E2E corridor v2');
     await page.getByRole('button', { name: 'Save', exact: true }).click();
+    expect(await sentName).toBe('E2E corridor v2');
     await page.getByLabel('Mission name').fill('E2E corridor v3');
+    await expect(page.getByLabel('Mission name')).toHaveValue('E2E corridor v3');
+    release();
     await expect(page.getByText('Mission "E2E corridor v2" saved – but not the changes made meanwhile: save again')).toBeVisible({ timeout: 10_000 });
     await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Resume' })).toBeDisabled();

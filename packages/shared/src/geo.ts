@@ -2,9 +2,12 @@
  * Geodesy and planar geometry helpers.
  *
  * Long-range values (distance, bearing, destination) use spherical formulas.
- * Shape-vs-shape checks (airspace conflicts, geofences, corridors) use a local
- * equirectangular projection, which is accurate to well under 1 % for the
- * < 50 km extents typical of drone operations.
+ * Shape-vs-shape checks (airspace conflicts, geofences, corridors) take the
+ * edges of shapes as straight in latitude and longitude and decide what touches
+ * or contains what in a local equirectangular projection (which keeps straight
+ * lines straight); the distance between two shapes is the sphere's, between the
+ * nearest points – the projection only finds which pairs of edges can be the
+ * nearest (`LocalProjection.spread`). Not within 1° of a pole.
  */
 
 export interface LatLon {
@@ -60,11 +63,65 @@ export function isValidLatLon(p: Partial<LatLon> | null | undefined): p is LatLo
 
 /** Great-circle distance in metres. */
 export function haversineDistance(a: LatLon, b: LatLon): number {
-  const dLat = toRad(b.lat - a.lat);
-  const dLon = toRad(b.lon - a.lon);
-  const s =
-    Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return greatCircleM(a.lat, a.lon, b.lat, b.lon);
+}
+
+/** Great-circle distance in metres between two positions (degrees; only the difference of their longitudes counts). */
+function greatCircleM(aLat: number, aLon: number, bLat: number, bLon: number): number {
+  const sLat = Math.sin(((bLat - aLat) * D2R) / 2);
+  const sLon = Math.sin(((bLon - aLon) * D2R) / 2);
+  const s = sLat * sLat + Math.cos(aLat * D2R) * Math.cos(bLat * D2R) * sLon * sLon;
   return 2 * EARTH_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(s)));
+}
+
+/**
+ * The distance in metres on the sphere from a point to a segment straight in latitude and
+ * longitude – as the edges of shapes are drawn and checked – their longitudes as given: the
+ * segment from `aLon` to `bLon`, the point's within 180° of them (unwrapped, as a projection gives
+ * them). The segment's nearest point is found in a projection around the point – its scale there –
+ * and then on the sphere: at most two steps of Newton's method on the cosine of the angle from the
+ * point, each kept only if it comes nearer. The distance is the great circle's to it – within a
+ * millimetre at any distance up to 500 km at latitudes up to 85° (see the tests); not within 1° of
+ * a pole, nor across one.
+ */
+export function pointSegmentM(pLat: number, pLon: number, aLat: number, aLon: number, bLat: number, bLon: number): number {
+  const dLat = bLat - aLat;
+  const dLon = bLon - aLon;
+  const cp = Math.cos(pLat * D2R);
+  const ex = dLon * cp;
+  const len2 = ex * ex + dLat * dLat;
+  if (len2 === 0) return greatCircleM(pLat, pLon, aLat, aLon);
+  // In the projection around the point.
+  let t = clamp(-((aLon - pLon) * cp * ex + (aLat - pLat) * dLat) / len2, 0, 1);
+  // On the sphere: where the cosine of the angle from the point (g) is largest.
+  const sp = Math.sin(pLat * D2R);
+  const A = dLat * D2R;
+  const B = dLon * D2R;
+  let tBefore = t;
+  let gBefore = -Infinity;
+  for (let step = 0; ; step++) {
+    const u = (aLat + t * dLat) * D2R;
+    const v = (aLon + t * dLon - pLon) * D2R;
+    const su = Math.sin(u);
+    const cu = Math.cos(u);
+    const sv = Math.sin(v);
+    const cv = Math.cos(v);
+    const g = sp * su + cp * cu * cv;
+    if (g < gBefore) {
+      t = tBefore;
+      break;
+    }
+    if (step === 2) break;
+    const g1 = A * sp * cu - A * cp * su * cv - B * cp * cu * sv;
+    const g2 = -A * A * g + 2 * A * B * cp * su * sv - B * B * cp * cu * cv;
+    if (!(g2 < 0)) break;
+    const next = clamp(t - g1 / g2, 0, 1);
+    if (next === t) break;
+    tBefore = t;
+    gBefore = g;
+    t = next;
+  }
+  return greatCircleM(pLat, pLon, aLat + t * dLat, aLon + t * dLon);
 }
 
 /** Initial bearing from a to b in degrees [0, 360), clockwise from true north. */
@@ -210,6 +267,53 @@ export class LocalProjection {
   toLatLon(x: number, y: number): LatLon {
     return { lat: this.ref.lat + y / this.ky, lon: normalizeLon(this.ref.lon + x / this.kx) };
   }
+
+  /**
+   * The distance on the sphere (`pointSegmentM`) from a projected point to a projected segment –
+   * their longitudes as the projection has them (from the reference's, unwrapped).
+   */
+  pointSegmentM(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+    const { lat } = this.ref;
+    return pointSegmentM(lat + py / this.ky, px / this.kx, lat + ay / this.ky, ax / this.kx, lat + by / this.ky, bx / this.kx);
+  }
+
+  /**
+   * The distance on the sphere between two projected segments that do not cross: the nearest of
+   * each one's ends to the other.
+   */
+  segmentsM(p1: XY, p2: XY, q1: XY, q2: XY): number {
+    return Math.min(
+      this.pointSegmentM(p1.x, p1.y, q1.x, q1.y, q2.x, q2.y),
+      this.pointSegmentM(p2.x, p2.y, q1.x, q1.y, q2.x, q2.y),
+      this.pointSegmentM(q1.x, q1.y, p1.x, p1.y, p2.x, p2.y),
+      this.pointSegmentM(q2.x, q2.y, p1.x, p1.y, p2.x, p2.y),
+    );
+  }
+
+  /**
+   * The most this projection makes the distance between two points at latitudes from `minLat` to
+   * `maxLat` longer or shorter than on the sphere, as a factor (at least 1): its scale east–west is
+   * that of the reference's latitude everywhere. The great circle between two such points, up to
+   * `reachM` long, can bulge towards the pole beyond their latitudes – by less than the square of
+   * its angle times the tangent of the latitude over 2 (up to 0.2 rad: in fact under a quarter),
+   * and never by more than half its angle – which is included. Infinity where that comes within
+   * 0.1° of a pole.
+   */
+  spread(minLat: number, maxLat: number, reachM: number): number {
+    const far = Math.max(Math.abs(minLat), Math.abs(maxLat));
+    const near = minLat <= 0 && maxLat >= 0 ? 0 : Math.min(Math.abs(minLat), Math.abs(maxLat));
+    const angle = Math.max(0, reachM) / EARTH_RADIUS_M;
+    const bulge = Math.min(angle / 2, angle <= 0.2 ? (angle * angle * Math.tan(Math.min(far, 89.9) * D2R)) / 2 : Infinity);
+    const top = far + bulge / D2R;
+    if (!(top < 89.9)) return Infinity;
+    const c0 = Math.cos(this.ref.lat * D2R);
+    return Math.max(c0 / Math.cos(top * D2R), Math.cos(near * D2R) / c0, 1) * (1 + 1e-9);
+  }
+}
+
+/** `m` metres times a projection's `spread` – none for none (also with a spread of Infinity). */
+export function spreadOf(spread: number, m: number): number {
+  return m > 0 ? spread * m : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -285,20 +389,16 @@ export function pointInPolygon(p: LatLon, polygon: LatLon[]): boolean {
   return pointInPolygonXY(proj.toXY(p), polygon.map((v) => proj.toXY(v)));
 }
 
+/** The distance on the sphere from a point to a segment (`pointSegmentM`), the segment's ends the short way round from the point. */
 export function distancePointToSegmentM(p: LatLon, a: LatLon, b: LatLon): number {
-  const proj = new LocalProjection(p);
-  return distPointSegmentXY(proj.toXY(p), proj.toXY(a), proj.toXY(b));
+  return pointSegmentM(p.lat, 0, a.lat, normalizeLon(a.lon - p.lon), b.lat, normalizeLon(b.lon - p.lon));
 }
 
 export function distancePointToPolylineM(p: LatLon, line: LatLon[]): number {
   if (line.length === 0) return Infinity;
   if (line.length === 1) return haversineDistance(p, line[0]!);
-  const proj = new LocalProjection(p);
-  const pp = proj.toXY(p);
   let best = Infinity;
-  for (let i = 1; i < line.length; i++) {
-    best = Math.min(best, distPointSegmentXY(pp, proj.toXY(line[i - 1]!), proj.toXY(line[i]!)));
-  }
+  for (let i = 1; i < line.length; i++) best = Math.min(best, distancePointToSegmentM(p, line[i - 1]!, line[i]!));
   return best;
 }
 
@@ -373,9 +473,26 @@ function isValidShape(s: Shape): boolean {
   return s.polygon.length >= 3 && s.polygon.every(isValidLatLon);
 }
 
+/** The latitudes of a shape's points, lowest and highest. */
+function latRange(s: Shape): [number, number] {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const p of s.kind === 'point' ? [s.point] : s.kind === 'line' ? s.line : s.polygon) {
+    if (p.lat < lo) lo = p.lat;
+    if (p.lat > hi) hi = p.lat;
+  }
+  return [lo, hi];
+}
+
 /**
  * Minimum horizontal distance between two shapes in metres after subtracting
  * their buffer radii. Zero or negative means the shapes overlap.
+ *
+ * Whether they touch, cross or one holds the other is decided in a projection around `a`'s
+ * first point (straight lines stay straight in it, as the edges are); otherwise the distance is
+ * the sphere's between the nearest pair of edges – each pair the projection can have made farther
+ * than it is (`spread`) measured on the sphere (`pointSegmentM`) – the same whichever way round
+ * either shape is drawn.
  */
 export function shapeDistanceM(a: Shape, b: Shape): number {
   if (!isValidShape(a) || !isValidShape(b)) return Infinity;
@@ -394,13 +511,40 @@ export function shapeDistanceM(a: Shape, b: Shape): number {
   if (core > 0) {
     const sa = shapeSegments(a, proj);
     const sb = shapeSegments(b, proj);
-    for (const [p1, p2] of sa) {
-      for (const [q1, q2] of sb) {
-        const d = distSegmentSegmentXY(p1, p2, q1, q2);
-        if (d < core) core = d;
-        if (core === 0) break;
+    // The nearest pair in the projection.
+    let planar = Infinity;
+    let nearest: [number, number] = [0, 0];
+    for (let i = 0; i < sa.length && planar > 0; i++) {
+      for (let j = 0; j < sb.length; j++) {
+        const d = distSegmentSegmentXY(sa[i]![0], sa[i]![1], sb[j]![0], sb[j]![1]);
+        if (d < planar) {
+          planar = d;
+          nearest = [i, j];
+          if (d === 0) break;
+        }
       }
-      if (core === 0) break;
+    }
+    if (planar === 0) core = 0;
+    else {
+      // On the sphere: that pair, then every pair the projection can have made farther than the
+      // nearest so far (the nearest pair is at most `f · planar` apart on the sphere).
+      const [aLo, aHi] = latRange(a);
+      const [bLo, bHi] = latRange(b);
+      const lo = Math.min(aLo, bLo);
+      const hi = Math.max(aHi, bHi);
+      const spread = proj.spread(lo, hi, proj.spread(lo, hi, 0) * planar);
+      const [i0, j0] = nearest;
+      core = proj.segmentsM(sa[i0]![0], sa[i0]![1], sb[j0]![0], sb[j0]![1]);
+      for (let i = 0; i < sa.length; i++) {
+        for (let j = 0; j < sb.length; j++) {
+          if (i === i0 && j === j0) continue;
+          const [p1, p2] = sa[i]!;
+          const [q1, q2] = sb[j]!;
+          if (!(distSegmentSegmentXY(p1, p2, q1, q2) <= spreadOf(spread, core))) continue;
+          const d = proj.segmentsM(p1, p2, q1, q2);
+          if (d < core) core = d;
+        }
+      }
     }
   }
   return core - ra - rb;
@@ -409,7 +553,10 @@ export function shapeDistanceM(a: Shape, b: Shape): number {
 /**
  * `shapeDistanceM` of points (radius 0) from one shape, prepared once for testing many points:
  * the shape is projected a single time, and a point more than `beyondM` from the shape returns
- * `Infinity` (or another value above `beyondM`) after a bounding-box test.
+ * `Infinity` (or another value above `beyondM`) after a bounding-box test – the box grown by what
+ * the projection can make a distance longer than on the sphere (`spread`). The distance is the
+ * sphere's, to the nearest edge (`pointSegmentM`): the nearest in the projection, and every other
+ * the projection can have made farther than it is.
  *
  * Shapes with many edges (large polygons, long corridors) are indexed in bands across their
  * longer side: a point is tested against the edges of its band only – all edges a ray along the
@@ -432,27 +579,66 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
     maxX = Math.max(maxX, v.x);
     maxY = Math.max(maxY, v.y);
   }
-  const pad = r + Math.max(0, beyondM) + 1;
+  // The points that matter are within `reach` of the shape on the sphere – of its latitudes too (a
+  // degree of latitude is over 110 km): the projection makes their distances from it at most
+  // `spread` times longer, so those farther than `pad` in it are farther than `beyondM`.
+  const reach = r + Math.max(0, beyondM) + 1;
+  const [latLo, latHi] = latRange(shape);
+  const dLat = reach / 110_000;
+  const spread = Number.isFinite(reach) ? proj.spread(latLo - dLat, latHi + dLat, reach) : Infinity;
+  const pad = spreadOf(spread, reach);
+  /**
+   * The spread for a point: the one above – or, with no `beyondM`, the point's own (its nearest
+   * edge in the projection, `planar` from it, is at most `f · planar` from it on the sphere).
+   */
+  const spreadFor = (lat: number, planar: number): number => {
+    if (Number.isFinite(spread) || Number.isFinite(reach)) return spread;
+    const lo = Math.min(latLo, lat);
+    const hi = Math.max(latHi, lat);
+    return proj.spread(lo, hi, proj.spread(lo, hi, 0) * planar);
+  };
+  /** Each edge's distance from the point in the projection (kept for the one in hand: nothing is allocated per call). */
+  const planarOf = new Float64Array(segs.length);
+  /** On the sphere: the nearest edge in the projection, then every other the projection can have made farther than the nearest so far. */
+  const onSphere = (px: number, py: number, edges: Iterable<number>, nearest: number, f: number): number => {
+    const [a0, b0] = segs[nearest]!;
+    let core = proj.pointSegmentM(px, py, a0.x, a0.y, b0.x, b0.y);
+    for (const k of edges) {
+      if (k === nearest || !(planarOf[k]! <= spreadOf(f, core))) continue;
+      const [a, b] = segs[k]!;
+      const d = proj.pointSegmentM(px, py, a.x, a.y, b.x, b.y);
+      if (d < core) core = d;
+    }
+    return core;
+  };
   const index = Number.isFinite(pad) && segs.length > 24 ? bandIndex(segs, { minX, minY, maxX, maxY }, pad) : null;
   if (!index) {
     // Called for every point of long flights: nothing is allocated per call.
     const { ref, kx, ky } = proj;
+    const all = segs.map((_, k) => k);
     return (p) => {
       const qx = normalizeLon(p.lon - ref.lon) * kx;
       const qy = (p.lat - ref.lat) * ky;
       if (qx < minX - pad || qx > maxX + pad || qy < minY - pad || qy > maxY + pad) return Infinity;
       if (ring && pointInPolygonXY({ x: qx, y: qy }, ring)) return -r;
-      let core = Infinity;
-      for (const [a, b] of segs) {
+      let best = Infinity;
+      let nearest = 0;
+      for (let k = 0; k < segs.length; k++) {
+        const [a, b] = segs[k]!;
         // As distPointSegmentXY.
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const len2 = dx * dx + dy * dy;
         const t = len2 === 0 ? 0 : clamp(((qx - a.x) * dx + (qy - a.y) * dy) / len2, 0, 1);
         const d = Math.hypot(qx - (a.x + t * dx), qy - (a.y + t * dy));
-        if (d < core) core = d;
+        planarOf[k] = d;
+        if (d < best) {
+          best = d;
+          nearest = k;
+        }
       }
-      return core - r;
+      if (!(best <= pad)) return Infinity;
+      return onSphere(qx, qy, all, nearest, spreadFor(p.lat, best)) - r;
     };
   }
   // In the index's frame (x and y swapped when the shape is wider than tall: bands then run
@@ -469,9 +655,13 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
     const qx = swap ? py : px;
     const qy = swap ? px : py;
     const list = at(qy);
-    let core = Infinity;
+    let best = Infinity;
+    let nearest = -1;
     for (const k of list) {
-      if (lo[k]! - qx > pad || qx - hi[k]! > pad) continue;
+      if (lo[k]! - qx > pad || qx - hi[k]! > pad) {
+        planarOf[k] = Infinity;
+        continue;
+      }
       const [a, b] = edges[k]!;
       // As distPointSegmentXY.
       const dx = b.x - a.x;
@@ -479,11 +669,15 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
       const len2 = dx * dx + dy * dy;
       const t = len2 === 0 ? 0 : clamp(((qx - a.x) * dx + (qy - a.y) * dy) / len2, 0, 1);
       const d = Math.hypot(qx - (a.x + t * dx), qy - (a.y + t * dy));
-      if (d < core) core = d;
+      planarOf[k] = d;
+      if (d < best) {
+        best = d;
+        nearest = k;
+      }
     }
     if (ring) {
       // As pointInPolygonXY: on the boundary counts as inside, then the crossing number.
-      if (core < 1e-6) return -r;
+      if (best < 1e-6) return -r;
       let inside = false;
       for (const k of list) {
         const [b, a] = edges[k]!;
@@ -491,7 +685,8 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
       }
       if (inside) return -r;
     }
-    return core - r;
+    if (nearest < 0 || !(best <= pad)) return Infinity;
+    return onSphere(px, py, list, nearest, spread) - r;
   };
 }
 
@@ -554,54 +749,65 @@ export function circlePolygon(center: LatLon, radiusM: number, segments = 48): L
 
 /**
  * Buffers a polyline into a polygon outline (miter joins, round caps).
- * Intended for display of corridors and hazard buffers.
+ * Intended for display of corridors and hazard buffers. Each point of the outline is offset from
+ * its point of the line in metres at that point's latitude – the outline is as far from the line
+ * as checked (`pointSegmentM`) all along it, also where the line runs far north or south.
  */
 export function bufferPolyline(line: LatLon[], radiusM: number, capSegments = 8): LatLon[] {
   if (line.length === 0) return [];
   if (line.length === 1) return circlePolygon(line[0]!, radiusM, capSegments * 4);
-  const proj = new LocalProjection(line[0]!);
-  const pts = line.map((p) => proj.toXY(p));
+  const pts = unwrapLons(line);
+  const ky = D2R * EARTH_RADIUS_M;
+  // Each segment's direction in metres at its middle latitude.
   const normals: XY[] = [];
   for (let i = 1; i < pts.length; i++) {
-    const dx = pts[i]!.x - pts[i - 1]!.x;
-    const dy = pts[i]!.y - pts[i - 1]!.y;
+    const a = pts[i - 1]!;
+    const b = pts[i]!;
+    const dx = (b.lon - a.lon) * ky * Math.cos(((a.lat + b.lat) / 2) * D2R);
+    const dy = (b.lat - a.lat) * ky;
     const len = Math.hypot(dx, dy) || 1;
     normals.push({ x: -dy / len, y: dx / len });
   }
-  const offset = (side: 1 | -1): XY[] => {
-    const res: XY[] = [];
-    for (let i = 0; i < pts.length; i++) {
-      let nx: number;
-      let ny: number;
-      if (i === 0) ({ x: nx, y: ny } = normals[0]!);
-      else if (i === pts.length - 1) ({ x: nx, y: ny } = normals[normals.length - 1]!);
-      else {
-        const n1 = normals[i - 1]!;
-        const n2 = normals[i]!;
-        const mx = n1.x + n2.x;
-        const my = n1.y + n2.y;
-        const ml = Math.hypot(mx, my) || 1;
-        const cos = (n1.x * n2.x + n1.y * n2.y + 1) / 2; // cos^2 of half angle
-        const scale = Math.min(2, 1 / Math.sqrt(Math.max(cos, 0.25)));
-        nx = (mx / ml) * scale;
-        ny = (my / ml) * scale;
-      }
-      res.push({ x: pts[i]!.x + side * nx * radiusM, y: pts[i]!.y + side * ny * radiusM });
-    }
-    return res;
+  /** A point `x` metres east and `y` north of the line's point `i`. */
+  const at = (i: number, x: number, y: number): LatLon => {
+    const p = pts[i]!;
+    return { lat: p.lat + y / ky, lon: normalizeLon(p.lon + x / (ky * Math.max(1e-9, Math.cos(p.lat * D2R)))) };
   };
-  const left = offset(1);
-  const right = offset(-1).reverse();
-  const cap = (center: XY, from: XY): XY[] => {
-    const a0 = Math.atan2(from.y - center.y, from.x - center.x);
-    const res: XY[] = [];
+  /** The offset (metres east and north) of each point of the line to one side. */
+  const offsets: XY[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    let nx: number;
+    let ny: number;
+    if (i === 0) ({ x: nx, y: ny } = normals[0]!);
+    else if (i === pts.length - 1) ({ x: nx, y: ny } = normals[normals.length - 1]!);
+    else {
+      const n1 = normals[i - 1]!;
+      const n2 = normals[i]!;
+      const mx = n1.x + n2.x;
+      const my = n1.y + n2.y;
+      const ml = Math.hypot(mx, my) || 1;
+      const cos = (n1.x * n2.x + n1.y * n2.y + 1) / 2; // cos^2 of half angle
+      const scale = Math.min(2, 1 / Math.sqrt(Math.max(cos, 0.25)));
+      nx = (mx / ml) * scale;
+      ny = (my / ml) * scale;
+    }
+    offsets.push({ x: nx * radiusM, y: ny * radiusM });
+  }
+  const left = offsets.map((o, i) => at(i, o.x, o.y));
+  const right = offsets.map((o, i) => at(i, -o.x, -o.y)).reverse();
+  /** Round a point of the line, from the angle of an offset `from`, half a turn clockwise. */
+  const cap = (i: number, from: XY): LatLon[] => {
+    const a0 = Math.atan2(from.y, from.x);
+    const res: LatLon[] = [];
     for (let k = 1; k < capSegments; k++) {
       const a = a0 - (Math.PI * k) / capSegments;
-      res.push({ x: center.x + Math.cos(a) * radiusM, y: center.y + Math.sin(a) * radiusM });
+      res.push(at(i, Math.cos(a) * radiusM, Math.sin(a) * radiusM));
     }
     return res;
   };
-  const endCap = cap(pts[pts.length - 1]!, left[left.length - 1]!);
-  const startCap = cap(pts[0]!, right[right.length - 1]!);
-  return [...left, ...endCap, ...right, ...startCap].map((p) => proj.toLatLon(p.x, p.y));
+  const last = pts.length - 1;
+  const endCap = cap(last, offsets[last]!);
+  const first = offsets[0]!;
+  const startCap = cap(0, { x: -first.x, y: -first.y });
+  return [...left, ...endCap, ...right, ...startCap];
 }

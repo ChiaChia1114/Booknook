@@ -31,8 +31,8 @@ const PART_CHARS = 65_536;
 
 /**
  * An area of the map: the latitudes from `south` to `north`, and the longitudes of one range – two
- * across the antimeridian – or every one (`lons` null). `bbox`: as it is answered (west, south,
- * east, north – west from -180 to 180, east up to 360 past it).
+ * across the antimeridian – or every one (`lons` null). `bbox`: as it was asked for (west, south,
+ * east, north – the numbers as written), and so answered.
  */
 export interface MapArea {
   bbox: [number, number, number, number];
@@ -43,10 +43,20 @@ export interface MapArea {
 
 const NUMBER = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*$/i;
 
+/** Longitudes farther round the world than this (some 2,800 turns) are not a map's: refused. */
+export const MAP_MAX_LON = 1_000_000;
+
+/** A longitude from -180 (included) to 180, whole turns taken off – exactly (`%` is). */
+function wrapLon(lon: number): number {
+  const r = lon % 360;
+  return r >= 180 ? r - 360 : r < -180 ? r + 360 : r;
+}
+
 /**
  * The area of `bbox` – west,south,east,north in degrees (as GeoJSON writes a box) – or none (every
- * reservation). Longitudes may lie beyond ±180 (a map panned around the world); a west beyond its
- * east is a box across the antimeridian; one spanning 360° or more is every longitude.
+ * reservation). Longitudes may lie beyond ±180 (a map panned around the world – up to
+ * `MAP_MAX_LON`); a west beyond its east is a box across the antimeridian; one spanning 360° or
+ * more is every longitude.
  */
 export function parseMapArea(v: string | undefined): MapArea | null {
   if (v === undefined || v === '') return null;
@@ -54,13 +64,13 @@ export function parseMapArea(v: string | undefined): MapArea | null {
   if (nums.length !== 4 || !nums.every(Number.isFinite)) throw badRequest('bbox must be west,south,east,north – four numbers (degrees)');
   const [west, south, east, north] = nums as [number, number, number, number];
   if (!(south >= -90 && north <= 90 && south <= north)) throw badRequest('bbox: south and north must be latitudes from -90 to 90, south not north of north');
+  if (!(Math.abs(west) <= MAP_MAX_LON && Math.abs(east) <= MAP_MAX_LON)) throw badRequest(`bbox: west and east must be longitudes within ±${MAP_MAX_LON} degrees`);
+  const bbox: MapArea['bbox'] = [west, south, east, north];
   const span = east >= west ? east - west : east - west + 360;
-  if (span >= 360) return { bbox: [-180, south, 180, north], south, north, lons: null };
-  // Whole turns taken off (none for a west from -180 to 180: the numbers as written, no rounding).
-  const turns = Math.floor((west + 180) / 360);
-  const w = west - 360 * turns;
-  const e = east - 360 * turns + (east < west ? 360 : 0);
-  return { bbox: [w, south, e, north], south, north, lons: e <= 180 ? [[w, e]] : [[w, 180], [-180, e - 360]] };
+  if (span >= 360) return { bbox, south, north, lons: null };
+  const w = wrapLon(west);
+  const e = wrapLon(east) + (wrapLon(east) < w ? 360 : 0);
+  return { bbox, south, north, lons: e <= 180 ? [[w, e]] : [[w, 180], [-180, e - 360]] };
 }
 
 interface Found {

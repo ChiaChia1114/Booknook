@@ -105,21 +105,28 @@ describe('distances from a prepared volume', () => {
       return { kind: 'polygon', polygon: Array.from({ length: n }, (_, i) => destinationPoint(centre, (i * 360) / n + rnd() * (300 / n), size * (0.1 + rnd() * 0.5))), ...(rnd() < 0.3 ? { radiusM: rnd() * 30 } : {}) };
     };
     let within = 0;
-    for (let t = 0; t < 3000; t++) {
-      const size = [50, 500, 5000][t % 3]!;
-      const a = shape(Math.floor(rnd() * 3), HOME, size);
-      const b = shape(Math.floor(rnd() * 3), near(HOME, size), size);
-      const exact = shapeDistanceM(a, b);
-      const volume = new PreparedVolume(a);
-      for (const limit of [0, 50, 300, Infinity]) {
-        const got = runAtOnce(volume.distanceSteps(b, limit));
-        if (exact <= limit) {
-          within++;
-          expect(got).toBe(exact);
-        } else expect(got).toBeGreaterThan(limit);
+    // Here, far north (where a projection's scale east–west changes fastest) and far south across 180°.
+    for (const [centre, n, sizes] of [
+      [HOME, 3000, [50, 500, 5000]],
+      [{ lat: 80.5, lon: 20 }, 900, [500, 5000, 50_000]],
+      [{ lat: -83, lon: 179.9 }, 900, [500, 5000, 50_000]],
+    ] as [LatLon, number, number[]][]) {
+      for (let t = 0; t < n; t++) {
+        const size = sizes[t % 3]!;
+        const a = shape(Math.floor(rnd() * 3), centre, size);
+        const b = shape(Math.floor(rnd() * 3), near(centre, size), size);
+        const exact = shapeDistanceM(a, b);
+        const volume = new PreparedVolume(a);
+        for (const limit of [0, 50, 300, 3000, Infinity]) {
+          const got = runAtOnce(volume.distanceSteps(b, limit));
+          if (exact <= limit) {
+            within++;
+            expect(got, `${JSON.stringify(centre)} ${t} ${limit}`).toBe(exact);
+          } else expect(got).toBeGreaterThan(limit);
+        }
       }
     }
-    expect(within).toBeGreaterThan(5000);
+    expect(within).toBeGreaterThan(9000);
   });
 });
 
@@ -151,7 +158,7 @@ describe("an organisation's most zones", () => {
     expect(corridor.json().conflicts).toHaveLength(2000);
     expect(auth.statusCode).toBe(201);
     expect(auth.json().status).toBe('pending');
-    // Measured about 0.3–0.6 s each, the longest stretch about 6–11 ms (before: a minute or two in one go).
+    // Measured about 0.3–0.8 s each, the longest stretch about 6–11 ms (before: a minute or two in one go).
     expect(ms).toBeLessThan(15_000);
     expect(checked.longestMs).toBeLessThan(60);
     // In steps of little work each (about a thousand pairs of segments, or points): many steps, none long.

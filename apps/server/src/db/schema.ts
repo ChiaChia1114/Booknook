@@ -945,4 +945,40 @@ DELETE FROM sessions WHERE rowid IN (
       after = rows[rows.length - 1]!.rid;
     }
   },
+  // 32: earlier releases boxed a volume by its points' longitudes as they are – a corridor from
+  // 179.8° to -179.8° got -179.8° to 179.8°, the rest of the world and not where it is – and gave
+  // every longitude only to one whose margin went past ±180°: migration 31 worked out again only
+  // those. A box from the points as they are is half the world wide or wider exactly where two of
+  // them are more than 180° apart (the short way between them across the antimeridian, as the
+  // checks take it): the boxes that wide of the authorisations requested or approved are worked
+  // out again (one that is so as it is stays so).
+  (db) => {
+    for (let after = 0; ; ) {
+      const rows = db.all<{ rid: number; geometry: string; min_lat: number; max_lat: number; min_lon: number; max_lon: number }>(
+        "SELECT rowid AS rid, geometry, min_lat, max_lat, min_lon, max_lon FROM authorizations WHERE rowid > ? AND status IN ('pending', 'approved') AND max_lon - min_lon >= 180 ORDER BY rowid LIMIT 1000",
+        after,
+      );
+      for (const r of rows) {
+        const box = storedAuthBox(r.geometry);
+        if (box && (box.minLat !== r.min_lat || box.maxLat !== r.max_lat || box.minLon !== r.min_lon || box.maxLon !== r.max_lon)) {
+          db.run('UPDATE authorizations SET min_lat = ?, max_lat = ?, min_lon = ?, max_lon = ? WHERE rowid = ?', box.minLat, box.maxLat, box.minLon, box.maxLon, r.rid);
+        }
+      }
+      if (rows.length < 1000) break;
+      after = rows[rows.length - 1]!.rid;
+    }
+  },
+  // 33: an organisation's (or a drone's) operations listed in the order of their time and id, each
+  // page found in the index itself from where the one before ended – after the time and the rowid
+  // of the last one read, which SQLite finds in an index by the time alone, the operations planned
+  // at the same time as it were read again for each page. The drone's holds the organisation too
+  // (nothing else is read for the order).
+  (db) => {
+    db.exec(`
+DROP INDEX schedules_org;
+CREATE INDEX schedules_org ON schedules(org_id, planned_at, id);
+DROP INDEX schedules_drone;
+CREATE INDEX schedules_drone ON schedules(drone_id, planned_at, id, org_id);
+`);
+  },
 ];

@@ -60,6 +60,23 @@ function store(t: TestServer, orgId: string, a: { ref: string; geometry: AuthGeo
   );
 }
 
+/**
+ * The box the releases before migration 31 kept with a volume (a710ea5 airspace/auth-box.ts): its
+ * points' longitudes as they are, every longitude only where the margin went past ±180°.
+ */
+function earlierBox(g: AuthGeometry): { minLat: number; maxLat: number; minLon: number; maxLon: number } {
+  const points = g.kind === 'cylinder' ? [g.center] : g.line;
+  const r = g.kind === 'cylinder' ? g.radiusM : g.widthM / 2;
+  const dLat = r / 110_000;
+  const minLat = Math.max(-90, Math.min(...points.map((p) => p.lat)) - dLat);
+  const maxLat = Math.min(90, Math.max(...points.map((p) => p.lat)) + dLat);
+  const cos = Math.cos((Math.max(Math.abs(minLat), Math.abs(maxLat)) * Math.PI) / 180);
+  const dLon = cos > 0.01 ? r / (111_000 * cos) : Infinity;
+  const minLon = Math.min(...points.map((p) => p.lon)) - dLon;
+  const maxLon = Math.max(...points.map((p) => p.lon)) + dLon;
+  return minLon >= -180 && maxLon <= 180 ? { minLat, maxLat, minLon, maxLon } : { minLat, maxLat, minLon: -180, maxLon: 180 };
+}
+
 describe('the box of a volume', () => {
   it('is never smaller than the volume – near the poles and across the antimeridian too', () => {
     // Its longitudes – its east past 180° for one across the antimeridian – a whole turn either way too.
@@ -241,13 +258,11 @@ describe('the public safety map', () => {
         }
       }
       expect(compared).toBeGreaterThan(30);
-      // As answered: the area, its west from -180 to 180.
-      expect((await ask(t, q(T, T, [190, 1, 200, 2]))).json().bbox).toEqual([-170, 1, -160, 2]);
-      expect((await ask(t, q(T, T, [170, 1, -170, 2]))).json().bbox).toEqual([170, 1, 190, 2]);
-      expect((await ask(t, q(T, T, [0, 1, 400, 2]))).json().bbox).toEqual([-180, 1, 180, 2]);
-      // As written – no rounding noise (-179.9, not -179.89999999999998).
-      expect((await ask(t, q(T, T, [-179.9, -16.6, -179.7, -16.4]))).json().bbox).toEqual([-179.9, -16.6, -179.7, -16.4]);
-      expect((await ask(t, q(T, T, [179.9, 0.1, -179.9, 0.3]))).json().bbox).toEqual([179.9, 0.1, 180.1, 0.3]);
+      // The area as it was asked for – the numbers as written, wherever round the world (no
+      // rounding noise: 179.1, not 179.10000000000002).
+      for (const bbox of [[190, 1, 200, 2], [170, 1, -170, 2], [0, 1, 400, 2], [-179.9, -16.6, -179.7, -16.4], [179.9, 0.1, -179.9, 0.3], [539.1, -17.5, 541.2, -16], [180, 0, 180, 1], [-1_000_000, 0, 1_000_000, 1]]) {
+        expect((await ask(t, q(T, T, bbox))).json().bbox).toEqual(bbox);
+      }
       expect((await ask(t, q(T, T))).json().bbox).toBeNull();
     } finally {
       await t.close();
@@ -293,7 +308,7 @@ describe('the public safety map', () => {
     const before = await ask(s, q(now + 3_600_000, now));
     expect(before.statusCode).toBe(400);
     expect(before.json().message).toBe('from must be before to');
-    for (const bbox of ['a,b,c,d', '1,2,3', '1,2,3,4,5', '0,91,1,92', '0,10,1,5', '1e999,0,1,1', '0,-91,1,0', '0x10,0,1,1', ',,,']) {
+    for (const bbox of ['a,b,c,d', '1,2,3', '1,2,3,4,5', '0,91,1,92', '0,10,1,5', '1e999,0,1,1', '0,-91,1,0', '0x10,0,1,1', ',,,', '1e20,0,1e20,1', '1e308,0,1e308,1', '0,0,1000000.5,1', '-1000001,0,0,1']) {
       const res = await ask(s, `?bbox=${encodeURIComponent(bbox)}`);
       expect(res.statusCode, bbox).toBe(400);
       expect(res.json().message, bbox).toMatch(/^bbox/);
@@ -415,41 +430,82 @@ describe('the public safety map', () => {
     expect(await shown('-180,-16.4,180,-16')).toBe(false);
   });
 
-  it('finds the reservations across the antimeridian stored by an earlier release (every longitude) by their boxes there (migration 31)', async () => {
+  it('finds the reservations across the antimeridian stored by earlier releases by their boxes there (migrations 31 and 32)', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'athena-map-'));
     try {
       const first = await startServer({ dataDir });
       const o = await signup(first.app, { name: 'Ola Older' });
       const now = Date.now();
       const across = { kind: 'corridor' as const, line: [{ lat: -16.5, lon: 179.8 }, { lat: -16.5, lon: -179.8 }], widthM: 200 };
-      store(first, o.orgId, { ref: 'WRAP-OK', geometry: across, start: now, end: now + 3_600_000 });
-      store(first, o.orgId, { ref: 'WRAP-PEND', geometry: across, start: now, end: now + 3_600_000, status: 'pending' });
-      store(first, o.orgId, { ref: 'WRAP-GONE', geometry: across, start: now, end: now + 3_600_000, status: 'cancelled' });
-      store(first, o.orgId, { ref: 'WRAP-POLE', geometry: { kind: 'cylinder', center: { lat: 89.99, lon: 179.9 }, radiusM: 5000 }, start: now, end: now + 3_600_000 });
-      store(first, o.orgId, { ref: 'WRAP-NEAR', geometry: { kind: 'cylinder', center: { lat: -16.5, lon: 10 }, radiusM: 500 }, start: now, end: now + 3_600_000 });
-      // As an earlier release kept them: every longitude for those across it.
-      first.ctx.db.run("UPDATE authorizations SET min_lon = -180, max_lon = 180 WHERE reference LIKE 'WRAP-%' AND reference <> 'WRAP-NEAR'");
+      const volumes: [string, AuthGeometry, string?][] = [
+        ['WRAP-OK', across],
+        ['WRAP-PEND', across, 'pending'],
+        ['WRAP-GONE', across, 'cancelled'],
+        ['WRAP-EDGE', { kind: 'corridor', line: [{ lat: -16.5, lon: -179.99 }, { lat: -16.6, lon: 179.99 }], widthM: 100 }],
+        ['WRAP-ZIG', { kind: 'corridor', line: [{ lat: -16.4, lon: 179.9 }, { lat: -16.5, lon: -179.9 }, { lat: -16.6, lon: 179.95 }], widthM: 100 }],
+        ['WRAP-180', { kind: 'cylinder', center: { lat: -16.5, lon: 180 }, radiusM: 500 }],
+        ['WRAP-POLE', { kind: 'cylinder', center: { lat: 89.99, lon: 179.9 }, radiusM: 5000 }],
+        ['WRAP-NEAR', { kind: 'cylinder', center: { lat: -16.5, lon: 10 }, radiusM: 500 }],
+      ];
+      for (const [ref, geometry, status] of volumes) store(first, o.orgId, { ref, geometry, start: now, end: now + 3_600_000, status });
+      // As the releases before migration 31 kept them: their points' longitudes as they are.
+      const asEarlier = (t: TestServer, which: (ref: string) => boolean) => {
+        for (const [ref, geometry] of volumes.filter(([r]) => which(r))) {
+          const b = earlierBox(geometry);
+          t.ctx.db.run('UPDATE authorizations SET min_lat = ?, max_lat = ?, min_lon = ?, max_lon = ? WHERE reference = ?', b.minLat, b.maxLat, b.minLon, b.maxLon, ref);
+        }
+      };
+      asEarlier(first, () => true);
+      const lons = (t: TestServer, ref: string) => t.ctx.db.get<{ min_lon: number; max_lon: number }>('SELECT min_lon, max_lon FROM authorizations WHERE reference = ?', ref)!;
+      expect(lons(first, 'WRAP-OK').min_lon).toBeCloseTo(-179.8009, 4);
+      expect(lons(first, 'WRAP-OK').max_lon).toBeCloseTo(179.8009, 4);
+      expect(lons(first, 'WRAP-180')).toEqual({ min_lon: -180, max_lon: 180 });
       const refs = async (t: TestServer, bbox: string) => (await ask(t, `?bbox=${bbox}`)).json().reservations.map((r: { reference: string }) => r.reference).sort();
-      expect(await refs(first, '0,-17,20,-16')).toEqual(['WRAP-NEAR', 'WRAP-OK']);
+      // Sent for the rest of the world – not for the area where they are.
+      expect(await refs(first, '0,-17,20,-16')).toEqual(['WRAP-180', 'WRAP-EDGE', 'WRAP-NEAR', 'WRAP-OK', 'WRAP-ZIG']);
+      expect(await refs(first, '179.85,-17.5,-179.85,-14')).toEqual(['WRAP-180', 'WRAP-EDGE', 'WRAP-ZIG']);
+      const upgraded = async (t: TestServer) => {
+        expect(await refs(t, '0,-17,20,-16')).toEqual(['WRAP-NEAR']);
+        for (const bbox of ['-100,-17,-90,-16', '100,-17,110,-16', '179.5,-17,179.7,-16', '-179.7,-17,-179.5,-16']) expect(await refs(t, bbox), bbox).toEqual([]);
+        expect(await refs(t, '179,-17,-179,-16')).toEqual(['WRAP-180', 'WRAP-EDGE', 'WRAP-OK', 'WRAP-ZIG']);
+        expect(await refs(t, '179.85,-17.5,-179.85,-14')).toEqual(['WRAP-180', 'WRAP-EDGE', 'WRAP-OK', 'WRAP-ZIG']);
+        expect(await refs(t, '179.9,-17,180,-16')).toEqual(['WRAP-180', 'WRAP-EDGE', 'WRAP-OK', 'WRAP-ZIG']);
+        expect(await refs(t, '0,89,20,90')).toEqual(['WRAP-POLE']);
+        for (const ref of ['WRAP-OK', 'WRAP-PEND', 'WRAP-EDGE', 'WRAP-ZIG', 'WRAP-180']) {
+          expect(lons(t, ref).min_lon, ref).toBeGreaterThan(179);
+          expect(lons(t, ref).max_lon, ref).toBeGreaterThan(180);
+          expect(lons(t, ref).max_lon, ref).toBeLessThan(181);
+        }
+        // Those that can no longer be approved: as they were; the one reaching a pole: every longitude still.
+        expect(lons(t, 'WRAP-GONE').min_lon).toBeCloseTo(-179.8009, 4);
+        expect(lons(t, 'WRAP-POLE')).toEqual({ min_lon: -180, max_lon: 180 });
+      };
       first.ctx.db.run('UPDATE schema_version SET version = 30');
       await first.close();
+      // From a release before migration 31.
       const second = await startServer({ dataDir });
       try {
-        expect(await refs(second, '0,-17,20,-16')).toEqual(['WRAP-NEAR']);
-        expect(await refs(second, '179,-17,-179,-16')).toEqual(['WRAP-OK']);
-        expect(await refs(second, '0,89,20,90')).toEqual(['WRAP-POLE']);
-        const lons = (ref: string) => second.ctx.db.get<{ min_lon: number; max_lon: number }>('SELECT min_lon, max_lon FROM authorizations WHERE reference = ?', ref)!;
-        expect(lons('WRAP-PEND').max_lon).toBeGreaterThan(180);
-        expect(lons('WRAP-PEND').min_lon).toBeGreaterThan(179);
-        // Those that can no longer be approved: as they were; the one reaching a pole: every longitude still.
-        expect(lons('WRAP-GONE')).toEqual({ min_lon: -180, max_lon: 180 });
-        expect(lons('WRAP-POLE')).toEqual({ min_lon: -180, max_lon: 180 });
+        await upgraded(second);
         // Approved later: found by its box there.
         second.ctx.db.run("UPDATE authorizations SET status = 'approved' WHERE reference = 'WRAP-PEND'");
-        expect(await refs(second, '-180,-17,-179,-16')).toEqual(['WRAP-OK', 'WRAP-PEND']);
+        expect(await refs(second, '-180,-17,-179,-16')).toEqual(['WRAP-180', 'WRAP-EDGE', 'WRAP-OK', 'WRAP-PEND', 'WRAP-ZIG']);
         expect(await refs(second, '0,-17,20,-16')).toEqual(['WRAP-NEAR']);
+        second.ctx.db.run("UPDATE authorizations SET status = 'pending' WHERE reference = 'WRAP-PEND'");
+        // As the release with migration 31 left them: those given every longitude worked out again, not the others.
+        asEarlier(second, (ref) => ref !== 'WRAP-180' && ref !== 'WRAP-POLE');
+        second.ctx.db.run('UPDATE schema_version SET version = 31');
       } finally {
         await second.close();
+      }
+      // From the release with migration 31.
+      const third = await startServer({ dataDir });
+      try {
+        await upgraded(third);
+        third.ctx.db.run("UPDATE authorizations SET status = 'approved' WHERE reference = 'WRAP-PEND'");
+        expect(await refs(third, '-180,-17,-179,-16')).toEqual(['WRAP-180', 'WRAP-EDGE', 'WRAP-OK', 'WRAP-PEND', 'WRAP-ZIG']);
+        expect(await refs(third, '0,-17,20,-16')).toEqual(['WRAP-NEAR']);
+      } finally {
+        await third.close();
       }
     } finally {
       rmSync(dataDir, { recursive: true, force: true });

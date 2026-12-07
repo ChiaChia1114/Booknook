@@ -236,3 +236,38 @@ describe('airspace across the antimeridian', () => {
     expect(await codes({ lat: -30, lon: 0 })).toEqual([]);
   });
 });
+
+describe('airspace distances on the sphere', () => {
+  // Drawn on a map around where it starts, a corridor 50 km long gets the scale at its other end
+  // wrong by 4.5% at 80°: a circle 1 km off its far end measured 45 m farther than it is – and one
+  // 1 km off its near end 43 m nearer with the corridor drawn the other way. Checked on the sphere,
+  // it is the same check from either end.
+  it('checks a corridor the same from either end of it, far from the equator too', async () => {
+    const now = Date.now();
+    const window = { maxAltM: 40, startAt: new Date(now).toISOString(), endAt: new Date(now + 1_800_000).toISOString() };
+    const zone = async (body: Record<string, unknown>) => expect((await call('POST', `/api/v2/organisations/${owner.orgId}/airspace/zones`, { floorM: 0, ceilingM: 100, ...body })).statusCode).toBe(201);
+    for (const [lat, offset] of [[80, 1000], [60, 5000], [45, 5000], [-80, 1000]] as const) {
+      // The end nearer the pole, and 50 km from it toward the equator.
+      const far = { lat, lon: 10 };
+      const near = destinationPoint(far, lat > 0 ? 180 : 0, 50_000);
+      // A restricted area 20 m past the far end (30 m into the corridor, 20 m wide), an obstacle 30 m
+      // beside it (reported within 50 m), a restricted area 40 m short of the near end.
+      await zone({ name: `Into ${lat}`, type: 'restricted', geometry: { kind: 'circle', center: destinationPoint(far, 90, offset), radiusM: offset + 20 } });
+      await zone({ name: `Mast ${lat}`, type: 'hazard_obstacle', geometry: { kind: 'circle', center: destinationPoint(far, 270, offset), radiusM: offset - 40 } });
+      await zone({ name: `Short of ${lat}`, type: 'restricted', geometry: { kind: 'circle', center: destinationPoint(near, 90, offset), radiusM: offset - 50 } });
+      const expectFound = (c: { verdict: string; conflicts: { kind: string; name: string; message: string }[] }) => {
+        expect(c.verdict).toBe('blocked');
+        expect(c.conflicts.map((x) => `${x.kind}:${x.name}`)).toEqual([`zone:Into ${lat}`, `hazard:Mast ${lat}`]);
+        expect(c.conflicts[1]!.message).toMatch(/ within 30 m$/);
+      };
+      for (const [from, to] of [[near, far], [far, near]]) {
+        expectFound((await call('POST', `/api/v2/organisations/${owner.orgId}/airspace/check`, { geometry: { kind: 'corridor', line: [from, to], widthM: 20 }, ...window })).json());
+        // A mission flying it (10 m either side of its path).
+        const plan = { home: { ...from, alt: 0 }, items: [{ type: 'takeoff', alt: 40 }, { type: 'waypoint', ...to, alt: 40 }, { type: 'land' }], rallyPoints: [], geofence: null, defaultSpeed: 8, defaultAlt: 40 };
+        const mission = await call('POST', `/api/v2/organisations/${owner.orgId}/missions`, { name: `Hop ${lat}`, plan });
+        expect(mission.statusCode).toBe(201);
+        expectFound((await call('POST', `/api/v2/organisations/${owner.orgId}/missions/${mission.json().id}/airspace-check`, { bufferM: 10 })).json());
+      }
+    }
+  });
+});

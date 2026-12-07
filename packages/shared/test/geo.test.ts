@@ -13,6 +13,7 @@ import {
   lerpLon,
   normalBox,
   pointInPolygon,
+  pointSegmentM,
   pointShapeDistance,
   shapeDistanceM,
   shapeNearBox,
@@ -239,3 +240,171 @@ describe('across the antimeridian', () => {
     expect(pointShapeDistance(polygon)({ lat: -15, lon: 0 })).toBeGreaterThan(1_000_000);
   });
 });
+
+describe('distances on the sphere', () => {
+  let seed = 23;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+  const D2R = Math.PI / 180;
+  const R = 6_371_008.8;
+  const greatCircle = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) => {
+    const s = Math.sin(((b.lat - a.lat) * D2R) / 2) ** 2 + Math.cos(a.lat * D2R) * Math.cos(b.lat * D2R) * Math.sin(((b.lon - a.lon) * D2R) / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+  };
+  /** The nearest a point of the segment (straight in latitude and longitude) comes: every 1/4000th of it, then the best stretch narrowed down. */
+  const nearestOnSegment = (p: { lat: number; lon: number }, a: { lat: number; lon: number }, b: { lat: number; lon: number }) => {
+    const f = (t: number) => greatCircle(p, { lat: a.lat + t * (b.lat - a.lat), lon: a.lon + t * (b.lon - a.lon) });
+    let best = 0;
+    for (let i = 1; i <= 4000; i++) if (f(i / 4000) < f(best / 4000)) best = i;
+    let lo = Math.max(0, (best - 1) / 4000);
+    let hi = Math.min(1, (best + 1) / 4000);
+    const g = (Math.sqrt(5) - 1) / 2;
+    for (let k = 0; k < 80; k++) {
+      const m1 = hi - g * (hi - lo);
+      const m2 = lo + g * (hi - lo);
+      if (f(m1) < f(m2)) hi = m2;
+      else lo = m1;
+    }
+    return Math.min(f(best / 4000), f((lo + hi) / 2));
+  };
+
+  it('from a point to a segment: the nearest its points come – within a millimetre up to 500 km, at latitudes up to 85°', () => {
+    let n = 0;
+    for (let k = 0; k < 600; k++) {
+      const a = { lat: (rnd() * 2 - 1) * 85, lon: rnd() * 360 - 180 };
+      const b = destinationPoint(a, rnd() * 360, 50 + rnd() * 100_000);
+      const t = rnd();
+      const on = { lat: a.lat + t * (b.lat - a.lat), lon: a.lon + t * (normalizeLonOf(b.lon - a.lon)) };
+      const p = destinationPoint(on, rnd() * 360, [100, 1000, 20_000, 200_000, 500_000][k % 5]!);
+      if (Math.max(Math.abs(a.lat), Math.abs(b.lat), Math.abs(p.lat)) > 85) continue;
+      // Longitudes the short way round, as a projection gives them.
+      const bLon = a.lon + normalizeLonOf(b.lon - a.lon);
+      const pLon = a.lon + normalizeLonOf(p.lon - a.lon);
+      const truth = nearestOnSegment({ lat: p.lat, lon: pLon }, a, { lat: b.lat, lon: bLon });
+      expect(Math.abs(pointSegmentM(p.lat, pLon, a.lat, a.lon, b.lat, bLon) - truth), JSON.stringify({ a, b, p })).toBeLessThan(0.001);
+      n++;
+    }
+    expect(n).toBeGreaterThan(400);
+  });
+
+  it('between shapes: the same whichever way round each is drawn, and as the nearest of their points come – far north and south too', () => {
+    // A 20 m corridor 50 km due north from 80°N, a 1 020 m circle 1 000 m east of its north end:
+    // 30 m into each other, drawn either way (a projection around the corridor's first point made
+    // it 4.7 % wider east–west there).
+    const north = destinationPoint({ lat: 80, lon: 10 }, 0, 50_000);
+    const circle: Shape = { kind: 'point', point: destinationPoint(north, 90, 1000), radiusM: 1020 };
+    const up: Shape = { kind: 'line', line: [{ lat: 80, lon: 10 }, north], radiusM: 10 };
+    const down: Shape = { kind: 'line', line: [north, { lat: 80, lon: 10 }], radiusM: 10 };
+    for (const [a, b] of [[up, circle], [down, circle], [circle, up], [circle, down]] as [Shape, Shape][]) expect(shapeDistanceM(a, b)).toBeCloseTo(-30, 1);
+    expect(pointShapeDistance(up, 2000)(destinationPoint(north, 90, 1000))).toBeCloseTo(990, 1);
+    expect(pointShapeDistance(down, 2000)(destinationPoint(north, 90, 1000))).toBeCloseTo(990, 1);
+    // Random shapes from 45° to 85°, north and south, across 180° too: as their nearest pair of
+    // edges on the sphere (each pair measured), reversed or not.
+    const exact = (a: Shape, b: Shape) => {
+      const pts = (s: Shape) => (s.kind === 'point' ? [s.point] : s.kind === 'line' ? s.line : s.polygon);
+      const segs = (s: Shape): [LatLonT, LatLonT][] => {
+        const v = pts(s);
+        if (v.length === 1) return [[v[0]!, v[0]!]];
+        const out: [LatLonT, LatLonT][] = [];
+        for (let i = 1; i < v.length; i++) out.push([v[i - 1]!, v[i]!]);
+        if (s.kind === 'polygon') out.push([v[v.length - 1]!, v[0]!]);
+        return out;
+      };
+      const ref = pts(a)[0]!.lon;
+      const u = (q: LatLonT) => ({ lat: q.lat, lon: ref + normalizeLonOf(q.lon - ref) });
+      let best = Infinity;
+      for (const [p1, p2] of segs(a)) {
+        for (const [q1, q2] of segs(b)) {
+          for (const [p, [s1, s2]] of [[p1, [q1, q2]], [p2, [q1, q2]], [q1, [p1, p2]], [q2, [p1, p2]]] as [LatLonT, [LatLonT, LatLonT]][]) {
+            const P = u(p);
+            best = Math.min(best, pointSegmentM(P.lat, P.lon, u(s1).lat, u(s1).lon, u(s2).lat, u(s2).lon));
+          }
+        }
+      }
+      return best;
+    };
+    // Far from where a shape is drawn the projection is far off – drawn at 60°, a metre east–west at
+    // 80° is 2.88 in it: the pair nearest in it (1 000 m apart, at 60°) is not the nearest on the
+    // sphere (990 m apart at 80°, 2 851 m in it). Every pair it can have made that much too far is measured.
+    const across = (lat: number, m: number) => 10 + m / (111_194.93 * Math.cos((lat * Math.PI) / 180));
+    const meridian: Shape = { kind: 'line', line: [{ lat: 60, lon: 10 }, { lat: 80, lon: 10 }], radiusM: 0 };
+    const beside: Shape = { kind: 'line', line: [{ lat: 60, lon: across(60, 1000) }, { lat: 60.1, lon: across(60, 1000) }, { lat: 79.9, lon: across(80, 990) }, { lat: 80, lon: across(80, 990) }], radiusM: 0 };
+    expect(exact(meridian, beside)).toBeCloseTo(990, 0);
+    expect(shapeDistanceM(meridian, beside)).toBeCloseTo(exact(meridian, beside), 6);
+    expect(shapeDistanceM(beside, meridian)).toBeCloseTo(exact(meridian, beside), 6);
+    // So from a point: 1 000 m south of an edge of a shape drawn from 60° (as far in the projection),
+    // 990 m west of another (2 851 m in it).
+    const hook: Shape = {
+      kind: 'line',
+      line: [{ lat: 60, lon: 10 }, { lat: 60, lon: 9 }, { lat: 80.5, lon: 9 }, { lat: 80 + 1000 / 111_194.93, lon: 9.97 }, { lat: 80 + 1000 / 111_194.93, lon: 10.03 }, { lat: 80.02, lon: across(80, 990) }, { lat: 79.99, lon: across(80, 990) }],
+      radiusM: 0,
+    };
+    const at80 = { kind: 'point', point: { lat: 80, lon: 10 }, radiusM: 0 } as const;
+    expect(shapeDistanceM(at80, hook)).toBeCloseTo(990, 0);
+    for (const beyond of [2000, Infinity]) expect(pointShapeDistance(hook, beyond)(at80.point)).toBeCloseTo(shapeDistanceM(at80, hook), 6);
+    const shapeNear = (c: LatLonT, size: number): Shape => {
+      const kind = Math.floor(rnd() * 2);
+      if (kind === 0) return { kind: 'point', point: destinationPoint(c, rnd() * 360, rnd() * size), radiusM: rnd() * 100 };
+      const line = [destinationPoint(c, rnd() * 360, rnd() * size)];
+      for (let i = 1, n = 2 + Math.floor(rnd() * 6); i < n; i++) line.push(destinationPoint(line[i - 1]!, rnd() * 360, rnd() * size));
+      return { kind: 'line', line, radiusM: rnd() * 100 };
+    };
+    let compared = 0;
+    for (let k = 0; k < 400; k++) {
+      const c = { lat: (rnd() < 0.5 ? -1 : 1) * (45 + rnd() * 40), lon: k % 4 === 0 ? 179.9 : rnd() * 360 - 180 };
+      const size = [2000, 20_000, 60_000][k % 3]!;
+      const a = shapeNear(c, size);
+      const b = shapeNear(destinationPoint(c, rnd() * 360, size), size);
+      const lats = [a, b].flatMap((s) => (s.kind === 'point' ? [s.point] : s.kind === 'line' ? s.line : s.polygon)).map((p) => Math.abs(p.lat));
+      if (Math.max(...lats) > 88) continue;
+      const d = shapeDistanceM(a, b);
+      const ra = a.kind === 'polygon' ? 0 : a.radiusM;
+      const rb = b.kind === 'polygon' ? 0 : b.radiusM;
+      // Apart (not crossing): as the nearest pair's ends measured on the sphere.
+      if (d + ra + rb > 1e-6) expect(d + ra + rb, `${k}`).toBeCloseTo(exact(a, b), 6);
+      const reversed = (s: Shape): Shape => (s.kind === 'line' ? { ...s, line: [...s.line].reverse() } : s);
+      expect(shapeDistanceM(reversed(a), reversed(b)), `${k}`).toBeCloseTo(d, 6);
+      expect(shapeDistanceM(b, a), `${k}`).toBeCloseTo(d, 6);
+      compared++;
+    }
+    expect(compared).toBeGreaterThan(300);
+  });
+
+  it('points from a shape (prepared once) as from shapeDistanceM, far north and south too', () => {
+    for (const centre of [{ lat: 80, lon: 10 }, { lat: -84, lon: 179.95 }, { lat: 62, lon: -45 }]) {
+      const line = [centre];
+      for (let i = 1; i < 60; i++) line.push(destinationPoint(line[i - 1]!, i * 37, 2000 + (i % 7) * 900));
+      const polygon = Array.from({ length: 40 }, (_, i) => destinationPoint(centre, i * 9, 20_000 + (i % 2) * 8000));
+      for (const shape of [{ kind: 'line', line, radiusM: 25 }, { kind: 'polygon', polygon }, { kind: 'line', line: line.slice(0, 5), radiusM: 400 }] as Shape[]) {
+        for (const beyond of [0, 60]) {
+          const fast = pointShapeDistance(shape, beyond);
+          for (let k = 0; k < 800; k++) {
+            const p = destinationPoint(centre, rnd() * 360, rnd() * 60_000);
+            const want = shapeDistanceM({ kind: 'point', point: p, radiusM: 0 }, shape);
+            const got = fast(p);
+            if (want <= beyond || got <= beyond) expect(Math.abs(got - want), `${shape.kind} ${JSON.stringify(p)}`).toBeLessThan(1e-6);
+            else expect(got).toBeGreaterThan(beyond);
+          }
+        }
+      }
+    }
+  });
+
+  it('the outline of a corridor is as far from its line as checked all along it', () => {
+    const line = [{ lat: 80, lon: 10 }, destinationPoint({ lat: 80, lon: 10 }, 0, 50_000), destinationPoint(destinationPoint({ lat: 80, lon: 10 }, 0, 50_000), 60, 30_000)];
+    const outline = bufferPolyline(line, 100);
+    const shape: Shape = { kind: 'line', line, radiusM: 0 };
+    // The points of the outline beside the line (not those rounding its ends or its corner).
+    let beside = 0;
+    for (const p of outline) {
+      const d = shapeDistanceM({ kind: 'point', point: p, radiusM: 0 }, shape);
+      expect(d).toBeGreaterThan(99);
+      if (d < 101) beside++;
+    }
+    expect(beside).toBeGreaterThan(outline.length / 2);
+  });
+});
+
+type LatLonT = { lat: number; lon: number };
+function normalizeLonOf(d: number): number {
+  return ((((d + 180) % 360) + 360) % 360) - 180;
+}

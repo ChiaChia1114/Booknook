@@ -22,7 +22,7 @@ import { analyzeFlight } from '../src/flights/analysis';
 import { loadEventsAsync } from '../src/flights/flight-service';
 import { MAX_FLIGHT_IMAGES } from '../src/routes/flight-routes';
 import { MAX_LISTED_SCHEDULES } from '../src/routes/mission-routes';
-import { addMember, api, multipart, signup, startServer, waitFor, watched, watchedLeast, type Session, type TestServer } from './helpers';
+import { addMember, api, multipart, signup, startServer, waitFor, watched, watchedLeast, type Session, type TestServer, type Ran } from './helpers';
 
 /**
  * The longest a request here may hold the event loop, and one statement of it take (ms of CPU time).
@@ -676,8 +676,10 @@ describe("an organisation's scheduled operations and firmware updates – many o
   const updatedDrone = (i: number) => (i % 10 < 8 ? 0 : i % 10 === 8 ? 1 : 2);
   const from = iso(base);
   const to = iso(base + 30 * DAY);
-  /** The operations of the period in the order they are planned – and in which they were made, at the same time (as seeded below). */
-  const planned = Array.from({ length: IN_PERIOD }, (_, i) => ({ id: `p-${(i * 7919) % IN_PERIOD}`, drone: i % 3 }));
+  /** The operations of the period in the order they are planned – and of their ids, at the same time (as seeded below: made in another order). */
+  const planned = Array.from({ length: IN_PERIOD }, (_, i) => ({ id: `p-${(i * 7919) % IN_PERIOD}`, drone: i % 3, minute: Math.floor(i / 7) })).sort(
+    (a, b) => a.minute - b.minute || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  );
 
   beforeAll(async () => {
     s = await startServer();
@@ -794,8 +796,18 @@ describe("an organisation's scheduled operations and firmware updates – many o
     const most = await watched(s.ctx.db, () => call('GET', `${org}/schedules?${period}&limit=${MAX_LISTED_SCHEDULES}`));
     expect(most.value.statusCode).toBe(200);
     expect(Math.max(...most.ran.map((r) => r.rows))).toBe(1000);
+    // Each page found in the index from where the one before ended (by time and id): none reads
+    // again those planned at the same time as the last one read.
+    const seeks = (ran: Ran[], index: string) => {
+      const sql = [...new Set(ran.filter((r) => r.sql.includes(`INDEXED BY ${index}`)).map((r) => r.sql))];
+      expect(sql).toHaveLength(1);
+      return s.ctx.db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql[0]}`, ...sql[0]!.split('?').slice(1).map(() => 'x')).map((p) => p.detail).join(' | ');
+    };
+    expect(seeks(most.ran, 'schedules_org')).toMatch(/USING COVERING INDEX schedules_org \(org_id=\? AND \(planned_at,id\)>\(\?,\?\) AND planned_at<\?\)/);
     // One drone's – all 4000 of the period, from its own index.
     expect((await list(`${org}/schedules?${period}&droneId=${drones[1]}&limit=${MAX_LISTED_SCHEDULES}`)).map((r) => r.id)).toEqual(planned.filter((p) => p.drone === 1).map((p) => p.id));
+    const ofDrone = await watched(s.ctx.db, () => call('GET', `${org}/schedules?${period}&droneId=${drones[1]}&limit=${MAX_LISTED_SCHEDULES}`));
+    expect(seeks(ofDrone.ran, 'schedules_drone')).toMatch(/USING COVERING INDEX schedules_drone \(drone_id=\? AND \(planned_at,id\)>\(\?,\?\) AND planned_at<\?\)/);
     // A period beginning and ending among operations planned at the same time: those planned within it.
     expect((await list(`${org}/schedules?from=${iso(base + 60_000)}&to=${iso(base + 120_000)}`)).map((r) => r.id)).toEqual(planned.slice(7, 21).map((p) => p.id));
     // The default period (a week ago to 90 days ahead) has none of these.

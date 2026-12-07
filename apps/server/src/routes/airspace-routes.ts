@@ -17,7 +17,7 @@ import { MAP_MAX_POINTS, MAP_MAX_RESERVATIONS, PublicMap, parseMapArea } from '.
 import { zoneDefaults } from '../airspace/geojson';
 import { runSliced } from '../lib/slice';
 import { afterWhere, skipSteps, type IndexedList } from '../lib/keyset';
-import { decisions, ownerOfWork } from '../lib/turns';
+import { decisions, ownerOfWork, turns } from '../lib/turns';
 import { indexPages, partsBody, rowsInParts } from '../lib/json-parts';
 import type { GeoJsonFeedProvider } from '../airspace/providers';
 import { chargeTiles } from '../geo/tile-store';
@@ -70,7 +70,7 @@ const DecisionBody = Type.Object({
 const SafetyMapQuery = Type.Object({
   from: Type.Optional(Type.String({ maxLength: 64, description: 'Start of the window (ISO 8601 date and time with its time zone; default: the start of this minute)' })),
   to: Type.Optional(Type.String({ maxLength: 64, description: 'End of the window (default: 7 days after its start; 31 days at most)' })),
-  bbox: Type.Optional(Type.String({ maxLength: 200, description: 'Only those whose volume is in this area – west,south,east,north in degrees (a west beyond its east: across the antimeridian); default: everywhere' })),
+  bbox: Type.Optional(Type.String({ maxLength: 200, description: 'Only those whose volume is in this area – west,south,east,north in degrees (a west beyond its east: across the antimeridian; longitudes up to ±1000000, a map panned round the world); answered as written; default: everywhere' })),
 });
 const tag = { tags: ['airspace'] };
 
@@ -454,6 +454,14 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
           );
         }
         const conflicts = await checkOrgVolumeAsync(db, ctx.airspace, a.orgId, authShape(geometry), 0, b.maxAltM, { from: start.getTime(), to: end.getTime() }, { droneId: b.droneId ?? null });
+        // What is recorded – long for a long volume among many zones – written out in turns of its
+        // own before it is recorded: not in one stretch with the recording and the answer.
+        const long = points > 1000 || conflicts.length > 100;
+        if (long) await turns.next();
+        const geometryJson = JSON.stringify(geometry);
+        if (long) await turns.next();
+        const conflictsJson = JSON.stringify(conflicts);
+        if (long) await turns.next();
         dto = db.tx(() => {
           // As things are now (the check took turns): the drone or the mission deleted meanwhile – or the
           // drone being deleted – is refused.
@@ -477,7 +485,7 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
             id,
             a.orgId,
             ref,
-            JSON.stringify(geometry),
+            geometryJson,
             b.maxAltM,
             start.toISOString(),
             end.toISOString(),
@@ -485,7 +493,7 @@ export function registerAirspaceRoutes(app: FastifyInstance, ctx: AppContext): v
             b.droneId ?? null,
             b.missionId ?? null,
             a.userId,
-            JSON.stringify(conflicts),
+            conflictsJson,
             reason,
             status === 'pending' ? null : nowIso(),
             b.isPublic ?? true,

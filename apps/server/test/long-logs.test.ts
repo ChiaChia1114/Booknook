@@ -407,6 +407,17 @@ describe('reading logs', () => {
     ]);
     const unread = normalizeJson(JSON.stringify({ ...doc, events: [{ t: 'soon', message: 'a' }, { t: t + 10, message: 'kept' }, null, { t: t - 5, message: 'earlier' }, { t: t + 30 }] }));
     expect(unread.events.map((e) => e.message)).toEqual(['earlier', '3 log messages of the export not imported – each needs a time (t, a number) and a message (text): the first, event 1', 'kept']);
+    // More than a flight keeps, some of them unreadable: ten thousand in all – the earliest, then how
+    // many more there were, and which could not be read.
+    for (const [readable, bad] of [[10_005, 3], [10_000, 1], [9_999, 1], [9_998, 1]] as const) {
+      const events = [...Array.from({ length: readable }, (_, i) => ({ t: t + i, message: `m${i}` })), ...Array.from({ length: bad }, () => ({ t: 'x' }))];
+      const many = normalizeJson(JSON.stringify({ ...doc, events })).events;
+      expect(many, `${readable}`).toHaveLength(Math.min(MAX_LOG_EVENTS, readable + 1));
+      expect(many.filter((e) => e.code === 'log_events_unread'), `${readable}`).toHaveLength(1);
+      const truncated = many.filter((e) => e.code === 'log_truncated');
+      if (readable + 1 <= MAX_LOG_EVENTS) expect(truncated).toEqual([]);
+      else expect(truncated.map((e) => e.message)).toEqual([`${(readable - (MAX_LOG_EVENTS - 2)).toLocaleString('en')} more log messages were not imported`]);
+    }
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(() => normalizeJson('{"format": "athena-sky-flight", "samples": [1, 2')).toThrow(LogFormatError);
     expect(() => normalizeJson('{"format": "athena-sky-flight", "samples": [1, 2')).toThrow('Invalid JSON');

@@ -86,13 +86,13 @@ class Thinner {
 }
 
 /**
- * At most `MAX_LOG_EVENTS` events (the earliest), the last of them saying how many more the
- * log had (`more`: those already left out while reading).
+ * At most `room` events (the earliest – `MAX_LOG_EVENTS` unless one is to be added after), the last
+ * of them saying how many more the log had (`more`: those already left out while reading).
  */
-function capEvents(events: FlightEventDto[], more: number, at: number): FlightEventDto[] {
+function capEvents(events: FlightEventDto[], more: number, at: number, room = MAX_LOG_EVENTS): FlightEventDto[] {
   events.sort((a, b) => a.t - b.t);
-  if (events.length + more <= MAX_LOG_EVENTS) return events;
-  const kept = events.slice(0, MAX_LOG_EVENTS - 1);
+  if (events.length + more <= room) return events;
+  const kept = events.slice(0, room - 1);
   const left = events.length + more - kept.length;
   kept.push({ t: kept[kept.length - 1]?.t ?? at, level: 'info', code: 'log_truncated', message: `${left.toLocaleString('en')} more log messages were not imported` });
   return kept;
@@ -821,7 +821,8 @@ function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
   if (doc.format !== 'athena-sky-flight' || !Array.isArray(doc.samples)) throw new LogFormatError('Not an Athena-sky flight export');
   if (valid === 0) throw new LogFormatError('Export contains no samples');
   const samples = yield* thin.finish();
-  const kept = capEvents(events, moreEvents, samples[0]!.t);
+  // Room left for the one saying which could not be read: ten thousand in all.
+  const kept = capEvents(events, moreEvents, samples[0]!.t, unread > 0 ? MAX_LOG_EVENTS - 1 : MAX_LOG_EVENTS);
   if (unread > 0) {
     kept.push({
       t: samples[0]!.t,

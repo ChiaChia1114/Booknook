@@ -496,41 +496,40 @@ export function registerMissionRoutes(app: FastifyInstance, ctx: AppContext): vo
       const droneId = req.query.droneId || null;
       const limit = req.query.limit ?? SCHEDULES_LISTED;
       // The order first – the ids, from the index of the organisation's (or the drone's) operations
-      // by time, from where the period begins, a page at a time (each from where the one before
-      // ended: no statement reads more than SCHEDULE_IDS_PAGE, however many are listed – all in this
-      // turn, so the order is that of one moment) – then each operation by itself, written as it
-      // goes (see json-parts.ts): an organisation flying many operations a day never holds the
-      // server with its list.
+      // by time and id (migration 33), from where the period begins, a page at a time (each found in
+      // the index from where the one before ended: no statement reads more than SCHEDULE_IDS_PAGE
+      // entries of it, however many are listed or planned at the same time – all in this turn, so
+      // the order is that of one moment) – then each operation by itself, written as it goes (see
+      // json-parts.ts): an organisation flying many operations a day never holds the server with
+      // its list.
       const ids: string[] = [];
-      let after: { at: string; rid: number } | null = null;
+      // From the start of the period; then after the last one read (later, or at the same time with a later id).
+      let after = { at: from, id: '' };
       while (ids.length < limit) {
         const n = Math.min(SCHEDULE_IDS_PAGE, limit - ids.length);
-        // From the last one read on: later in time, or at the same time and after it.
-        const since = after ? ' AND (s.planned_at > ? OR s.rowid > ?)' : '';
-        const rest = after ? [after.at, after.rid] : [];
-        const page: { id: string; at: string; rid: number }[] =
+        const page: { id: string; at: string }[] =
           droneId === null
-            ? db.all<{ id: string; at: string; rid: number }>(
-                `SELECT s.id, s.planned_at AS at, s.rowid AS rid FROM schedules s INDEXED BY schedules_org WHERE s.org_id = ? AND s.planned_at BETWEEN ? AND ?${since} ORDER BY s.planned_at, s.rowid LIMIT ?`,
+            ? db.all<{ id: string; at: string }>(
+                'SELECT s.id, s.planned_at AS at FROM schedules s INDEXED BY schedules_org WHERE s.org_id = ? AND (s.planned_at, s.id) > (?, ?) AND s.planned_at <= ? ORDER BY s.planned_at, s.id LIMIT ?',
                 a.orgId,
-                after?.at ?? from,
+                after.at,
+                after.id,
                 to,
-                ...rest,
                 n,
               )
-            : db.all<{ id: string; at: string; rid: number }>(
-                `SELECT s.id, s.planned_at AS at, s.rowid AS rid FROM schedules s INDEXED BY schedules_drone WHERE s.drone_id = ? AND s.planned_at BETWEEN ? AND ?${since} AND s.org_id = ? ORDER BY s.planned_at, s.rowid LIMIT ?`,
+            : db.all<{ id: string; at: string }>(
+                'SELECT s.id, s.planned_at AS at FROM schedules s INDEXED BY schedules_drone WHERE s.drone_id = ? AND (s.planned_at, s.id) > (?, ?) AND s.planned_at <= ? AND s.org_id = ? ORDER BY s.planned_at, s.id LIMIT ?',
                 droneId,
-                after?.at ?? from,
+                after.at,
+                after.id,
                 to,
-                ...rest,
                 a.orgId,
                 n,
               );
         for (const r of page) ids.push(r.id);
         if (page.length < n) break;
         const last = page[page.length - 1]!;
-        after = { at: last.at, rid: last.rid };
+        after = { at: last.at, id: last.id };
       }
       // Each read as it is then – left out if deleted or moved out of the period meanwhile.
       const body = rowsInParts(
