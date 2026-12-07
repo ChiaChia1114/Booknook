@@ -35,7 +35,7 @@ Athena-sky 有兩條 WebSocket 通道：
 | `event` | `level(info/warning/error/critical), code?, message` | 狀態文字。`error`／`critical` 會觸發 `alert.raised` Webhook。飛行中的事件每趟最多存 10,000 則，連同伺服器自己的（起飛、斷線與恢復、伺服器重新啟動後接續；連線再怎麼反覆中斷、恢復也不會超過），之後的照常即時顯示、觸發 Webhook，只是不存，並存一則 `events_not_stored` 說明（這則、酬載紀錄的說明與飛行結束在上限內保留位置） |
 | `ack` | `id, result(accepted/in_progress/completed/rejected/failed), message?` | 回覆 `command` |
 | `mission_ack` | `id, result, message?` | 回覆 `mission_upload` |
-| `mission_progress` | `seq, total` | 任務執行進度 |
+| `mission_progress` | `seq, total` | 任務執行進度。可以在回答讓任務前進的指令（`ack`）之前或之後送出，雲端不依兩者的先後判斷 |
 | `firmware_progress` | `updateId, status(downloading/verifying/installing/completed/failed), progress, message?` | OTA 進度 |
 | `adsb` | `aircraft[{icao, callsign?, lat, lon, altMsl, heading, speed, t}]` | 機上 ADS-B 接收器（例如 pingRX）回報目前追蹤的航機（建議每秒一次；範圍內沒有航機時送空的清單）。`t`：該航機最後一次被收到的時間（無人機的時鐘）。2 km、300 m 內的航機會產生交通警示事件 |
 | `payload` | `kind, data{…}` | 酬載資料（感測器讀值、拍照紀錄），會附到進行中的飛行並觸發 `payload.data` Webhook。每趟飛行最多存 10,000 筆，之後的照常觸發 Webhook，只是不存，並存一則事件 `payload_not_stored` 說明 |
@@ -47,7 +47,7 @@ Athena-sky 有兩條 WebSocket 通道：
 | type | 欄位 | 說明 |
 |---|---|---|
 | `welcome` | `droneId, name, serverTime` | 驗證成功 |
-| `command` | `id, command, params` | `arm, disarm, takeoff{alt}, land, rtl, hold, goto{lat,lon,alt?}, set_mode{mode}, set_speed{speed}, mission_start{fromSeq?}, mission_pause, mission_resume, camera_photo, reboot`。請以 `ack` 回覆 |
+| `command` | `id, command, params` | `arm, disarm, takeoff{alt}, land, rtl, hold, goto{lat,lon,alt?}, set_mode{mode}, set_speed{speed}, mission_start{fromSeq?}, mission_pause, mission_resume, camera_photo, reboot`。請以 `ack` 回覆。`mission_resume`：以 MISSION 模式停在無限盤旋的項目（`loiter`、`unlimited`）時，結束盤旋、往下一項（群飛的等待點就是這樣放行）；其他情況回到任務、從目前的項目繼續（例如在無限盤旋點被切到 HOLD 後續飛，會回到那裡繼續盤旋） |
 | `mission_upload` | `id, missionId, name, plan` | `plan` 為 `MissionPlan`（items、rallyPoints、geofence、defaultSpeed、defaultAlt）。高度以 home 為基準 |
 | `mission_clear` | `id, missionId` | 任務已飛到最後並降落：清除機上的這個任務（不是這個 `missionId`，或正在執行任務時不理會），之後 `hello` 回報 `mission: null`。要再飛一次就重新上傳 |
 | `manual_control` | `x, y, z, r`（−1…1）, `t` | 手動控制（前進、右移、爬升、偏航），最高 50 Hz；下行忙碌（送往無人機的資料積壓超過 64 KB）時略過（下一筆會取代它）。超過 1 秒沒收到請懸停 |
@@ -113,7 +113,7 @@ X-Filename: log_2026-11-20.ulg
 
 沒有新資料的無人機（超過 5 秒沒有新遙測、還沒送過，或還沒告訴雲端它的時間）不會收到讓它移動的指令（`arm`、`disarm`、`takeoff`、`goto`、`set_mode`（切換到停下的模式除外）、`set_speed`、`mission_start`、`mission_resume`、`camera_photo`、`reboot`；「… – what it is doing is not known」），也不轉送手動控制；讓它停下或回來的（`hold`、`land`、`rtl`、`mission_pause`，以及切換到 `HOLD`、`LOITER`、`RTL`、`LAND` 模式的 `set_mode`）照送。群飛作業也要每台都有新資料才起飛或繼續；作業中要讓某台移動（「Return all」時原地爬升、同步點放行、結束時讓等待的繼續、離開作業的成員到達同步點後繼續）而它沒有新資料時，改送懸停：它停在原地並離開作業（通知寫明原因），其他的照常進行。
 
-實測（4 核心的機器，示範資料：380 次飛行、3 台連線中的無人機；擁有者每 0.1 秒在即時連線送一個指令、量到回覆為止的往返，並以 `ping` 讀取雲端與無人機的往返；每項 15 秒、各量兩次以上）：沒有其他負載時，指令往返中位數約 1–2 ms、90 百分位 1.4–3 ms；唯讀觀看者以 8 條連線不停呼叫熱點圖 API（在額度內，每個要算約 30 ms）時，中位數約 2–3 ms、90 百分位約 5–6 ms、最長 6–12 ms（修改前中位數約 0.5 秒），雲端與無人機的往返維持 0–2 ms（最長 5 ms）；不停輪流呼叫熱點圖、地點、報表、儀表板、機隊航跡時中位數約 1–2 ms、90 百分位約 3.4–5 ms（雲端與無人機的往返同樣最長 5 ms；以上含第 55、56 輪審查的實測）；觀看者、飛手、任務經理三人各 8 條連線同時不停呼叫熱點圖與報表時中位數約 2.4 ms、90 百分位約 6 ms、最長約 12 ms；觀看者以 8 條連線不停要求重排 300 個航點的航線最佳化（每個在規劃執行緒算 4–5 秒；同時最多 2 個，其餘 429）時中位數約 1.5 ms、90 百分位約 3 ms。一位飛手以 64 條並行連線不停呼叫指令 API 時，擁有者的指令往返中位數約 1 ms、90 百分位 2–3 ms，只有大量請求剛開始的那一刻曾到約 50 ms。伺服器測試 `heavy-work.test.ts` 以同樣的方式（觀看者 8 條連線不停呼叫熱點圖、長飛行的樣本與匯出、兩年的報表）檢查指令往返的中位數低於 12 ms、90 百分位低於 30 ms（拿掉輪流機制時中位數約 0.4 秒）。所以成員（包括唯讀觀看者）不論開幾條連線、用即時連線或 API、要的是多大的計算，都塞不住無人機的控制連線，也只能讓別人的指令慢上幾毫秒（同一時刻的一輪最長約 4–8 ms：一段長計算、一個請求的處理，或讀取最多 1 MiB 的 JSON 內容）。每個請求本身仍要花伺服器一點時間：沒有登入的大量請求（不屬於任何成員）由部署的反向代理或防火牆限制；不需登入的端點各自的花費也有上限——公開安全地圖一次回應最多 500 個保留、合計 50,000 個點（依 R*Tree 找出，讀寫的量只取決於它顯示的，與全部有多少無關；1 萬個 200 點的走廊時一次約 50–100 ms 的 CPU），顯示的內容改變之前同樣的問題用先前做好的回覆，每個位址每分鐘最多 60 次（見 README「安全性」）。
+實測（4 核心的機器，示範資料：380 次飛行、3 台連線中的無人機；擁有者每 0.1 秒在即時連線送一個指令、量到回覆為止的往返，並以 `ping` 讀取雲端與無人機的往返；每項 15 秒、各量兩次以上）：沒有其他負載時，指令往返中位數約 1–2 ms、90 百分位 1.4–3 ms；唯讀觀看者以 8 條連線不停呼叫熱點圖 API（在額度內，每個要算約 30 ms）時，中位數約 2–3.3 ms、90 百分位約 5–6 ms、最長 6–18 ms（修改前中位數約 0.5 秒；第 57 輪審查 5 次中有一次最長約 87 ms，之後重量 10 次沒有再出現，同時記錄的伺服器垃圾回收暫停最長約 12 ms），雲端與無人機的往返中位數 0–1 ms、最長 1–5 ms（審查曾量到 8 ms）；不停輪流呼叫熱點圖、地點、報表、儀表板、機隊航跡時中位數約 1–2 ms、90 百分位約 3.4–5.3 ms、最長約 6–9 ms（雲端與無人機的往返同樣最長 5–8 ms；以上含第 55–57 輪審查的實測）；觀看者、飛手、任務經理三人各 8 條連線同時不停呼叫熱點圖與報表時中位數約 2.4 ms、90 百分位約 6 ms、最長約 12 ms；觀看者以 8 條連線不停要求重排 300 個航點的航線最佳化（每個在規劃執行緒算 4–5 秒；同時最多 2 個，其餘 429）時中位數約 1.5 ms、90 百分位約 3 ms。一位飛手以 64 條並行連線不停呼叫指令 API 時，擁有者的指令往返中位數約 1 ms、90 百分位 2–3 ms，只有大量請求剛開始的那一刻曾到約 50 ms。伺服器測試 `heavy-work.test.ts` 以同樣的方式（觀看者 8 條連線不停呼叫熱點圖、長飛行的樣本與匯出、兩年的報表）檢查指令往返的中位數低於 12 ms、90 百分位低於 30 ms（拿掉輪流機制時中位數約 0.4 秒）。所以成員（包括唯讀觀看者）不論開幾條連線、用即時連線或 API、要的是多大的計算，都塞不住無人機的控制連線，也只能讓別人的指令慢上幾毫秒、最多十幾毫秒（同一時刻的一輪最長約 4–8 ms：一段長計算、一個請求的處理，或讀取最多 1 MiB 的 JSON 內容；另有垃圾回收的暫停）。每個請求本身仍要花伺服器一點時間：沒有登入的大量請求（不屬於任何成員）由部署的反向代理或防火牆限制；不需登入的端點各自的花費也有上限——公開安全地圖一次回應最多 500 個保留、合計 50,000 個點（依 R*Tree 找出，讀寫的量只取決於它顯示的，與全部有多少無關；1 萬個 200 點的走廊時一次約 50–100 ms 的 CPU），顯示的內容改變之前同樣的問題用先前做好的回覆，每個位址每分鐘最多 60 次（見 README「安全性」）。
 
 二進位影像訊框：
 ```

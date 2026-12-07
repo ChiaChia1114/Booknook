@@ -10,7 +10,7 @@ import { isChunkLoadError, reloadForUpdate } from '../src/lib/update';
 import { calendarBounds, customProblem, daysIncluded, periodProblem, plausibleDay, shiftDay } from '../src/lib/period';
 import { requestOutcome } from '../src/lib/authorization';
 import { liveCounts } from '../src/lib/live-counts';
-import { areaAround, bboxParam, fitAcross, holds, lonCopies, worldCopies, type MapBounds } from '../src/lib/map-area';
+import { areaAround, bboxParam, capOutline, fitAcross, holds, lonCopies, worldCopies, type MapBounds } from '../src/lib/map-area';
 import type { AuthorizationDto } from '@athena-sky/shared';
 import { VISIBLE_NAME_PATTERN, cleanName, hasVisibleText, invisibleCodePoints } from '@athena-sky/shared';
 
@@ -262,6 +262,45 @@ describe('places near the antimeridian on the maps', () => {
     ]);
     expect(worldCopies(cap)[0]).toEqual([[-84, 0], [-84, 90], [-84, 180], [-84, 270]]);
     expect(worldCopies(cap.map(([lat, lon]) => [-lat, lon]), true)[0]!.slice(-2)).toEqual([[90, 360], [90, 0]]);
+    expect(capOutline(cap)).toEqual([[-84, 0], [-84, 90], [-84, 180], [-84, 270], [-84, 360]]);
+    // A line going on round a pole a turn and a half: what is a turn and more on is drawn where the map shows it too.
+    const spiral = Array.from({ length: 16 }, (_, i): [number, number] => [-84.5, ((40 * i + 180) % 360) - 180]);
+    expect(worldCopies(spiral).map((c) => [c[0]![1], c[c.length - 1]![1]])).toEqual([[0, 600], [-360, 240], [-720, -120]]);
+    expect(capOutline([[-15, 179], [-15, -179], [-16, 179]])).toBeNull();
+    // An area round a pole with a bay across the meridian of a corner (the round-57 review's): closed
+    // round the pole from its corner nearest it, not through the bay – whatever corner its list
+    // starts at, drawn either way – and outlined along its own edges only.
+    const bay: [number, number][] = [[-80, 0], [-80, 120], [-80, -120], [-80, -10], [-84, -10], [-84, 10], [-82, 10]];
+    expect(capOutline(bay)).toEqual([[-84, -10], [-84, 10], [-82, 10], [-80, 0], [-80, 120], [-80, 240], [-80, 350], [-84, 350]]);
+    expect(worldCopies(bay, true)).toEqual([
+      [...capOutline(bay)!, [-90, 350], [-90, -10]],
+      [...capOutline(bay)!, [-90, 350], [-90, -10]].map(([lat, lon]) => [lat, lon - 360]),
+    ]);
+    /** Whether a copy of an area as drawn fills a place (even–odd, as the map fills a polygon). */
+    const fills = (rings: [number, number][][], lat: number, lon: number) =>
+      rings.some((ring) => {
+        let inside = false;
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          const [ya, xa] = ring[i]!;
+          const [yb, xb] = ring[j]!;
+          if (ya > lat !== yb > lat && lon < ((xb - xa) * (lat - ya)) / (yb - ya) + xa) inside = !inside;
+        }
+        return inside;
+      });
+    for (const drawn of [bay, [...bay].reverse()]) {
+      for (let i = 0; i < drawn.length; i++) {
+        const corners = [...drawn.slice(i), ...drawn.slice(0, i)];
+        const rings = worldCopies(corners, true);
+        const label = `${corners[0]} ${drawn === bay ? 'east' : 'west'}`;
+        for (const [lat, lon] of [[-83, 5], [-83, -5], [-82.5, 0], [-80.5, -9.5], [-79, 0], [-70, 100]]) expect(fills(rings, lat, lon), `${label} ${lat} ${lon}`).toBe(false);
+        for (const [lat, lon] of [[-85, 0], [-80.5, 5], [-82, 60], [-85, 170], [-85, -170], [-81, -100]]) expect(fills(rings, lat, lon), `${label} ${lat} ${lon}`).toBe(true);
+        // The outline: its own edges, round once from the corner nearest the pole.
+        const outline = capOutline(corners)!;
+        expect(outline).toHaveLength(bay.length + 1);
+        expect(outline[0]![0]).toBe(-84);
+        expect(Math.abs(outline[outline.length - 1]![1] - outline[0]![1])).toBe(360);
+      }
+    }
     // Far from it, as it is.
     expect(worldCopies([[25, 121], [25.1, 121.2]])).toEqual([[[25, 121], [25.1, 121.2]]]);
     expect(worldCopies([])).toEqual([]);

@@ -6,11 +6,14 @@
  */
 import {
   LocalProjection,
+  MAX_LON_SPAN,
   centroidOf,
   haversineDistance,
   isValidLatLon,
+  lonSpan,
   pointInPolygon,
   segmentCrossesPolygon,
+  spanRefusal,
   turnsRoundPole,
   type LatLon,
   type LatLonAlt,
@@ -400,11 +403,18 @@ export function validateMission(plan: MissionPlan, opts: ValidateOptions = {}): 
     }
     if (it.type === 'land' || it.type === 'rtl') terminated = true;
   });
+  // The route and the fence go the short way round between their points: one going on round a pole
+  // (or the world) more than twice is refused, as every shape checked (`MAX_LON_SPAN`) – a fence
+  // so is not checked against the route.
+  const path = missionPath(plan);
+  const routeSpan = lonSpan(path);
+  if (routeSpan > MAX_LON_SPAN) issues.push({ level: 'error', message: spanRefusal('The route', routeSpan) });
   const gf = plan.geofence;
+  const fenceSpan = gf ? lonSpan(gf.polygon) : 0;
   if (gf) {
     if (gf.polygon.length < 3) issues.push({ level: 'error', message: 'Geofence needs at least 3 vertices' });
+    else if (fenceSpan > MAX_LON_SPAN) issues.push({ level: 'error', message: spanRefusal('The geofence', fenceSpan) });
     else {
-      const path = missionPath(plan);
       path.forEach((p, i) => {
         if (!pointInPolygon(p, gf.polygon)) issues.push({ level: 'error', message: `Path point ${i} is outside the geofence` });
         if (i > 0 && segmentCrossesPolygon(path[i - 1]!, p, gf.polygon) && pointInPolygon(path[i - 1]!, gf.polygon) && pointInPolygon(p, gf.polygon)) {

@@ -47,6 +47,16 @@ const PHYSICS_HZ = 20;
 export class LinkClient {
   /** A stalled camera: while true it sends no video frame (the drone's telemetry goes on). */
   cameraStalled = false;
+  /**
+   * A slow uplink (or a drone slow to take them): each command is carried out this many ms after it
+   * came, in the order they came – the drone's telemetry goes on meanwhile.
+   */
+  commandDelayMs = 0;
+  /**
+   * A drone that says where it is in its mission late: its progress is sent this many ms after it
+   * moved on – after its answer to the command that moved it on (the protocol does not order them).
+   */
+  progressDelayMs = 0;
   private ws: WebSocket | null = null;
   private physics: ReturnType<typeof setInterval> | null = null;
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
@@ -74,7 +84,13 @@ export class LinkClient {
         this.send({ type: 'event', level: e.level, code: e.code, message: e.message });
         this.logger.event(this.opts.drone.now, e.level, e.message);
       },
-      missionProgress: (seq, total) => this.send({ type: 'mission_progress', seq, total }),
+      missionProgress: (seq, total) => {
+        if (this.progressDelayMs <= 0) return this.send({ type: 'mission_progress', seq, total });
+        const ws = this.ws;
+        setTimeout(() => {
+          if (this.ws === ws) this.send({ type: 'mission_progress', seq, total });
+        }, this.progressDelayMs);
+      },
       photo: (p) => {
         this.send({ type: 'payload', kind: 'photo', data: { seq: p.seq, lat: p.lat, lon: p.lon, altMsl: p.altMsl } });
         // Survey photos (distance triggering) are only reported as payload records.
@@ -182,6 +198,16 @@ export class LinkClient {
     this.backoffMs = Math.min(30_000, this.backoffMs * 2);
   }
 
+  /** Carries out a command from the cloud and answers it. */
+  private takeCommand(msg: Extract<LinkDownMessage, { type: 'command' }>): void {
+    const r = this.opts.drone.handleCommand(msg.command, msg.params ?? {});
+    this.send({ type: 'ack', id: msg.id, result: r.result, message: r.message });
+    if (msg.command === 'reboot' && r.result === 'accepted') {
+      this.ws?.close(1000, 'rebooting');
+      this.scheduleReconnect(3000);
+    }
+  }
+
   private send(msg: LinkUpMessage): void {
     const ws = this.ws;
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
@@ -195,12 +221,12 @@ export class LinkClient {
         this.log(`connected as ${msg.name} (${msg.droneId})`);
         return;
       case 'command': {
-        const r = drone.handleCommand(msg.command, msg.params ?? {});
-        this.send({ type: 'ack', id: msg.id, result: r.result, message: r.message });
-        if (msg.command === 'reboot' && r.result === 'accepted') {
-          this.ws?.close(1000, 'rebooting');
-          this.scheduleReconnect(3000);
-        }
+        if (this.commandDelayMs > 0) {
+          const ws = this.ws;
+          setTimeout(() => {
+            if (this.ws === ws && !this.stopped) this.takeCommand(msg);
+          }, this.commandDelayMs);
+        } else this.takeCommand(msg);
         return;
       }
       case 'mission_clear':

@@ -217,6 +217,11 @@ export function unwrapLon(lon: number, ref: number): number {
  */
 export const MAX_LON_SPAN = 720;
 
+/** Why `what` – a shape whose points span `span`° of longitude (`lonSpan`) – is refused: over `MAX_LON_SPAN`. */
+export function spanRefusal(what: string, span: number): string {
+  return `${what} goes round a pole (or the world) more than twice: its points span ${Math.round(span)}° of longitude, each the short way round from the one before (at most ${MAX_LON_SPAN}°)`;
+}
+
 /**
  * The degrees of longitude a shape's points span, each the short way round from the one before
  * (`unwrapLons`): over 360° only for one going on round a pole (or the world) more than once.
@@ -375,21 +380,33 @@ export class LocalProjection {
 
   /**
    * A polygon's ring in the projection (`toXYs`) – for one going round a pole (`turnsRoundPole`),
-   * closed round that pole: on to its first point as many turns on, along the pole as many turns
-   * back. What the ring holds is then the polygon (the cap round that pole); the edges added lie in
-   * it, so no point outside it is nearer to them than to the polygon's own.
+   * closed round that pole from its point nearest the pole: on to that point as many turns on, to
+   * the pole there, along the pole as many turns back and to the point again. What the ring holds is
+   * then the polygon (the cap round that pole), whatever point its list starts at: no edge comes
+   * nearer the pole than that point (each is straight in latitude and longitude), so the edges added
+   * lie in the cap – and no point outside it is nearer to them than to the polygon's own.
    */
   ringXYs(polygon: readonly LatLon[]): XY[] {
     return this.roundPole(this.toXYs(polygon), polygon);
   }
 
-  /** `ring` – a polygon's points as `toXYs` gives them – closed round the pole the polygon goes round (as it is for one going round none; see `ringXYs`). */
+  /**
+   * `ring` – a polygon's points as `toXYs` gives them – closed round the pole the polygon goes round
+   * (as it is for one going round none; see `ringXYs`), in place: it then starts at the point
+   * nearest that pole (the first of those as near), the points before it on after the last, as many
+   * turns on.
+   */
   roundPole(ring: XY[], polygon: readonly LatLon[]): XY[] {
     const turns = turnsRoundPole(polygon);
     if (turns === 0 || ring.length < 3) return ring;
+    const south = poleOf(polygon) < 0;
+    let m = 0;
+    for (let i = 1; i < ring.length; i++) if (south ? ring[i]!.y < ring[m]!.y : ring[i]!.y > ring[m]!.y) m = i;
+    const shift = turns * this.turn;
+    for (const p of ring.splice(0, m)) ring.push({ x: p.x + shift, y: p.y });
     const { x, y } = ring[0]!;
-    const back = x + turns * this.turn;
-    const pole = (poleOf(polygon) - this.ref.lat) * this.ky;
+    const back = x + shift;
+    const pole = ((south ? -90 : 90) - this.ref.lat) * this.ky;
     ring.push({ x: back, y }, { x: back, y: pole }, { x, y: pole });
     return ring;
   }

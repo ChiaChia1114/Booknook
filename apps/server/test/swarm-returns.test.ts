@@ -4,7 +4,7 @@
  * the planned way home (they hold at their return altitudes, then above their homes, until all
  * are there) nor when the operator sends them all home in the middle of the mission.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { destinationPoint, haversineDistance, newItemId, type MissionPlan, type SwarmDto } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
 import { api, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
@@ -17,9 +17,11 @@ let owner: Session;
 let call: ReturnType<typeof api>;
 let viewer: Viewer;
 let missionId: string;
-const drones: { id: string; home: { lat: number; lon: number }; client: LinkClient }[] = [];
+const drones: { id: string; home: { lat: number; lon: number }; client: LinkClient; sim: VirtualDrone }[] = [];
 /** Every telemetry update of every drone, on the server's clock. */
 const fixes = new Map<string, { t: number; lat: number; lon: number; alt: number }[]>();
+/** The commands each drone carried out. */
+const taken = new Map<string, string[]>();
 
 /** take-off 30 m → 150 m N → 150 m N + 150 m E → 150 m E → return home. */
 const route = (): MissionPlan => ({
@@ -46,9 +48,16 @@ beforeAll(async () => {
   for (let i = 0; i < 3; i++) {
     const created = (await call('POST', `/api/v2/organisations/${owner.orgId}/drones`, { name: `Row-${i + 1}`, model: 'X4' })).json();
     const home = at(i * 12, 0);
-    const client = new LinkClient({ url: `${s.wsBase}/api/v2/link`, key: created.linkKey, drone: new VirtualDrone({ home, groundAltMsl: 10, seed: 60 + i }), timeScale: 4, telemetryHz: 25 });
+    const sim = new VirtualDrone({ home, groundAltMsl: 10, seed: 60 + i });
+    const handle = sim.handleCommand.bind(sim);
+    taken.set(created.id, []);
+    sim.handleCommand = (command, params) => {
+      taken.get(created.id)!.push(command);
+      return handle(command, params);
+    };
+    const client = new LinkClient({ url: `${s.wsBase}/api/v2/link`, key: created.linkKey, drone: sim, timeScale: 4, telemetryHz: 25 });
     client.start();
-    drones.push({ id: created.id, home, client });
+    drones.push({ id: created.id, home, client, sim });
     fixes.set(created.id, []);
   }
   s.ctx.hub.events.on('telemetry', (_orgId, droneId, t) => {
@@ -59,6 +68,17 @@ beforeAll(async () => {
   await waitFor(() => drones.every((d) => s.ctx.hub.droneState(d.id)?.telemetry), 15_000);
   missionId = (await call('POST', `/api/v2/organisations/${owner.orgId}/missions`, { name: 'Crossing ways home', plan: route() })).json().id;
 }, 30_000);
+
+// Every test flies the same three drones, each from its spot (carried back there – where it landed
+// last time is a few metres off) with a full battery (a battery swap).
+beforeEach(async () => {
+  for (const d of drones) {
+    d.sim.recharge();
+    d.sim.lat = d.home.lat;
+    d.sim.lon = d.home.lon;
+  }
+  await waitFor(() => drones.every((d) => haversineDistance(s.ctx.hub.droneState(d.id)!.telemetry!, d.home) < 0.5), 5_000);
+});
 
 afterAll(async () => {
   viewer?.close();
@@ -105,6 +125,37 @@ function closestApproach(from: number): { distanceM: number; horizontalM: number
   return best;
 }
 
+/**
+ * Switches the drone to HOLD just before it takes its release from its return altitude (its second
+ * hold) – as its pilot's switch would: a resume then goes on with the item it is at, its loiter
+ * there, and it stays. Notes the mission item each `mission_resume` found it at.
+ */
+function holdBeforeSecondRelease(d: (typeof drones)[number]): { resumedAt: number[]; switchedAt: () => number; undo: () => void } {
+  const take = d.sim.handleCommand;
+  const resumedAt: number[] = [];
+  let switchedAt = -1;
+  d.sim.handleCommand = (command, params) => {
+    if (command === 'mission_resume') {
+      const items = d.sim.mission?.items ?? [];
+      const cur = items[d.sim.missionIndex];
+      resumedAt.push(d.sim.missionIndex);
+      const second = cur?.type === 'loiter' && !!cur.unlimited && items.slice(0, d.sim.missionIndex).filter((i) => i.type === 'loiter' && i.unlimited).length === 1;
+      if (switchedAt < 0 && second && d.sim.mode === 'MISSION') {
+        take('mission_pause', {});
+        switchedAt = d.sim.missionIndex;
+      }
+    }
+    return take(command, params);
+  };
+  return {
+    resumedAt,
+    switchedAt: () => switchedAt,
+    undo: () => {
+      d.sim.handleCommand = take;
+    },
+  };
+}
+
 describe('swarm ways home', () => {
   it('flies the planned way home with every member at its own altitude while others move', async () => {
     const org = `/api/v2/organisations/${owner.orgId}`;
@@ -143,6 +194,102 @@ describe('swarm ways home', () => {
     expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(8);
     expect(separationAlerts(from)).toEqual([]);
     for (const d of drones) expect(haversineDistance(s.ctx.hub.droneState(d.id)!.telemetry!, d.home)).toBeLessThan(3);
+  }, 240_000);
+
+  it('releases each member once from each hold on a slow link – none flies home before all are at their return altitudes', async () => {
+    // Commands carried out 0.4 s after they come, progress said 0.3 s after the answer: what a drone
+    // sends meanwhile still shows it at the hold it was just released from, its mission not moved on
+    // – that is not an arrival there again (released twice, it skipped the next hold: it flew home
+    // still climbing, or landed while others crossed above its home – 3.97 m apart).
+    for (const d of drones) {
+      d.client.commandDelayMs = 400;
+      d.client.progressDelayMs = 300;
+    }
+    try {
+      const org = `/api/v2/organisations/${owner.orgId}`;
+      const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Slow link home' })).json();
+      for (const d of drones) taken.set(d.id, []);
+      const from = Date.now();
+      expect((await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' })).json().state).toBe('running');
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(done.members.every((m) => m.state === 'done' && m.syncPassed === 6)).toBe(true);
+      await landed();
+      const updates = swarmUpdates(op.id);
+      for (const passed of [5, 6]) {
+        const held = drones.filter((d) => updates.some((u) => u.members.some((m) => m.droneId === d.id && m.state === 'waiting' && m.syncPassed === passed)));
+        expect(held.length, `held at sync point ${passed}`).toBeGreaterThanOrEqual(drones.length - 1);
+      }
+      // At most one release per sync point (before: one for every update it sent meanwhile).
+      for (const d of drones) expect(taken.get(d.id)!.filter((c) => c === 'mission_resume').length).toBeLessThanOrEqual(6);
+      const closest = closestApproach(from);
+      expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(8);
+      expect(separationAlerts(from)).toEqual([]);
+      for (const d of drones) expect(haversineDistance(s.ctx.hub.droneState(d.id)!.telemetry!, d.home)).toBeLessThan(3);
+    } finally {
+      for (const d of drones) {
+        d.client.commandDelayMs = 0;
+        d.client.progressDelayMs = 0;
+      }
+    }
+  }, 240_000);
+
+  it('releases a member again whose release only took it back to its loiter (switched to HOLD at its hold)', async () => {
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Held at its hold' })).json();
+    const a = drones[0]!;
+    const held = holdBeforeSecondRelease(a);
+    try {
+      const from = Date.now();
+      await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
+      const done = await waitFor(() => swarmUpdates(op.id).find((x) => ['completed', 'failed', 'aborted'].includes(x.state)), 120_000);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(done.members.every((m) => m.state === 'done' && m.syncPassed === 6)).toBe(true);
+      await landed();
+      // Still at its loiter there a while after it answered, its mission not moved on: released
+      // again – once.
+      expect(held.switchedAt()).toBeGreaterThan(0);
+      expect(held.resumedAt.filter((i) => i === held.switchedAt())).toHaveLength(2);
+      const closest = closestApproach(from);
+      expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(8);
+      expect(separationAlerts(from)).toEqual([]);
+      for (const d of drones) expect(haversineDistance(s.ctx.hub.droneState(d.id)!.telemetry!, d.home)).toBeLessThan(3);
+    } finally {
+      held.undo();
+    }
+  }, 240_000);
+
+  it('releases each hold ahead of a member that left the operation once – also when it says its progress after its answer – and again only if a release just took it back to its loiter', async () => {
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Left, progress said late' })).json();
+    await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
+    await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 2)), 60_000);
+    // Paused by hand, it leaves the operation; resumed, it flies its mission on by itself – the
+    // operation's holds ahead of it are released as it reaches them.
+    const b = drones[1]!;
+    expect((await call('POST', `${org}/drones/${b.id}/commands`, { command: 'mission_pause' })).statusCode).toBe(200);
+    await waitFor(() => swarmUpdates(op.id).find((u) => u.members.find((m) => m.droneId === b.id)?.state === 'detached'), 5_000);
+    // It says where it is in its mission 0.3 s after it answered the command that moved it on: what
+    // it sends meanwhile still shows it at the hold it was just released from – not a new arrival
+    // there (released again, it skipped the next hold: its climb to its return altitude).
+    b.client.progressDelayMs = 300;
+    // Switched to HOLD at its return altitude just before it takes its release there: that release
+    // only takes it back to its loiter – a while after it answered, still there, it is released
+    // again.
+    const held = holdBeforeSecondRelease(b);
+    try {
+      expect((await call('POST', `${org}/drones/${b.id}/commands`, { command: 'mission_resume' })).statusCode).toBe(200);
+      await landed();
+      // Its own resume, then the holds ahead – the last waypoint, its return altitude (twice),
+      // above its home.
+      expect(held.resumedAt).toHaveLength(5);
+      expect(held.switchedAt()).toBeGreaterThan(0);
+      expect(held.resumedAt.filter((i) => i === held.switchedAt())).toHaveLength(2);
+      expect(haversineDistance(s.ctx.hub.droneState(b.id)!.telemetry!, b.home)).toBeLessThan(3);
+    } finally {
+      b.client.progressDelayMs = 0;
+      held.undo();
+    }
   }, 240_000);
 
   it('sends every member home on its own altitude when the operator returns them all mid-mission', async () => {

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { destinationPoint, haversineDistance, newItemId, type MissionPlan, type SwarmDto } from '@athena-sky/shared';
+import { destinationPoint, haversineDistance, lonSpan, missionPath, newItemId, normalizeLon, spanRefusal, type MissionPlan, type SwarmDto } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
 import { addMember, api, recordCommands, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
@@ -103,6 +103,38 @@ describe('swarm operations', () => {
     // Validation: unknown mission, too few drones.
     expect((await call('POST', `/api/v2/organisations/${owner.orgId}/swarms/preview`, body({ droneIds: [drones[0]!.id] }))).statusCode).toBe(400);
     expect((await call('POST', `/api/v2/organisations/${owner.orgId}/swarms/preview`, body({ missionId: drones[0]!.id }))).statusCode).toBe(404);
+  });
+
+  it('a route that cannot be checked (going on round a pole more than twice) is listed with what uploading would refuse', async () => {
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    // 42° a leg west at 89.9°S: 18 legs, 756° of longitude.
+    const spiral = Array.from({ length: 19 }, (_, i) => ({ lat: -89.9, lon: normalizeLon(-42 * i) }));
+    const plan: MissionPlan = {
+      ...basePlan(),
+      home: { ...spiral[0]!, alt: 0 },
+      items: [{ id: newItemId(), type: 'takeoff', alt: 12 }, ...spiral.slice(1).map((q) => ({ id: newItemId(), type: 'waypoint' as const, ...q, alt: 12 })), { id: newItemId(), type: 'land' }],
+    };
+    const gyreId = (await call('POST', `${org}/missions`, { name: 'Gyre', plan })).json().id;
+    try {
+      const res = await call('POST', `${org}/swarms/preview`, body({ missionId: gyreId }));
+      expect(res.statusCode, res.body).toBe(200);
+      const p = res.json();
+      // Each drone's route, flown from where it is: not checked, saying why – listed with what
+      // uploading would refuse (its mission is not valid either).
+      expect(p.airspace).toEqual([]);
+      const unchecked = p.members.map((m: { droneId: string; name: string; plan: MissionPlan }) => {
+        const span = lonSpan(missionPath(s.ctx.hub.flownFromHere(m.droneId, m.plan)));
+        expect(span).toBeGreaterThan(720);
+        return `Airspace of ${m.name}'s mission not checked: ${spanRefusal('The route', span)}`;
+      });
+      expect(p.errors.filter((e: string) => e.startsWith('Airspace of'))).toEqual(unchecked);
+      expect(p.errors.filter((e: string) => /^Mission of Swarm-\d is not valid: The route goes round a pole \(or the world\) more than twice/.test(e))).toHaveLength(3);
+      const refused = await call('POST', `${org}/swarms`, body({ missionId: gyreId, acceptWarnings: true }));
+      expect(refused.statusCode).toBe(400);
+      expect(refused.json().message).toMatch(/^Mission of Swarm-\d is not valid: /);
+    } finally {
+      await call('DELETE', `${org}/missions/${gyreId}`);
+    }
   });
 
   it('flies a synchronised formation: no drone ever gets more than one sync point ahead', async () => {

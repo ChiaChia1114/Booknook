@@ -467,7 +467,7 @@ export function SwarmPanel({
                   </div>
                 ))}
                 <div data-testid="swarm-airspace" className="col" style={{ gap: 4 }}>
-                  {preview.airspace.every((a) => a.verdict === 'clear') ? (
+                  {preview.airspace.length === preview.members.length && preview.airspace.every((a) => a.verdict === 'clear') ? (
                     <div className="small muted">Airspace: clear for every drone.</div>
                   ) : (
                     preview.airspace

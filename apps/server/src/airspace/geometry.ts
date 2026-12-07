@@ -1,5 +1,5 @@
 import type { AirspaceZoneDto, AuthGeometry, ConflictDto, ZoneGeometry, ZoneType } from '@athena-sky/shared';
-import { MAX_LON_SPAN, isValidLatLon, lonSpan, polygonAreaM2, type LatLon, type Shape } from '@athena-sky/shared';
+import { MAX_LON_SPAN, isValidLatLon, lonSpan, polygonAreaM2, spanRefusal, type LatLon, type Shape } from '@athena-sky/shared';
 import { badRequest } from '../lib/errors';
 import { runAtOnce, type Steps } from '../lib/slice';
 import { PreparedVolume } from './volume';
@@ -36,7 +36,7 @@ const pts = (v: unknown, min: number, field: string): LatLon[] => {
   // Its edges go the short way round between their ends: one going on round a pole (or the world)
   // more than twice is not a place a drone flies (every check compares it at each turn).
   const span = lonSpan(out);
-  if (span > MAX_LON_SPAN) throw badRequest(`${field} goes round a pole (or the world) more than twice: its points span ${Math.round(span)}° of longitude, each the short way round from the one before (at most ${MAX_LON_SPAN}°)`);
+  if (span > MAX_LON_SPAN) throw badRequest(spanRefusal(field, span));
   return out;
 };
 

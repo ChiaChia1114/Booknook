@@ -13,3 +13,6 @@ parentPort!.on('message', (m: { id: number; task: TaskName; input: unknown }) =>
     parentPort!.postMessage({ id: m.id, error: { message: e.message, status: told ? (e.status as number) : 500, code: told ? (e.code as string) : 'internal_error' } });
   }
 });
+
+// Started: a computation's time counts from now (see planner.ts).
+parentPort!.postMessage({ ready: true });

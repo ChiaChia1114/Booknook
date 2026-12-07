@@ -71,4 +71,17 @@ describe('the planning worker', () => {
     expect(slow).toMatchObject({ status: 503, message: 'The computation took too long – plan fewer waypoints or a smaller area' });
     expect(JSON.parse((await planner.run('generate', orbit, 'user:a')).json).items.length).toBeGreaterThan(5);
   }, 60_000);
+
+  it("counts a computation's time from when its worker has started – starting one is not the computation's", async () => {
+    // Starting a worker (loading the planning code) takes longer than this – here about 150 ms, more
+    // when the machine is busy: counted from before that, every computation on a new worker (the
+    // first, the next after one was stopped) would be stopped.
+    planner = new Planner(log, 100);
+    expect(JSON.parse((await planner.run('generate', orbit, 'user:a')).json).items.length).toBeGreaterThan(5);
+    expect(await planner.run('optimize', reorder(300), 'user:a').catch((e) => e)).toMatchObject({ status: 503 });
+    // On the worker started after it, the time limit holds all the same …
+    expect(await planner.run('optimize', reorder(300), 'user:a').catch((e) => e)).toMatchObject({ status: 503 });
+    // … and the next one is computed.
+    expect(JSON.parse((await planner.run('generate', orbit, 'user:a')).json).items.length).toBeGreaterThan(5);
+  }, 60_000);
 });

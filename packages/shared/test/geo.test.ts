@@ -8,6 +8,7 @@ import {
   copyShifts,
   destinationPoint,
   distancePointToPolylineM,
+  distancePointToSegmentM,
   EARTH_RADIUS_M,
   haversineDistance,
   initialBearing,
@@ -436,6 +437,146 @@ describe('round a pole', () => {
     expect(pointInPolygon({ lat: -89, lon: 10 }, arctic)).toBe(false);
     expect(polygonAreaM2(arctic) / capArea).toBeCloseTo(1, 7);
     expect(bboxOf(arctic, true)).toEqual(box(84, 90, -180, 180));
+  });
+
+  it('takes a cap with a bay across the meridian of a corner the same whatever corner its list starts at', () => {
+    // The round-57 review's zone round the South Pole along 80°S, with a bay from 10°W to 10°E down
+    // to 84°S – across the meridian of its corner at 0° – and its geofence, the bay down to 87°S.
+    // Earlier releases closed the cap along the meridian of the first corner listed: through the bay.
+    const capWithBay = (floor: number): LatLonT[] => [
+      { lat: -80, lon: 0 },
+      { lat: -80, lon: 120 },
+      { lat: -80, lon: -120 },
+      { lat: -80, lon: -10 },
+      { lat: floor, lon: -10 },
+      { lat: floor, lon: 10 },
+      { lat: -82, lon: 10 },
+    ];
+    for (const [floor, inBay, inCap] of [
+      // In the bay (out of the cap): either side of 0°; in the cap: south of the bay, the strip
+      // between the bay and 80°S east of 0°, and the rest south of 80°S.
+      [-84, [[-83, 5], [-83, -5], [-82.5, 0], [-83.9, 9], [-80.5, -9.5]], [[-85, 0], [-86, 5], [-80.5, 5], [-82, 60], [-89, 170]]],
+      [-87, [[-84, 3], [-85, 6], [-83, 8], [-84.5, 2], [-84, -1]], [[-88, 0], [-80.4, 3], [-81, 100]]],
+    ] as [number, [number, number][], [number, number][]][]) {
+      const ring = capWithBay(floor);
+      // The distance from a point outside: to the nearest of its own edges.
+      const ownEdgesM = (p: LatLonT) => Math.min(...ring.map((a, i) => distancePointToSegmentM(p, a, ring[(i + 1) % ring.length]!)));
+      const area = polygonAreaM2(ring);
+      let orders = 0;
+      for (const drawn of [ring, [...ring].reverse()]) {
+        for (let i = 0; i < drawn.length; i++) {
+          const polygon = [...drawn.slice(i), ...drawn.slice(0, i)];
+          // Each edge cut in five: the same edges – enough of them for pointShapeDistance's band index.
+          const fine = polygon.flatMap((a, j) => {
+            const b = polygon[(j + 1) % polygon.length]!;
+            const d = normalizeLonOf(b.lon - a.lon);
+            return [0, 1, 2, 3, 4].map((k) => ({ lat: a.lat + ((b.lat - a.lat) * k) / 5, lon: normalizeLonOf(a.lon + (d * k) / 5) }));
+          });
+          const label = `${floor} from ${JSON.stringify(polygon[0])} ${drawn === ring ? 'east' : 'west'}`;
+          expect(Math.abs(turnsRoundPole(polygon)), label).toBe(1);
+          expect(polygonAreaM2(polygon) / area, label).toBeCloseTo(1, 9);
+          for (const corners of [polygon, fine]) {
+            const zone: Shape = { kind: 'polygon', polygon: corners };
+            for (const [lat, lon] of inBay) {
+              const p = { lat, lon };
+              const m = ownEdgesM(p);
+              expect(m).toBeGreaterThan(1000);
+              expect(pointInPolygon(p, corners), `${label} ${lat} ${lon}`).toBe(false);
+              expect(shapeDistanceM(zone, { kind: 'point', point: p, radiusM: 0 }) / m, `${label} ${lat} ${lon}`).toBeCloseTo(1, 7);
+              expect(shapeDistanceM({ kind: 'point', point: p, radiusM: 0 }, zone) / m, `${label} ${lat} ${lon}`).toBeCloseTo(1, 7);
+              expect(pointShapeDistance(zone)(p) / m, `${label} ${lat} ${lon}`).toBeCloseTo(1, 7);
+              expect(pointShapeDistance(zone, 300_000)(p) / m, `${label} ${lat} ${lon}`).toBeCloseTo(1, 7);
+            }
+            for (const [lat, lon] of inCap) {
+              const p = { lat, lon };
+              expect(pointInPolygon(p, corners), `${label} ${lat} ${lon}`).toBe(true);
+              expect(shapeDistanceM(zone, { kind: 'point', point: p, radiusM: 0 }), `${label} ${lat} ${lon}`).toBeLessThanOrEqual(0);
+              expect(pointShapeDistance(zone, 0)(p), `${label} ${lat} ${lon}`).toBeLessThanOrEqual(0);
+            }
+            // A line along the bay stays out of the cap.
+            const along: Shape = { kind: 'line', line: inBay.map(([lat, lon]) => ({ lat, lon })), radiusM: 100 };
+            expect(shapeDistanceM(zone, along), label).toBeGreaterThan(1000);
+            expect(shapeDistanceM(along, zone), label).toBeGreaterThan(1000);
+          }
+          orders++;
+        }
+      }
+      expect(orders).toBe(14);
+    }
+  });
+
+  it('random caps with a bay across the meridian of a corner: in them as the meridian to the pole crosses their edges – from any corner, either way, round either pole', () => {
+    let seed = 58;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+    /**
+     * Whether a point is in a polygon going round a pole as the meridian from the point to that pole
+     * crosses its edges – each straight in latitude and longitude, the short way round between its
+     * ends: an even number of times (the pole is in it).
+     */
+    const inCap = (p: LatLonT, ring: LatLonT[], south: boolean): boolean => {
+      let crossings = 0;
+      for (let i = 0; i < ring.length; i++) {
+        const a = ring[i]!;
+        const b = ring[(i + 1) % ring.length]!;
+        const d = normalizeLonOf(b.lon - a.lon);
+        if (d === 0) continue;
+        // How far along the edge the point's meridian is (from 0 up to 1 where it crosses it).
+        const t = (d > 0 ? (((p.lon - a.lon) % 360) + 360) % 360 : (((a.lon - p.lon) % 360) + 360) % 360) / Math.abs(d);
+        if (t >= 1) continue;
+        const lat = a.lat + (b.lat - a.lat) * t;
+        if (south ? lat < p.lat : lat > p.lat) crossings++;
+      }
+      return crossings % 2 === 0;
+    };
+    let checked = 0;
+    let bays = 0;
+    for (let k = 0; k < 60; k++) {
+      // Along `top` from `lon0` east round to `w` short of it, down to `floor`, on east to `u` past
+      // it, up to `back` and back to the first corner: a bay across the first corner's meridian.
+      const lon0 = rnd() * 360 - 180;
+      const top = -(70 + rnd() * 8);
+      const w = 5 + rnd() * 55;
+      const u = 5 + rnd() * 55;
+      const floor = top - (2 + rnd() * 4);
+      const back = floor + (top - 1 - floor) * (0.1 + 0.8 * rnd());
+      const east: LatLonT[] = [{ lat: top, lon: lon0 }, { lat: top, lon: lon0 + 65 }];
+      const legs = Math.ceil((295 - w) / 50);
+      for (let i = 1; i <= legs; i++) east.push({ lat: top + (rnd() - 0.5), lon: lon0 + 65 + ((295 - w) * i) / legs });
+      east.push({ lat: floor, lon: lon0 + 360 - w }, { lat: floor, lon: lon0 + 360 + u }, { lat: back, lon: lon0 + 360 + u });
+      const south = east.map((p) => ({ lat: p.lat, lon: normalizeLonOf(p.lon) }));
+      for (const ring of [south, south.map((p) => ({ lat: -p.lat, lon: p.lon }))]) {
+        const s = ring[0]!.lat < 0;
+        const ownEdgesM = (p: LatLonT) => Math.min(...ring.map((a, i) => distancePointToSegmentM(p, a, ring[(i + 1) % ring.length]!)));
+        // Any corner first, drawn either way.
+        const i = Math.floor(rnd() * ring.length);
+        const drawn = rnd() < 0.5 ? ring : [...ring].reverse();
+        const polygon = [...drawn.slice(i), ...drawn.slice(0, i)];
+        const zone: Shape = { kind: 'polygon', polygon };
+        const distance = pointShapeDistance(zone);
+        expect(Math.abs(turnsRoundPole(polygon))).toBe(1);
+        expect(polygonAreaM2(polygon) / polygonAreaM2(ring)).toBeCloseTo(1, 9);
+        for (let j = 0; j < 40; j++) {
+          // Anywhere near its edges – half of them in or round the bay.
+          const lat = j % 2 ? floor - 0.9 + rnd() * (top + 1 - floor + 0.9) : floor - 0.5 + rnd() * (top - floor + 1);
+          const lon = j % 2 ? rnd() * 360 - 180 : normalizeLonOf(lon0 - w - 2 + rnd() * (w + u + 4));
+          const p = { lat: s ? lat : -lat, lon };
+          const truth = inCap(p, ring, s);
+          expect(pointInPolygon(p, polygon), `${k} ${JSON.stringify(p)}`).toBe(truth);
+          const d = distance(p);
+          if (truth) expect(d, `${k} ${JSON.stringify(p)}`).toBeLessThanOrEqual(0);
+          else {
+            const m = ownEdgesM(p);
+            expect(Math.abs(d - m), `${k} ${JSON.stringify(p)}`).toBeLessThan(1e-3);
+            expect(Math.abs(shapeDistanceM(zone, { kind: 'point', point: p, radiusM: 0 }) - m), `${k} ${JSON.stringify(p)}`).toBeLessThan(1e-3);
+            if (normalizeLonOf(p.lon - lon0) > -w && normalizeLonOf(p.lon - lon0) < u && Math.abs(p.lat) > Math.abs(back) + 0.2) bays++;
+          }
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBe(60 * 2 * 40);
+    // Many of the points outside were in a bay.
+    expect(bays).toBeGreaterThan(200);
   });
 
   it('random shapes far north and south, going on round the pole: as their nearest pair of edges, from either end', () => {

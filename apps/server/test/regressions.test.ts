@@ -4,9 +4,11 @@
  * live-socket authorisation, analytics range cap, IPv6 SSRF) and for the pluggable
  * airspace providers.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
+import { Readable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -17,12 +19,12 @@ import { LogFormatError, normalizeCsv, normalizeLog } from '../src/flights/inges
 import { analyzeFlight } from '../src/flights/analysis';
 import { assertPublicTarget, isPrivateAddress, safeFetch } from '../src/lib/net';
 import { loadConfig, parseAirspaceFeeds, trustProxyOf } from '../src/config';
-import { FileStorage } from '../src/lib/storage';
+import { FileStorage, SYNC_EVERY_BYTES } from '../src/lib/storage';
 import { feedOrigin, type GeoJsonFeedProvider } from '../src/airspace/providers';
 import { isoInstant } from '../src/lib/util';
 import { AUTH_SELECT } from '../src/airspace/airspace-service';
 import { Db, type Param } from '../src/db/database';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { addMember, api, cookieHeader, multipart, signup, startServer, undoMigration26, undoMigration28, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
@@ -91,6 +93,47 @@ describe('data files are private to the server user', () => {
       expect(statSync(storage.abs(f.storagePath)).mode & 0o777).toBe(0o600);
       expect(statSync(join(dir, 'files', 'firmware')).mode & 0o777).toBe(0o700);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('a big stored file is put on disk as it is written – never all of it at once later', () => {
+  it('syncs its data every 4 MB and at its end – keeping its content, size and hash', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'athena-sync-'));
+    // The file handles' own sync, seen with the size of the file at each call.
+    const probe = await open(join(dir, 'probe'), 'w');
+    const proto = Object.getPrototypeOf(probe) as { datasync(this: FileHandle): Promise<void> };
+    await probe.close();
+    const datasync = proto.datasync;
+    const synced: number[] = [];
+    const spy = vi.spyOn(proto, 'datasync').mockImplementation(async function (this: FileHandle) {
+      synced.push((await this.stat()).size);
+      return datasync.call(this);
+    });
+    try {
+      const MB = 1_048_576;
+      expect(SYNC_EVERY_BYTES).toBe(4 * MB);
+      // 19 MB coming in 64 KiB at a time (as an upload does).
+      const data = Buffer.alloc(19 * MB);
+      for (let i = 0; i < data.length; i += 4096) data.writeUInt32LE(i, i);
+      const chunks = function* () {
+        for (let at = 0; at < data.length; at += 65_536) yield data.subarray(at, at + 65_536);
+      };
+      const storage = new FileStorage(dir);
+      const f = await storage.save('logs', Readable.from(chunks()), 20 * MB);
+      expect(synced).toEqual([4 * MB, 8 * MB, 12 * MB, 16 * MB, 19 * MB]);
+      expect(f.size).toBe(data.length);
+      expect(f.sha256).toBe(createHash('sha256').update(data).digest('hex'));
+      expect(readFileSync(storage.abs(f.storagePath)).equals(data)).toBe(true);
+      expect(statSync(storage.abs(f.storagePath)).mode & 0o777).toBe(0o600);
+      // Too big: refused, and nothing is left.
+      synced.length = 0;
+      await expect(storage.save('logs', Readable.from(chunks()), 10 * MB)).rejects.toThrow('File exceeds the 10 MB limit');
+      expect(synced).toEqual([4 * MB, 8 * MB]);
+      expect(readdirSync(join(dir, 'files', 'logs'))).toEqual([f.storagePath.split('/')[1]]);
+    } finally {
+      spy.mockRestore();
       rmSync(dir, { recursive: true, force: true });
     }
   });

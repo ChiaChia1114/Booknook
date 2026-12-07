@@ -369,6 +369,54 @@ describe('airspace round a pole', () => {
     expect(await issues([{ lat: -87, lon: 10 }, { lat: -84, lon: 60 }, { lat: -87, lon: 120 }])).toEqual(expect.arrayContaining([expect.stringMatching(/outside the geofence/)]));
   });
 
+  it('takes a zone or a geofence round a pole with a bay across the meridian of a corner the same whatever corner its list starts at', async () => {
+    const una = await signup(s.app, { name: 'Una Notch' });
+    const p = api(s.app, una);
+    const org = `/api/v2/organisations/${una.orgId}`;
+    const drone = (await p('POST', `${org}/drones`, { name: 'Prion', model: 'X4' })).json().id as string;
+    const now = Date.now();
+    const window = { maxAltM: 40, startAt: new Date(now).toISOString(), endAt: new Date(now + 1_800_000).toISOString() };
+    const check = async (lat: number, lon: number) => (await p('POST', `${org}/airspace/check`, { geometry: { kind: 'cylinder', center: { lat, lon }, radiusM: 50 }, ...window })).json();
+    const at = async (lat: number, lon: number) => (await s.ctx.utm.detectWhenReady(una.orgId, drone, 'Prion', tel({ lat, lon }), Date.now())).map((d) => `${d.code}:${d.level}`);
+    // The round-57 review's area round the South Pole along 80°S, with a bay from 10°W to 10°E down
+    // to `floor` – across the meridian of its corner at 0° (earlier releases closed it along the
+    // meridian of the first corner listed: through the bay).
+    const capWithBay = (floor: number) => [
+      { lat: -80, lon: 0 },
+      { lat: -80, lon: 120 },
+      { lat: -80, lon: -120 },
+      { lat: -80, lon: -10 },
+      { lat: floor, lon: -10 },
+      { lat: floor, lon: 10 },
+      { lat: -82, lon: 10 },
+    ];
+    const orders = (ring: { lat: number; lon: number }[]) => [ring, [...ring].reverse()].flatMap((r) => r.map((_, i) => [...r.slice(i), ...r.slice(0, i)]));
+    for (const polygon of orders(capWithBay(-84))) {
+      const made = await p('POST', `${org}/airspace/zones`, { name: 'Notched', type: 'prohibited', geometry: { kind: 'polygon', polygon }, floorM: 0, ceilingM: 1000 });
+      expect(made.statusCode).toBe(201);
+      const label = JSON.stringify(polygon[0]);
+      // In the bay, either side of 0°: clear; south of it and in the strip east of 0°: in the zone.
+      for (const [lat, lon] of [[-83, 5], [-83, -5]]) expect(await check(lat, lon), `${label} ${lat} ${lon}`).toEqual({ verdict: 'clear', conflicts: [] });
+      for (const [lat, lon] of [[-85, 0], [-80.5, 5]]) expect((await check(lat, lon)).conflicts.map((c: { name: string }) => c.name), `${label} ${lat} ${lon}`).toEqual(['Notched']);
+      // A drone in the bay: neither in the zone nor near it; south of the bay: in it.
+      expect(await at(-83, 5), label).toEqual([]);
+      expect(await at(-85, 3), label).toEqual(['zone_infringement:critical']);
+      expect((await p('DELETE', `${org}/airspace/zones/${made.json().id}`)).statusCode).toBeLessThan(300);
+    }
+    // A mission flying in the bay of a geofence (down to 87°S) is outside it – whatever corner the
+    // fence's list starts at; one south of the bay is inside it.
+    const outside = async (polygon: { lat: number; lon: number }[], points: { lat: number; lon: number }[]) => {
+      const plan = { home: { ...points[0]!, alt: 0 }, items: [{ type: 'takeoff', alt: 40 }, ...points.map((q) => ({ type: 'waypoint', ...q, alt: 50 })), { type: 'land' }], rallyPoints: [], geofence: { polygon, maxAlt: null, action: 'rtl' }, defaultSpeed: 10, defaultAlt: 50 };
+      const m = await p('POST', `${org}/missions`, { name: 'Bay', plan });
+      expect(m.statusCode).toBe(201);
+      return ((await p('GET', `${org}/missions/${m.json().id}/validate`)).json().issues as { message: string }[]).filter((i) => /outside the geofence/.test(i.message)).length;
+    };
+    for (const polygon of orders(capWithBay(-87))) {
+      expect(await outside(polygon, [{ lat: -84, lon: 3 }, { lat: -85, lon: 6 }, { lat: -83, lon: 8 }, { lat: -84.5, lon: 2 }]), JSON.stringify(polygon[0])).toBeGreaterThanOrEqual(4);
+      expect(await outside(polygon, [{ lat: -88, lon: 3 }, { lat: -88, lon: 60 }, { lat: -81, lon: 100 }]), JSON.stringify(polygon[0])).toBe(0);
+    }
+  });
+
   it('refuses a shape going round a pole (or the world) more than twice – every check compares it at each turn', async () => {
     const pia = await signup(s.app, { name: 'Sol Spiral' });
     const p = api(s.app, pia);
@@ -390,5 +438,56 @@ describe('airspace round a pole', () => {
     const twice = await p('POST', `${org}/airspace/check`, { geometry: { kind: 'corridor', line: spiral.slice(0, 18), widthM: 100 }, ...window });
     expect(twice.statusCode).toBe(200);
     expect(twice.json().verdict).toBe('clear');
+    // A mission flying it, or fenced by it: not valid (not sent to a drone); its airspace check
+    // refused – and the start of one loaded before (a drone's start is checked again).
+    const plan = (route: typeof spiral, fence: typeof spiral | null) => ({
+      home: { ...route[0]!, alt: 0 },
+      items: [{ type: 'takeoff', alt: 40 }, ...route.slice(1).map((q) => ({ type: 'waypoint', ...q, alt: 50 })), { type: 'land' }],
+      rallyPoints: [],
+      geofence: fence ? { polygon: fence, maxAlt: null, action: 'rtl' } : null,
+      defaultSpeed: 10,
+      defaultAlt: 50,
+    });
+    const drone = (await p('POST', `${org}/drones`, { name: 'Gyre', model: 'X4' })).json().id as string;
+    const coil = [...spiral, ...[...spiral].reverse().map((q) => ({ lat: -85, lon: q.lon }))];
+    for (const [route, fence, what] of [
+      [spiral, null, 'The route'],
+      [spiral.slice(0, 3), coil, 'The geofence'],
+    ] as [typeof spiral, typeof spiral | null, string][]) {
+      const m = (await p('POST', `${org}/missions`, { name: what, plan: plan(route, fence) })).json();
+      const issues = (await p('GET', `${org}/missions/${m.id}/validate`)).json().issues as { level: string; message: string }[];
+      const message = `${what} goes round a pole (or the world) more than twice: its points span 756° of longitude, each the short way round from the one before (at most 720°)`;
+      expect(issues.filter((i) => i.level === 'error').map((i) => i.message)).toEqual([message]);
+      const upload = await p('POST', `${org}/missions/${m.id}/upload`, { droneId: drone });
+      expect(upload.statusCode).toBe(400);
+      expect(upload.json().message).toBe(`Mission is not valid: ${message}`);
+      const check = await p('POST', `${org}/missions/${m.id}/airspace-check`, {});
+      if (fence) expect(check.statusCode).toBe(200);
+      else {
+        expect(check.statusCode).toBe(400);
+        expect(check.json().message).toBe(message);
+        await expect(s.ctx.hub.missionStartCheck!(pia.orgId, drone, plan(route, null) as never, pia.userId)).rejects.toThrow(message);
+      }
+    }
+    // Twice round at most: valid.
+    const valid = (await p('POST', `${org}/missions`, { name: 'Twice', plan: plan(spiral.slice(0, 18), null) })).json();
+    expect(((await p('GET', `${org}/missions/${valid.id}/validate`)).json().issues as { level: string }[]).filter((i) => i.level === 'error')).toEqual([]);
+    expect((await p('POST', `${org}/missions/${valid.id}/airspace-check`, {})).statusCode).toBe(200);
+    // Imported (GeoJSON, as an external feed reads it): that zone skipped, saying why – the others imported.
+    const line = (q: typeof spiral) => q.map((x) => [x.lon, x.lat]);
+    const imported = await p('POST', `${org}/airspace/zones/import`, {
+      geojson: {
+        type: 'FeatureCollection',
+        features: [
+          { type: 'Feature', properties: { name: 'Spiral', bufferM: 10 }, geometry: { type: 'LineString', coordinates: line(spiral) } },
+          { type: 'Feature', properties: { name: 'Twice', bufferM: 10 }, geometry: { type: 'LineString', coordinates: line(spiral.slice(0, 18)) } },
+        ],
+      },
+    });
+    expect(imported.statusCode).toBe(201);
+    expect(imported.json()).toMatchObject({
+      imported: 1,
+      skipped: ['Spiral: line goes round a pole (or the world) more than twice: its points span 756° of longitude, each the short way round from the one before (at most 720°)'],
+    });
   });
 });

@@ -6,7 +6,7 @@ import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { ESRI_IMAGERY_URL, SERVER_IMAGERY_URL, clientConfig } from '../lib/client-config';
-import { fitAcross, lonCopies, worldCopies, type MapBounds } from '../lib/map-area';
+import { capOutline, fitAcross, lonCopies, worldCopies, type MapBounds } from '../lib/map-area';
 import { useAuth } from '../state/auth';
 
 /**
@@ -234,11 +234,15 @@ export function MapView(props: MapViewProps) {
     // Lines and areas across the antimeridian drawn across it (see `worldCopies`).
     for (const p of props.polygons ?? []) {
       if (p.points.length < 3) continue;
+      const style = { color: p.color ?? '#f59e0b', weight: 2, dashArray: p.dashed ? '6 6' : undefined };
+      // An area round a pole: closed round it (the cap it holds), outlined along its own edges only.
+      const cap = capOutline(p.points);
       for (const points of worldCopies(p.points, true)) {
-        const poly = L.polygon(points, { color: p.color ?? '#f59e0b', weight: 2, fillOpacity: p.fillOpacity ?? 0.15, dashArray: p.dashed ? '6 6' : undefined });
+        const poly = L.polygon(points, { ...style, stroke: !cap, fillOpacity: p.fillOpacity ?? 0.15 });
         if (p.label) poly.bindTooltip(textContent(p.label));
         poly.addTo(g);
       }
+      if (cap) for (const points of worldCopies(cap)) L.polyline(points, { ...style, interactive: false }).addTo(g);
     }
     for (const c of props.circles ?? []) {
       for (const lon of lonCopies(c.lat, c.lon, c.radiusM)) {

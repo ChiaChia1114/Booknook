@@ -7,7 +7,7 @@
  * being checked never sent after a later stop.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { destinationPoint, distancePointToSegmentM, pointShapeDistance, shapeDistanceM, type LatLon, type Shape, type Telemetry } from '@athena-sky/shared';
+import { destinationPoint, distancePointToSegmentM, lonSpan, missionPath, normalizeLon, pointShapeDistance, shapeDistanceM, spanRefusal, type LatLon, type MissionPlan, type Shape, type Telemetry } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
 import { PreparedVolume } from '../src/airspace/volume';
 import { checkVolumeSteps } from '../src/airspace/geometry';
@@ -247,6 +247,49 @@ describe('distances from a prepared volume', () => {
     }
     expect(inside).toBeGreaterThan(300);
     expect(outside).toBeGreaterThan(300);
+  });
+
+  it('as shapeDistanceM for a cap with a bay across the meridian of a corner – whatever corner its list starts at, either way', () => {
+    // The round-57 review's zone round the South Pole: along 80°S, a bay from 10°W to 10°E down to
+    // 84°S across the meridian of its corner at 0°.
+    const ring = [
+      { lat: -80, lon: 0 },
+      { lat: -80, lon: 120 },
+      { lat: -80, lon: -120 },
+      { lat: -80, lon: -10 },
+      { lat: -84, lon: -10 },
+      { lat: -84, lon: 10 },
+      { lat: -82, lon: 10 },
+    ];
+    const ownEdgesM = (p: LatLon) => Math.min(...ring.map((a, i) => distancePointToSegmentM(p, a, ring[(i + 1) % ring.length]!)));
+    const inBay: LatLon[] = [{ lat: -83, lon: 5 }, { lat: -83, lon: -5 }, { lat: -82.5, lon: 0 }, { lat: -80.5, lon: -9.5 }];
+    const inCap: LatLon[] = [{ lat: -85, lon: 0 }, { lat: -80.5, lon: 5 }, { lat: -82, lon: 60 }];
+    const along: Shape = { kind: 'line', line: inBay, radiusM: 100 };
+    let orders = 0;
+    for (const drawn of [ring, [...ring].reverse()]) {
+      for (let i = 0; i < drawn.length; i++) {
+        const zone: Shape = { kind: 'polygon', polygon: [...drawn.slice(i), ...drawn.slice(0, i)] };
+        const volume = new PreparedVolume(zone);
+        for (const p of inBay) {
+          const point: Shape = { kind: 'point', point: p, radiusM: 0 };
+          const m = ownEdgesM(p);
+          expect(m).toBeGreaterThan(5000);
+          expect(Math.abs(runAtOnce(volume.distanceSteps(point, Infinity)) - m), `${i} ${JSON.stringify(p)}`).toBeLessThan(1e-3);
+          expect(runAtOnce(volume.distanceSteps(point, 1000)), `${i} ${JSON.stringify(p)}`).toBeGreaterThan(1000);
+          expect(Math.abs(runAtOnce(new PreparedVolume(point).distanceSteps(zone, Infinity)) - m), `${i} ${JSON.stringify(p)}`).toBeLessThan(1e-3);
+        }
+        for (const p of inCap) {
+          const point: Shape = { kind: 'point', point: p, radiusM: 0 };
+          expect(runAtOnce(volume.distanceSteps(point, 0)), `${i} ${JSON.stringify(p)}`).toBeLessThanOrEqual(0);
+          expect(runAtOnce(new PreparedVolume(point).distanceSteps(zone, 0)), `${i} ${JSON.stringify(p)}`).toBeLessThanOrEqual(0);
+        }
+        // A corridor along the bay: out of the cap, from either side.
+        expect(runAtOnce(volume.distanceSteps(along, 0)), `${i}`).toBeGreaterThan(5000);
+        expect(runAtOnce(new PreparedVolume(along).distanceSteps(zone, 0)), `${i}`).toBeGreaterThan(5000);
+        orders++;
+      }
+    }
+    expect(orders).toBe(14);
   });
 });
 
@@ -1015,6 +1058,45 @@ describe('a start being checked', () => {
       received.length = 0;
       const only = await call('POST', `${org}/missions/${missionId}/upload`, { droneId });
       expect(only.json()).toEqual({ result: 'accepted', message: null });
+      expect(received).toEqual([]);
+    } finally {
+      drone.handleCommand = handle;
+    }
+  }, 60_000);
+
+  it('a loaded mission going on round a pole more than twice (loaded by an earlier release) is not started – saying why', async () => {
+    const received: string[] = [];
+    const handle = drone.handleCommand.bind(drone);
+    drone.handleCommand = (c, p) => {
+      received.push(c);
+      return handle(c, p);
+    };
+    const me = { id: owner.userId, name: 'Zelda', role: 'owner' as const };
+    const hub = s.ctx.hub;
+    try {
+      await waitFor(() => hub.telemetryOf(droneId)?.inAir === false && !hub.telemetryOf(droneId)?.armed, 30_000);
+      // 42° a leg west at 84.5°S, 18 legs: 756° of longitude – uploads refuse it now (not valid).
+      const spiral = Array.from({ length: 19 }, (_, i) => ({ lat: -84.5, lon: normalizeLon(-42 * i) }));
+      const plan = {
+        home: { ...spiral[0]!, alt: 0 },
+        items: [{ type: 'takeoff', alt: 40 }, ...spiral.slice(1).map((q) => ({ type: 'waypoint', ...q, alt: 50 })), { type: 'land' }],
+        rallyPoints: [],
+        geofence: null,
+        defaultSpeed: 10,
+        defaultAlt: 50,
+      } as unknown as MissionPlan;
+      const gyre = (await call('POST', `${org}/missions`, { name: 'Gyre', plan })).json().id as string;
+      expect((await call('POST', `${org}/missions/${gyre}/upload`, { droneId })).statusCode).toBe(400);
+      // Loaded as an earlier release did (no limit then).
+      expect((await hub.uploadMission(owner.orgId, droneId, me, { id: gyre, name: 'Gyre', plan })).result).toBe('accepted');
+      received.length = 0;
+      const span = lonSpan(missionPath(hub.flownFromHere(droneId, plan)));
+      expect(span).toBeGreaterThan(720);
+      expect(await hub.sendCommand(owner.orgId, droneId, me, 'mission_start')).toEqual({
+        result: 'rejected',
+        delivered: false,
+        message: `The airspace check of "Gyre" failed – ${spanRefusal('The route', span)} – mission_start not sent`,
+      });
       expect(received).toEqual([]);
     } finally {
       drone.handleCommand = handle;

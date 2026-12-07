@@ -23,7 +23,7 @@ import type { Db } from '../db/database';
 import { parseJson } from '../db/database';
 import type { WebhookDispatcher } from '../integrations/webhooks';
 import { audit } from '../lib/audit';
-import { badRequest, conflict, notFound } from '../lib/errors';
+import { HttpError, badRequest, conflict, notFound } from '../lib/errors';
 import { nowIso, uuid } from '../lib/util';
 import { getOrgSettings } from '../orgs/org-service';
 import type { AirspaceService } from '../airspace/providers';
@@ -43,6 +43,13 @@ interface MemberRt extends SwarmMemberDto {
   waitingAt: number | null;
   /** Last command sent by the operation (mode changes shortly after it are expected). */
   commandAt: number;
+  /**
+   * When the drone answered the operation's last command – null until it has: what it says before
+   * that may be from before it took it.
+   */
+  answeredAt: number | null;
+  /** Commands the operation sent it (an answer counts only for the last one). */
+  commands: number;
   airborne: boolean;
   /**
    * In the air by its last telemetry – kept with the member: when its link is lost, the hub has
@@ -136,6 +143,13 @@ export class SwarmService {
       seq: number;
       total: number;
       pending: boolean;
+      /**
+       * The hold (item) last released, until the drone's progress has moved on from it: what it
+       * sends before that – an answer can come before its progress – may still show it there.
+       */
+      releasedAt: number | null;
+      /** When the drone answered its last release (see `releaseHold`). */
+      answeredAt: number;
       at: number;
       /**
        * `Hub.stopsSentTo` of the drone when its holds are released: told to stop since (hold, land,
@@ -219,15 +233,25 @@ export class SwarmService {
   async preview(orgId: string, body: { missionId: string; droneIds: string[]; options: SwarmOptionsDto }): Promise<SwarmPreviewDto> {
     const base = this.loadBase(orgId, body.missionId);
     const r = await this.plan(orgId, base.plan, this.memberInputs(orgId, body.droneIds, false), body.options);
-    // Each drone's airspace check a slice at a time (see lib/slice.ts).
+    // Each drone's airspace check a slice at a time (see lib/slice.ts). A route that cannot be
+    // checked (one going on round a pole more than twice, flown from where the drone is) is listed
+    // with what uploading would refuse – the other drones' checks are still shown.
     const airspace: SwarmPreviewDto['airspace'] = [];
+    const unchecked: string[] = [];
     for (const m of r.members) {
-      const check = await checkMissionAirspaceAsync(this.deps.db, this.deps.airspace, orgId, this.deps.hub.flownFromHere(m.droneId, m.plan), { droneId: m.droneId });
+      let check: AirspaceCheckDto | null;
+      try {
+        check = await checkMissionAirspaceAsync(this.deps.db, this.deps.airspace, orgId, this.deps.hub.flownFromHere(m.droneId, m.plan), { droneId: m.droneId });
+      } catch (e) {
+        if (!(e instanceof HttpError) || e.status !== 400) throw e;
+        unchecked.push(`Airspace of ${m.name}'s mission not checked: ${e.message}`);
+        continue;
+      }
       airspace.push({ droneId: m.droneId, name: m.name, verdict: check?.verdict ?? 'clear', conflicts: check?.conflicts ?? [] });
     }
     return {
       // What uploading would refuse (create checks the same).
-      errors: r.members.flatMap((m) => r.invalid(m).map((message) => `Mission of ${m.name} is not valid: ${message}`)),
+      errors: [...r.members.flatMap((m) => r.invalid(m).map((message) => `Mission of ${m.name} is not valid: ${message}`)), ...unchecked],
       members: r.members.map((m) => ({ droneId: m.droneId, name: m.name, slot: m.slot, plan: m.plan, syncPoints: m.syncPoints, distanceM: m.distanceM, durationS: m.durationS })),
       separation: r.separation
         ? { droneA: r.separation.droneA, droneB: r.separation.droneB, t: r.separation.t, distanceM: r.separation.distanceM, horizontalM: r.separation.horizontalM, verticalM: r.separation.verticalM }
@@ -288,6 +312,8 @@ export class SwarmService {
         syncPoints: m.syncPoints,
         waitingAt: null,
         commandAt: 0,
+        answeredAt: null,
+        commands: 0,
         airborne: false,
         inAir: false,
         holds: m.syncPoints.flatMap((index, ordinal) => {
@@ -562,12 +588,15 @@ export class SwarmService {
     const prev = m.state;
     m.state = next;
     m.commandAt = Date.now();
+    const nth = ++m.commands;
+    m.answeredAt = null;
     // Swarm actions are audited as such (swarm.start, swarm.pause …), not every member command.
     const before = this.deps.hub.stopsSentTo(m.droneId);
     const sending = this.deps.hub.sendCommand(op.orgId, m.droneId, op.actor, command, params, null, { audit: false, swarm: true });
     // Its own stop (sent by now) counted as the operation's – unless a member's came before it.
     if (!moving && m.stops !== undefined && before === m.stops) m.stops = this.deps.hub.stopsSentTo(m.droneId);
     const r = await sending;
+    if (m.commands === nth) m.answeredAt = Date.now();
     const ok = r.result === 'accepted' || r.result === 'completed' || r.result === 'in_progress';
     if (!ok) {
       if (m.state === next) m.state = prev;
@@ -636,7 +665,10 @@ export class SwarmService {
     if (rel) {
       // Another mission was loaded since: its items are not the operation's.
       if (total !== rel.total) this.released.delete(droneId);
-      else rel.seq = seq;
+      else {
+        rel.seq = seq;
+        if (seq !== rel.releasedAt) rel.releasedAt = null;
+      }
     }
     const op = this.opOf(droneId);
     const m = op?.members.find((x) => x.droneId === droneId);
@@ -708,8 +740,15 @@ export class SwarmService {
       if (op.homeward) this.homewardProgress(op, m, t);
       return;
     }
-    // Arrival at a hold (the drone loiters there by itself until released).
-    const hold = m.state === 'flying' ? m.holds.find((h) => h.index === m.seq) : undefined;
+    // Arrival at a hold it has not passed (the drone loiters there by itself until released). What
+    // it sent before it took its release – on a slow link, after the release was sent – still shows
+    // it there, its mission not moved on yet: that hold is not taken again (released twice, the
+    // drone would skip the next one – its climb to its return altitude, or its wait above its home).
+    // Still there a while after it answered, its mission not moved on: the release only took it back
+    // to its loiter there (switched to HOLD there meanwhile, a resume goes on with the item it is
+    // at) – it is released again.
+    const settled = m.answeredAt !== null && Date.now() - m.answeredAt >= MODE_GRACE_MS;
+    const hold = m.state === 'flying' ? m.holds.find((h) => h.index === m.seq && (h.ordinal >= m.syncPassed || settled)) : undefined;
     if (hold && haversineDistance(t, hold) < 3 && Math.abs(t.altRel - hold.alt) < 2) {
       m.syncPassed = Math.max(m.syncPassed, hold.ordinal + 1);
       m.state = 'waiting';
@@ -792,14 +831,22 @@ export class SwarmService {
     // last heard.
     const live = this.deps.hub.droneState(droneId)?.mission;
     const seq = live && live.total === rel.total ? live.seq : rel.seq;
-    const hold = rel.holds.find((h) => h.index === seq);
+    // Released already: what it says before its progress moves on is not a new arrival there – until
+    // a while after it answered: still there then, its mission not moved on, the release only took
+    // it back to its loiter there (or it refused it): it is released again.
+    const hold = rel.holds.find((h) => h.index === seq && (h.index !== rel.releasedAt || Date.now() - rel.answeredAt >= MODE_GRACE_MS));
     if (!hold || haversineDistance(t, hold) >= 3 || Math.abs(t.altRel - hold.alt) >= 2) return;
     // What it sent is old (its uplink is slow): on it goes once it is new.
     if (this.deps.hub.dataLate(droneId)) return;
     rel.pending = true;
+    rel.releasedAt = hold.index;
     void this.deps.hub
       .sendCommand(rel.orgId, droneId, rel.actor, 'mission_resume', {}, null, { audit: false, swarm: true })
-      .finally(() => (rel.pending = false));
+      .finally(() => {
+        rel.pending = false;
+        // Taken or not (a refusal is tried again then – not at every update it sends).
+        rel.answeredAt = Date.now();
+      });
   }
 
   /** Remembers a member leaving its operation in the air, for its holds ahead to be released. */
@@ -811,7 +858,7 @@ export class SwarmService {
     if (!m.holds.some((h) => h.index >= m.seq) || !inAir) return;
     // A stop sent by a member since the operation's own last stop of it is not forgotten (`MemberRt.stops`).
     const stops = m.stops ?? this.deps.hub.stopsSentTo(m.droneId);
-    this.released.set(m.droneId, { orgId: op.orgId, actor: op.actor, holds: m.holds, seq: m.seq, total: m.total, pending: false, at: Date.now(), stops });
+    this.released.set(m.droneId, { orgId: op.orgId, actor: op.actor, holds: m.holds, seq: m.seq, total: m.total, pending: false, releasedAt: null, answeredAt: 0, at: Date.now(), stops });
   }
 
   private detachDrone(droneId: string, reason: string): void {

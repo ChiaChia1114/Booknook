@@ -1,8 +1,8 @@
 import type { AirspaceCheckDto, AirspaceZoneDto, ConflictDto, MissionPlan, Role } from '@athena-sky/shared';
-import { can, maxOf, missionPath, missionStats, type Shape } from '@athena-sky/shared';
+import { MAX_LON_SPAN, can, lonSpan, maxOf, missionPath, missionStats, spanRefusal, type Shape } from '@athena-sky/shared';
 import type { Db } from '../db/database';
 import { audit } from '../lib/audit';
-import { HttpError, forbidden } from '../lib/errors';
+import { HttpError, badRequest, forbidden } from '../lib/errors';
 import { runAtOnce, runSliced, type Steps } from '../lib/slice';
 import { activeReservationsSteps } from './airspace-service';
 import { checkVolumeSteps, verdictOf } from './geometry';
@@ -85,11 +85,14 @@ export async function checkOrgVolumeAsync(...args: Parameters<typeof checkOrgVol
 /**
  * Checks a mission's flight corridor (from take-off, up to its highest point) with
  * `checkOrgVolume`, from now for the mission's estimated duration (×1.5, at least 10 min).
- * Null when the mission has no flight path.
+ * Null when the mission has no flight path; refused (400) for one going on round a pole (or the
+ * world) more than twice, as every shape checked (`MAX_LON_SPAN`; `validateMission` says so too).
  */
 export function* checkMissionAirspaceSteps(db: Db, airspace: AirspaceService, orgId: string, plan: MissionPlan, opts: MissionCheckOptions = {}): Steps<AirspaceCheckDto | null> {
   const path = missionPath(plan);
   if (path.length < 2) return null;
+  const span = lonSpan(path);
+  if (span > MAX_LON_SPAN) throw badRequest(spanRefusal('The route', span));
   const start = opts.startAt ?? new Date();
   const end = opts.endAt ?? new Date(start.getTime() + Math.max(600, missionStats(plan).estimatedTimeS * 1.5) * 1000);
   const conflicts = yield* checkOrgVolumeSteps(db, airspace, orgId, { kind: 'line', line: path, radiusM: opts.bufferM ?? 30 }, 0, maxOf(path.map((p) => p.alt)), { from: start.getTime(), to: end.getTime() }, { droneId: opts.droneId ?? null, zonesAtHand: opts.zonesAtHand });

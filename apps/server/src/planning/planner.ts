@@ -6,7 +6,9 @@
  *
  * Members in turn: the next computation is the next member's who has one waiting (round robin);
  * a member has at most `PER_OWNER` waiting or running (more are refused: 429); one that takes
- * longer than `TIMEOUT_MS` is stopped (503) – the worker is started again for the next.
+ * longer than `TIMEOUT_MS` is stopped (503) – the worker is started again for the next. Its time
+ * counts from when the worker is ready: starting a worker (after one was stopped, or the first)
+ * is not the computation's time.
  */
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +22,8 @@ import type { TaskInput, TaskName, TaskOutput } from './tasks';
 export const PER_OWNER = 2;
 /** The longest a computation may take (ms). */
 export const TIMEOUT_MS = 20_000;
+/** The longest a worker may take to start (ms). */
+const STARTUP_MS = 30_000;
 
 interface Job {
   id: number;
@@ -32,6 +36,8 @@ interface Job {
 
 export class Planner {
   private worker: Worker | null = null;
+  /** The worker said it has started. */
+  private ready = false;
   private running: { job: Job; timer: NodeJS.Timeout } | null = null;
   private readonly queues = new Map<string, Job[]>();
   private readonly counts = new Map<string, number>();
@@ -90,9 +96,14 @@ export class Planner {
     if (!q.length) this.queues.delete(owner);
     this.served.set(owner, ++this.serving);
     const worker = this.worker ?? this.start();
-    const timer = setTimeout(() => this.timedOut(), this.timeoutMs);
+    // A worker still starting: the computation's time begins once it is ready.
+    const timer = this.ready ? this.limit() : setTimeout(() => this.notStarted(), STARTUP_MS);
     this.running = { job, timer };
     worker.postMessage({ id: job.id, task: job.task, input: job.input });
+  }
+
+  private limit(): NodeJS.Timeout {
+    return setTimeout(() => this.timedOut(), this.timeoutMs);
   }
 
   private start(): Worker {
@@ -101,7 +112,19 @@ export class Planner {
     const url = existsSync(fileURLToPath(js)) ? js : new URL('./planning-worker.ts', import.meta.url);
     const w = new Worker(url, url.pathname.endsWith('.ts') ? { execArgv: ['--import', 'tsx'] } : {});
     w.unref();
-    w.on('message', (m: { id: number; result?: unknown; error?: { message: string; status: number; code: string } }) => {
+    this.ready = false;
+    w.on('message', (m: { ready?: boolean; id?: number; result?: unknown; error?: { message: string; status: number; code: string } }) => {
+      if (m.ready) {
+        if (this.worker !== w) return;
+        this.ready = true;
+        // The computation sent to it meanwhile: its time starts now.
+        const r = this.running;
+        if (r) {
+          clearTimeout(r.timer);
+          r.timer = this.limit();
+        }
+        return;
+      }
       const r = this.running;
       if (!r || r.job.id !== m.id) return;
       clearTimeout(r.timer);
@@ -120,6 +143,12 @@ export class Planner {
     });
     this.worker = w;
     return w;
+  }
+
+  /** The worker did not start: the computation fails, the next one gets a new worker. */
+  private notStarted(): void {
+    this.log.error('planning worker did not start');
+    this.fail(new HttpError(500, 'internal_error', 'The computation failed'));
   }
 
   /** Took too long: stopped (the worker with it), the next one gets a new worker. */

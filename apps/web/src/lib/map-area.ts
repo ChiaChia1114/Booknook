@@ -52,38 +52,63 @@ export function bboxParam(a: MapBounds): string {
  */
 const NEAR_ANTIMERIDIAN = 150;
 
+/** Points each the short way round from the one before (`unwrapLon`), as the checks take a shape's edges. */
+function unwrapped(points: [number, number][]): [number, number][] {
+  let prev = points[0]?.[1] ?? 0;
+  return points.map(([lat, lon]): [number, number] => {
+    prev = unwrapLon(lon, prev);
+    return [lat, prev];
+  });
+}
+
+/**
+ * The edges of a polygon going round a pole (`turnsRoundPole`) – each the short way round from the
+ * one before – from its point nearest that pole (the first of those as near; at its own longitude)
+ * on round to that point again, as many turns on: null for one going round none. The map draws them
+ * as its outline (what `worldCopies` adds to close the cap is not an edge).
+ */
+export function capOutline(points: [number, number][]): [number, number][] | null {
+  if (points.length < 3) return null;
+  const flat = unwrapped(points);
+  const lon0 = flat[0]![1];
+  const shift = Math.round((unwrapLon(lon0, flat[flat.length - 1]![1]) - lon0) / 360) * 360;
+  if (shift === 0) return null;
+  const south = poleOf(points.map(([lat, lon]) => ({ lat, lon }))) < 0;
+  let m = 0;
+  for (let i = 1; i < flat.length; i++) if (south ? flat[i]![0] < flat[m]![0] : flat[i]![0] > flat[m]![0]) m = i;
+  const own = Math.round((points[m]![1] - flat[m]![1]) / 360) * 360;
+  const out = [...flat.slice(m), ...flat.slice(0, m).map(([lat, lon]): [number, number] => [lat, lon + shift])].map(([lat, lon]): [number, number] => [lat, lon + own]);
+  out.push([out[0]![0], out[0]![1] + shift]);
+  return out;
+}
+
+/** How far east and west of 0° the map can show what it draws: a little past ±180° (see `NEAR_ANTIMERIDIAN`). */
+const SHOWN = 360 - NEAR_ANTIMERIDIAN;
+
 /**
  * A line's or polygon's (`closed`) points each the short way round from the one before, as the
  * checks take a shape's edges – one across the antimeridian is drawn across it, not round the
- * world; a polygon going round a pole closed round that pole, the cap it holds (`turnsRoundPole`)
- * – and, for one near ±180°, the same a turn the other way too: it shows whichever side of the
- * antimeridian the map shows.
+ * world; a polygon going round a pole closed round that pole, the cap it holds (`turnsRoundPole`):
+ * its edges from its point nearest the pole (`capOutline`), then to the pole and along it back – no
+ * edge comes nearer the pole than that point, so what is added lies in the cap, whatever point the
+ * polygon's list starts at – and the same a turn (or two) east or west wherever that reaches what
+ * the map shows (near ±180°): it shows whichever side of the antimeridian the map shows.
  */
 export function worldCopies(points: [number, number][], closed = false): [number, number][][] {
   if (points.length === 0) return [];
-  let prev = points[0]![1];
+  const cap = closed ? capOutline(points) : null;
+  const pole = poleOf(points.map(([lat, lon]) => ({ lat, lon })));
+  const flat = cap ? [...cap, [pole, cap[cap.length - 1]![1]] as [number, number], [pole, cap[0]![1]] as [number, number]] : unwrapped(points);
   let min = Infinity;
   let max = -Infinity;
-  const flat = points.map(([lat, lon]): [number, number] => {
-    const u = unwrapLon(lon, prev);
-    prev = u;
-    if (u < min) min = u;
-    if (u > max) max = u;
-    return [lat, u];
-  });
-  if (closed && points.length > 2) {
-    const [lat0, lon0] = flat[0]!;
-    const back = unwrapLon(lon0, prev);
-    if (Math.round((back - lon0) / 360) !== 0) {
-      const pole = poleOf(points.map(([lat, lon]) => ({ lat, lon })));
-      flat.push([lat0, back], [pole, back], [pole, lon0]);
-      if (back < min) min = back;
-      if (back > max) max = back;
-    }
+  for (const [, lon] of flat) {
+    if (lon < min) min = lon;
+    if (lon > max) max = lon;
   }
   const out = [flat];
-  if (max > NEAR_ANTIMERIDIAN) out.push(flat.map(([lat, lon]): [number, number] => [lat, lon - 360]));
-  if (min < -NEAR_ANTIMERIDIAN) out.push(flat.map(([lat, lon]): [number, number] => [lat, lon + 360]));
+  for (const k of [-1, 1, -2, 2]) {
+    if (min + 360 * k < SHOWN && max + 360 * k > -SHOWN) out.push(flat.map(([lat, lon]): [number, number] => [lat, lon + 360 * k]));
+  }
   return out;
 }
 

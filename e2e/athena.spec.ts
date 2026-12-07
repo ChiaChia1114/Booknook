@@ -1435,6 +1435,40 @@ test.describe('Athena-sky end-to-end', () => {
     expect(new Set(takeoffs.map((t) => t.droneId)).size).toBe(3);
   });
 
+  test('F9.8c a swarm preview with a drone whose route could not be checked says so – the airspace is not called clear for every drone', async ({ page, consoleErrors }) => {
+    void consoleErrors;
+    await login(page);
+    await page.getByRole('link', { name: 'Real-Time Flights' }).click();
+    await expect(page.getByTestId('video-stack').locator('.vtile')).toHaveCount(3);
+    await page.getByRole('button', { name: /^Swarm/ }).click();
+    const panel = page.getByTestId('swarm-panel');
+    await panel.getByLabel('Swarm mission').selectOption({ label: 'Pipeline corridor patrol' });
+    // The server checked two drones' routes (clear) and not the third's (one going on round a pole
+    // more than twice, flown from where that drone is): it lists why with what uploading would refuse.
+    const unchecked = "Airspace of Heron-3's mission not checked: The route goes round a pole (or the world) more than twice: its points span 878° of longitude, each the short way round from the one before (at most 720°)";
+    await page.route('**/swarms/preview', async (route) => {
+      const res = await route.fetch();
+      const body = await res.json();
+      const rest = (body.airspace as { name: string }[]).filter((a) => a.name !== 'Heron-3');
+      expect(rest).toHaveLength(2);
+      await route.fulfill({ response: res, json: { ...body, errors: [unchecked], airspace: rest.map((a) => ({ ...a, verdict: 'clear', conflicts: [] })) } });
+    });
+    await panel.getByRole('button', { name: 'Preview' }).click();
+    await expect(page.getByTestId('swarm-error')).toHaveText(unchecked);
+    await expect(page.getByTestId('swarm-airspace')).not.toContainText('clear for every drone');
+    await expect(panel.getByRole('button', { name: 'Upload to 3 drones' })).toBeDisabled();
+    // Every drone's route checked and clear: said so.
+    await page.unroute('**/swarms/preview');
+    await page.route('**/swarms/preview', async (route) => {
+      const res = await route.fetch();
+      const body = await res.json();
+      await route.fulfill({ response: res, json: { ...body, errors: [], airspace: (body.airspace as object[]).map((a) => ({ ...a, verdict: 'clear', conflicts: [] })) } });
+    });
+    await panel.getByRole('button', { name: 'Preview' }).click();
+    await expect(page.getByTestId('swarm-airspace')).toHaveText('Airspace: clear for every drone.');
+    await expect(page.getByTestId('swarm-error')).toHaveCount(0);
+  });
+
   test('F9.9 AI vision: detect people and vehicles in the live video, recognise and follow a person', async ({ page, consoleErrors }) => {
     void consoleErrors;
     test.setTimeout(240_000);
@@ -3053,15 +3087,27 @@ test.describe('Athena-sky end-to-end', () => {
     // A failed upload: the dialog's button – disabled while it waited, the planner redrawn by the
     // drones' telemetry meanwhile – has the focus again.
     const uploadUrl = /\/missions\/[^/]+\/upload$/;
+    let uploadsAsked = 0;
     await page.route(uploadUrl, async (route) => {
+      uploadsAsked++;
       await wait(2500);
       await route.fulfill({ status: 500, json: { error: 'internal', message: 'Upload store down' } }).catch(() => undefined);
     });
     const uploadLater = resume.getByRole('button', { name: 'Upload for later' });
-    await uploadLater.focus();
-    await page.keyboard.press('Enter');
+    // Pressed from the keyboard once it can be: on a loaded machine a drone's data can come too late
+    // for a moment – it cannot be chosen then, the button is disabled and the key does nothing.
+    await expect(async () => {
+      if (!uploadsAsked) {
+        await expect(uploadLater).toBeEnabled({ timeout: 1000 });
+        await uploadLater.focus();
+        await expect(uploadLater).toBeFocused({ timeout: 500 });
+        await page.keyboard.press('Enter');
+      }
+      await expect.poll(() => uploadsAsked, { timeout: 2000 }).toBeGreaterThan(0);
+    }).toPass({ timeout: 30_000 });
     await expect(page.locator('.toast.error')).toContainText('Upload store down');
     await expect(uploadLater).toBeFocused();
+    expect(uploadsAsked).toBe(1);
     await page.unroute(uploadUrl);
     await page.keyboard.press('Escape');
     wsDelay = 0;

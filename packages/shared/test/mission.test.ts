@@ -92,6 +92,26 @@ describe('mission validation', () => {
     expect(errors.some((e) => /ceiling/.test(e.message))).toBe(true);
   });
 
+  it('refuses a route or a geofence going round a pole (or the world) more than twice – as every shape checked', () => {
+    // 42° a leg west at 84.5°S: 18 points span 714°, 19 span 756°.
+    const spiral = Array.from({ length: 19 }, (_, i) => ({ lat: -84.5, lon: ((((-42 * i + 180) % 360) + 360) % 360) - 180 }));
+    const flying = (points: typeof spiral, fence: typeof spiral | null): MissionPlan => ({
+      ...emptyPlan(),
+      home: { ...points[0]!, alt: 0 },
+      items: [{ id: 't', type: 'takeoff', alt: 40 }, ...points.slice(1).map((q, i) => ({ id: `w${i}`, type: 'waypoint' as const, ...q, alt: 50 })), { id: 'l', type: 'land' }],
+      geofence: fence ? { polygon: fence, maxAlt: null, action: 'rtl' } : null,
+    });
+    const errors = (plan: MissionPlan) => validateMission(plan).filter((i) => i.level === 'error').map((i) => i.message);
+    const refusal = (what: string, span: number) => `${what} goes round a pole (or the world) more than twice: its points span ${span}° of longitude, each the short way round from the one before (at most 720°)`;
+    expect(errors(flying(spiral, null))).toEqual([refusal('The route', 756)]);
+    expect(errors(flying(spiral.slice(0, 18), null))).toEqual([]);
+    // A fence winding so: refused, and not checked against the route.
+    const coil = [...spiral, ...[...spiral].reverse().map((q) => ({ lat: -85, lon: q.lon }))];
+    expect(errors(flying(spiral.slice(0, 3), coil))).toEqual([refusal('The geofence', 756)]);
+    const ring = (n: number) => [...spiral.slice(0, n), ...spiral.slice(0, n).reverse().map((q) => ({ lat: -85, lon: q.lon }))];
+    expect(errors(flying(spiral.slice(0, 3), ring(18))).filter((m) => /goes round a pole/.test(m))).toEqual([]);
+  });
+
   it('normalizePlan rejects unknown item types and bad coordinates', () => {
     expect(() => normalizePlan({ items: [{ type: 'teleport' }] })).toThrow(/unknown type/);
     expect(() => normalizePlan({ items: [{ type: 'waypoint', lat: 95, lon: 0 }] })).toThrow(/invalid coordinates/);

@@ -37,6 +37,7 @@ import { parseJson, type Db } from '../db/database';
 import type { FlightRecorder } from '../flights/recorder';
 import type { WebhookDispatcher } from '../integrations/webhooks';
 import { audit } from '../lib/audit';
+import { HttpError } from '../lib/errors';
 import { sha256Hex } from '../lib/crypto';
 import { binaryCompare, nowIso, uuid } from '../lib/util';
 import { EventEmitter } from 'node:events';
@@ -1086,7 +1087,8 @@ export class Hub {
             ? reject(`Airspace check blocked for "${m.name}" flown from where ${name} is now – ${blocked}. Upload the mission again to review the conflicts.`)
             : // Everything else considered again, as it is now.
               this.sendCommand(orgId, droneId, user, command, params, origin, { ...options, airspaceChecked: { mission: m, stopsSent } }),
-        () => reject(`The airspace check of "${m.name}" failed – ${command} not sent`),
+        // Its reason when the route is refused (one going on round a pole more than twice).
+        (e) => reject(`The airspace check of "${m.name}" failed${e instanceof HttpError && e.status < 500 ? ` – ${e.message}` : ''} – ${command} not sent`),
       );
       const done = outcome.then(() => undefined);
       this.startChecks.set(droneId, done);
