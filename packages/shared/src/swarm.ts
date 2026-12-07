@@ -588,21 +588,63 @@ export interface SwarmPlanResult {
 const INSTANT = new Set<MissionItem['type']>(['speed', 'photo', 'camera_trigger']);
 
 /**
- * Turns the last sync point into an unlimited loiter (hold on the spot until released) when the
- * mission returns home or lands right after it.
+ * True when the mission returns home or lands right after its last sync point, a waypoint or a
+ * loiter: the members then return home together (see `separateReturns`).
  */
-export function holdAtFinalSyncPoint(plan: MissionPlan, syncPoints: number[]): MissionPlan {
+export function returnsAfterFinalSyncPoint(plan: MissionPlan, syncPoints: number[]): boolean {
   const last = syncPoints[syncPoints.length - 1];
-  if (last === undefined) return plan;
-  const it = plan.items[last]!;
-  if (!isPathPoint(it)) return plan;
-  let next = last + 1;
+  const it = last === undefined ? undefined : plan.items[last];
+  if (!it || !isPathPoint(it)) return false;
+  let next = last! + 1;
   while (next < plan.items.length && INSTANT.has(plan.items[next]!.type)) next++;
   const after = plan.items[next];
-  if (after && after.type !== 'rtl' && after.type !== 'land') return plan;
-  const items = [...plan.items];
-  items[last] = { id: it.id, type: 'loiter', lat: it.lat, lon: it.lon, alt: it.alt ?? plan.defaultAlt, unlimited: true, ...(it.yawDeg !== undefined ? { yawDeg: it.yawDeg } : {}) };
-  return { ...plan, items };
+  return !after || after.type === 'rtl' || after.type === 'land';
+}
+
+/**
+ * Makes every sync point a hold the drone keeps by itself – an unlimited loiter on the spot, left
+ * only when the operation releases it: a member whose data link is lost (or whose release does not
+ * reach it) waits there rather than flying on out of step with the others. A waypoint becomes such
+ * a loiter (an unlimited loiter one without its circle); after a waypoint with a hold time or a
+ * timed loiter one is added at its position (they still hold or circle first), and after the
+ * take-off one above the take-off spot (`home`) at the take-off altitude. Returns the plan and the
+ * sync points' indices in it.
+ */
+export function holdAtSyncPoints(plan: MissionPlan, syncPoints: number[]): { plan: MissionPlan; syncPoints: number[] } {
+  const sync = new Set(syncPoints);
+  const items: MissionItem[] = [];
+  const points: number[] = [];
+  const hold = (id: string, at: LatLon, alt: number, from?: MissionItem): MissionItem => ({
+    id,
+    type: 'loiter',
+    lat: at.lat,
+    lon: at.lon,
+    alt,
+    unlimited: true,
+    ...(from?.yawDeg !== undefined ? { yawDeg: from.yawDeg } : {}),
+    ...(from?.speed !== undefined ? { speed: from.speed } : {}),
+  });
+  plan.items.forEach((it, i) => {
+    if (!sync.has(i)) {
+      items.push(it);
+      return;
+    }
+    if (isPathPoint(it) && (it.type === 'loiter' ? !!it.unlimited : !it.holdS)) {
+      points.push(items.length);
+      items.push(hold(it.id, it as LatLon, it.alt ?? plan.defaultAlt, it));
+      return;
+    }
+    items.push(it);
+    const at = isPathPoint(it) ? (it as LatLon) : it.type === 'takeoff' ? plan.home : null;
+    if (!at) {
+      // Nowhere to hold (a take-off without home): the operation holds the drone after it.
+      points.push(items.length - 1);
+      return;
+    }
+    points.push(items.length);
+    items.push(hold(newItemId(), at, it.alt ?? plan.defaultAlt));
+  });
+  return { plan: { ...plan, items }, syncPoints: points };
 }
 
 /** Minimum planned 3D distance between swarm members below which the plan is flagged. */
@@ -647,19 +689,13 @@ export function swarmCeiling(plans: MissionPlan[], maxAltM = SWARM_RETURN_MAX_AL
   return Math.min(maxAltM, ...plans.map((p) => (p.geofence && p.geofence.maxAlt != null ? p.geofence.maxAlt : Infinity)));
 }
 
-/** True when the plan holds by itself at its last sync point (see `holdAtFinalSyncPoint`). */
-const holdsAtEnd = (p: MissionPlan, syncPoints: number[]) => {
-  const last = syncPoints[syncPoints.length - 1];
-  const it = last === undefined ? undefined : p.items[last];
-  return !!it && it.type === 'loiter' && !!it.unlimited;
-};
-
 /**
  * Replaces each member's final return home (RTL) by explicit legs: climb on the spot to the
  * member's own return altitude (`returnAltitudes`), fly home at it and land – the planned
  * timeline (and its separation check) is what the drones fly.
  *
- * Returning together (`together`: the members hold at their last sync point), the members also
+ * Returning together (`together`: the members hold at their last sync point right before the
+ * return, see `returnsAfterFinalSyncPoint`), the members also
  * hold – unlimited loiters, released together as synchronisation points – once they have reached
  * their return altitudes, and again above their homes: the legs home are flown only while every
  * member is at its own altitude (crossing ways home are vertically separated), and nobody descends
@@ -708,16 +744,18 @@ export function planSwarm(base: MissionPlan, members: SwarmMemberInput[], opts: 
   let plans: MissionPlan[] = members.map((m, i) => ({ ...slots[slotOf[i]!]!, home: { lat: m.position.lat, lon: m.position.lon, alt: base.home?.alt ?? 0 } }));
   const syncWaypoints = opts.mode === 'formation' && opts.syncWaypoints !== false;
   if (syncWaypoints) plans = synchronizeLegSpeeds(plans, { maxSpeedsMs: members.map((m) => m.maxSpeedMs) });
-  const syncPoints = plans.map((p) => swarmSyncPoints(p, { waypoints: syncWaypoints, landing: opts.syncLanding ?? false }));
-  // The return home / landing follows the last sync point immediately, and a hold command
-  // cannot stop a drone that already switched to it: the drones hold there by themselves
-  // (unlimited loiter) until the operation releases them together.
-  plans = plans.map((p, k) => holdAtFinalSyncPoint(p, syncPoints[k]!));
+  const marked = plans.map((p) => swarmSyncPoints(p, { waypoints: syncWaypoints, landing: opts.syncLanding ?? false }));
+  // Returning together: barriers at the return altitudes and above the homes as well.
+  const together = plans.every((p, k) => returnsAfterFinalSyncPoint(p, marked[k]!));
+  // The drones hold at every sync point by themselves (unlimited loiters) until the operation
+  // releases them together: one whose link is lost waits there for the others to wait for it, and
+  // a hold command could not stop a drone that already switched to the return home after it.
+  const held = plans.map((p, k) => holdAtSyncPoints(p, marked[k]!));
+  plans = held.map((h) => h.plan);
+  const syncPoints = held.map((h) => h.syncPoints);
   const maxAlt = opts.maxAltM ?? SWARM_RETURN_MAX_ALT_M;
   // The return legs stay below the altitude limit and below the mission's geofence ceiling.
   const ceiling = swarmCeiling(plans, maxAlt);
-  // Returning together: barriers at the return altitudes and above the homes as well.
-  const together = plans.every((p, k) => holdsAtEnd(p, syncPoints[k]!));
   // Index of the first item of every member's way home (its RTL before `separateReturns`).
   const missionEnd = plans.map((p) => p.items.length - 1);
   const { alts: returnAlts, stepM: returnStep } = returnAltitudes(plans, ceiling);

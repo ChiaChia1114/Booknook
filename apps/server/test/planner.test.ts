@@ -4,6 +4,7 @@
  * the live connections' event loop never held up meanwhile.
  */
 import { afterEach, describe, expect, it } from 'vitest';
+import type { Worker } from 'node:worker_threads';
 import { normalizePlan, type MissionPlan } from '@athena-sky/shared';
 import { PER_OWNER, Planner } from '../src/planning/planner';
 
@@ -83,5 +84,31 @@ describe('the planning worker', () => {
     expect(await planner.run('optimize', reorder(300), 'user:a').catch((e) => e)).toMatchObject({ status: 503 });
     // … and the next one is computed.
     expect(JSON.parse((await planner.run('generate', orbit, 'user:a')).json).items.length).toBeGreaterThan(5);
+  }, 60_000);
+
+  it('a worker that stops by itself (no error) fails its computation at once – the next gets a new worker (round-58 review, polish 3)', async () => {
+    const logged: unknown[] = [];
+    planner = new Planner({ error: (...a: unknown[]) => logged.push(a) } as never);
+    const workerOf = (p: Planner) => (p as unknown as { worker: Worker | null }).worker;
+    expect(JSON.parse((await planner.run('generate', orbit, 'user:a')).json).items.length).toBeGreaterThan(5);
+    const first = workerOf(planner)!;
+    const began = performance.now();
+    const slow = planner.run('optimize', reorder(300), 'user:a').catch((e) => e);
+    // Computing (it takes longer than this): its worker stops – as when its thread is ended.
+    await new Promise((r) => setTimeout(r, 50));
+    await first.terminate();
+    expect(await slow).toMatchObject({ status: 500, message: 'The computation failed' });
+    // At once – not when its 20 s are up (then 503 "took too long").
+    expect(performance.now() - began).toBeLessThan(5_000);
+    expect(logged).toHaveLength(1);
+    // The next one: on a new worker.
+    expect(JSON.parse((await planner.run('generate', orbit, 'user:a')).json).items.length).toBeGreaterThan(5);
+    const second = workerOf(planner)!;
+    expect(second).not.toBe(first);
+    // Stopping while it waits for work: the next computation gets a new worker as well.
+    await second.terminate();
+    expect(logged).toHaveLength(2);
+    expect(JSON.parse((await planner.run('generate', orbit, 'user:b')).json).items.length).toBeGreaterThan(5);
+    expect(workerOf(planner)).not.toBe(second);
   }, 60_000);
 });

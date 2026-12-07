@@ -461,13 +461,11 @@ describe('airspace round a pole', () => {
       const upload = await p('POST', `${org}/missions/${m.id}/upload`, { droneId: drone });
       expect(upload.statusCode).toBe(400);
       expect(upload.json().message).toBe(`Mission is not valid: ${message}`);
+      // Its airspace check is refused (400) – the geofence's too (round-58 review, minor 1).
       const check = await p('POST', `${org}/missions/${m.id}/airspace-check`, {});
-      if (fence) expect(check.statusCode).toBe(200);
-      else {
-        expect(check.statusCode).toBe(400);
-        expect(check.json().message).toBe(message);
-        await expect(s.ctx.hub.missionStartCheck!(pia.orgId, drone, plan(route, null) as never, pia.userId)).rejects.toThrow(message);
-      }
+      expect(check.statusCode).toBe(400);
+      expect(check.json().message).toBe(message);
+      await expect(s.ctx.hub.missionStartCheck!(pia.orgId, drone, plan(route, fence) as never, pia.userId)).rejects.toThrow(message);
     }
     // Twice round at most: valid.
     const valid = (await p('POST', `${org}/missions`, { name: 'Twice', plan: plan(spiral.slice(0, 18), null) })).json();

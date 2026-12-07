@@ -12,6 +12,7 @@ import {
   encodeLiveVideoFrame,
   flownFrom,
   haversineDistance,
+  missionSpanRefusal,
   sanitizeTelemetry,
   type AckResult,
   type CameraInfo,
@@ -628,6 +629,8 @@ export class Hub {
         airspaceAccepted: row.airspace_accepted === 1,
       };
       conn.missionRunning = row.running === 1;
+      // Where it got to while the link was lost (its progress messages went nowhere).
+      if (seq !== null) this.fire('progress', conn.orgId, conn.droneId, seq, row.total);
       return;
     }
     conn.mission = null;
@@ -1071,23 +1074,28 @@ export class Hub {
     // with its blocked check overridden.
     const fliesMission = command === 'mission_start' || command === 'mission_resume' || (command === 'set_mode' && String(clean.mode ?? '').toUpperCase() === 'MISSION');
     const checked = options.airspaceChecked;
+    const m = conn.mission;
+    const route = fliesMission && m && !checked ? this.flownFromHere(droneId, command !== 'mission_start' && conn.missionRunning ? { ...m.plan, items: m.plan.items.slice(Math.max(0, Math.min(m.seq, m.plan.items.length))) } : m.plan) : null;
+    // A route or geofence going on round a pole more than twice (loaded by an earlier release –
+    // uploads refuse it now) is never flown, its blocked check overridden or not: its airspace
+    // cannot be checked, nor the fence kept (see `missionSpanRefusal`).
+    const tooWide = m && route ? missionSpanRefusal(route) : null;
+    if (m && tooWide) return reject(`The airspace check of "${m.name}" failed – ${tooWide} – ${command} not sent`);
     if (checked) {
       // Checked a slice at a time (see below): a later command stopping the drone is never
       // overtaken by the earlier start.
       if (conn.mission !== checked.mission) return reject(`The mission loaded on ${conn.name} changed while its airspace was checked – ${command} not sent`);
       if (conn.stopsSent !== checked.stopsSent) return reject(`${conn.name} was told to stop (hold, land, return or pause) while the airspace was checked – ${command} not sent`);
-    } else if (fliesMission && conn.mission && !conn.mission.airspaceAccepted && this.missionStartCheck) {
-      const m = conn.mission;
-      const route = command !== 'mission_start' && conn.missionRunning ? { ...m.plan, items: m.plan.items.slice(Math.max(0, Math.min(m.seq, m.plan.items.length))) } : m.plan;
+    } else if (m && route && !m.airspaceAccepted && this.missionStartCheck) {
       const name = conn.name;
       const stopsSent = conn.stopsSent;
-      const outcome = this.missionStartCheck(orgId, droneId, this.flownFromHere(droneId, route), user.id).then(
+      const outcome = this.missionStartCheck(orgId, droneId, route, user.id).then(
         (blocked) =>
           blocked
             ? reject(`Airspace check blocked for "${m.name}" flown from where ${name} is now – ${blocked}. Upload the mission again to review the conflicts.`)
             : // Everything else considered again, as it is now.
               this.sendCommand(orgId, droneId, user, command, params, origin, { ...options, airspaceChecked: { mission: m, stopsSent } }),
-        // Its reason when the route is refused (one going on round a pole more than twice).
+        // Its reason when the check is refused (400).
         (e) => reject(`The airspace check of "${m.name}" failed${e instanceof HttpError && e.status < 500 ? ` – ${e.message}` : ''} – ${command} not sent`),
       );
       const done = outcome.then(() => undefined);

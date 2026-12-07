@@ -310,6 +310,7 @@ export async function seedDemo(ctx: Pick<AppContext, 'db' | 'config' | 'webhooks
           stored.storagePath,
           nowIso(),
         );
+        ctx.storage.adopt(stored.storagePath);
       }
       await finalizeFlight(ctx, flightId);
     }

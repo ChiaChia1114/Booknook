@@ -381,7 +381,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         if (!pilotId && can(a.role, 'drone.control')) pilotId = a.userId;
         const dup = db.get<{ flight_id: string }>('SELECT flight_id FROM flight_files WHERE org_id = ? AND sha256 = ?', a.orgId, file.stored.sha256);
         if (dup) throw conflict('This log has already been uploaded', { flightId: dup.flight_id });
-        const buf = await readFile(storage.abs(file.stored.storagePath));
+        const buf = await readFile(file.stored.pendingPath);
         let log;
         try {
           // In slices: a long log is read while the server goes on answering.
@@ -415,6 +415,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
             if (fields.notes) db.run("UPDATE flights SET notes = ? WHERE id = ? AND COALESCE(notes, '') = ''", fields.notes.slice(0, 5000), known);
           });
           committed = true;
+          storage.adopt(file.stored.storagePath);
           audit(db, a.orgId, a.userId, 'flight.upload', known, { filename: file.filename, kind: log.kind, attached: true });
           reply.code(200);
           return loadFlight(a.orgId, known);
@@ -647,7 +648,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         const images: { f: (typeof files)[number]; mime: string; capturedAt: string | null; lat: number | null; lon: number | null; alt: number | null }[] = [];
         for (const [idx, f] of files.entries()) {
           // The type is taken from the file signature, never from the client: SVG/HTML could carry scripts.
-          const mime = sniffImageFile(storage.abs(f.stored.storagePath));
+          const mime = sniffImageFile(f.stored.pendingPath);
           if (!mime) continue;
           let captured: number | null = null;
           let lat: number | null = null;
@@ -656,7 +657,7 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
           try {
             // The EXIF times as written (`reviveValues: false`): exifr would read them in the server's
             // time zone and roll an impossible day over to the next month.
-            const meta = await exifr.parse(storage.abs(f.stored.storagePath), {
+            const meta = await exifr.parse(f.stored.pendingPath, {
               gps: true,
               reviveValues: false,
               pick: ['DateTimeOriginal', 'OffsetTimeOriginal', 'CreateDate', 'OffsetTimeDigitized', 'GPSLatitude', 'GPSLatitudeRef', 'GPSLongitude', 'GPSLongitudeRef', 'GPSAltitude', 'GPSAltitudeRef', 'latitude', 'longitude'],
@@ -722,7 +723,10 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         recorded = true;
         // Files that are no image are not kept.
         const kept = new Set(images.map((i) => i.f));
-        for (const f of files) if (!kept.has(f)) storage.remove(f.stored.storagePath);
+        for (const f of files) {
+          if (kept.has(f)) storage.adopt(f.stored.storagePath);
+          else storage.remove(f.stored.storagePath);
+        }
         reply.code(201);
         return ids.map((id) => imageDto(a.orgId, db.get('SELECT * FROM payload_images WHERE id = ?', id)));
       } finally {

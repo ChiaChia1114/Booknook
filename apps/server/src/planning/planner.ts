@@ -8,7 +8,8 @@
  * a member has at most `PER_OWNER` waiting or running (more are refused: 429); one that takes
  * longer than `TIMEOUT_MS` is stopped (503) – the worker is started again for the next. Its time
  * counts from when the worker is ready: starting a worker (after one was stopped, or the first)
- * is not the computation's time.
+ * is not the computation's time. A worker that fails or stops by itself fails its computation at
+ * once (500), and the next gets a new one.
  */
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -138,8 +139,13 @@ export class Planner {
       this.log.error({ err }, 'planning worker failed');
       this.fail(new HttpError(500, 'internal_error', 'The computation failed'));
     });
-    w.on('exit', () => {
-      if (this.worker === w) this.worker = null;
+    w.on('exit', (code) => {
+      // Stopped here (took too long, failed, shutting down): already dealt with.
+      if (this.worker !== w || this.closed) return;
+      // Stopped by itself, without an error: its computation fails now – not when its time is up,
+      // as one that took too long – and the next gets a new worker.
+      this.log.error({ code }, 'planning worker stopped');
+      this.fail(new HttpError(500, 'internal_error', 'The computation failed'));
     });
     this.worker = w;
     return w;

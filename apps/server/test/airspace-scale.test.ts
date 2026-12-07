@@ -1098,8 +1098,57 @@ describe('a start being checked', () => {
         message: `The airspace check of "Gyre" failed – ${spanRefusal('The route', span)} – mission_start not sent`,
       });
       expect(received).toEqual([]);
+      // Sent with a blocked check overridden by an owner: not flown either – started, resumed or
+      // switched to MISSION mode.
+      expect((await hub.uploadMission(owner.orgId, droneId, me, { id: gyre, name: 'Gyre', plan, airspaceAccepted: true })).result).toBe('accepted');
+      expect(hub.droneState(droneId)?.mission?.missionId).toBe(gyre);
+      const refusedAll = async (name: string, why: string) => {
+        for (const [command, params] of [['mission_start', {}], ['mission_resume', {}], ['set_mode', { mode: 'MISSION' }]] as const) {
+          expect(await hub.sendCommand(owner.orgId, droneId, me, command, params), command).toEqual({
+            result: 'rejected',
+            delivered: false,
+            message: `The airspace check of "${name}" failed – ${why} – ${command} not sent`,
+          });
+        }
+      };
+      await refusedAll('Gyre', spanRefusal('The route', span));
+      expect(received).toEqual([]);
+      // A short hop whose geofence goes on round a pole more than twice (42° a vertex west at
+      // 84.5°S, 20 vertices): uploads refuse it now, its airspace check is refused (400) – loaded by an
+      // earlier release, it is not flown, overridden or not.
+      const fence = Array.from({ length: 20 }, (_, i) => ({ lat: -84.5, lon: normalizeLon(-42 * i) }));
+      const fenceSpan = lonSpan(fence);
+      expect(fenceSpan).toBeGreaterThan(720);
+      const hop = {
+        home: { ...HOME, alt: 0 },
+        items: [{ type: 'takeoff', alt: 20 }, { type: 'waypoint', ...destinationPoint(HOME, 45, 150), alt: 20 }, { type: 'land' }],
+        rallyPoints: [],
+        geofence: { polygon: fence, maxAlt: null, action: 'rtl' },
+        defaultSpeed: 8,
+        defaultAlt: 20,
+      } as unknown as MissionPlan;
+      const fenced = (await call('POST', `${org}/missions`, { name: 'Fenced', plan: hop })).json().id as string;
+      const upload = await call('POST', `${org}/missions/${fenced}/upload`, { droneId });
+      expect(upload.statusCode).toBe(400);
+      expect(upload.body).toContain(spanRefusal('The geofence', fenceSpan));
+      const check = await call('POST', `${org}/missions/${fenced}/airspace-check`, { droneId });
+      expect(check.statusCode).toBe(400);
+      expect(check.json().message).toBe(spanRefusal('The geofence', fenceSpan));
+      for (const airspaceAccepted of [false, true]) {
+        expect((await hub.uploadMission(owner.orgId, droneId, me, { id: fenced, name: 'Fenced', plan: hop, airspaceAccepted })).result).toBe('accepted');
+        await refusedAll('Fenced', spanRefusal('The geofence', fenceSpan));
+      }
+      expect(received).toEqual([]);
+      // The same hop in a fence round it (overridden as well): started as usual.
+      const around = [0, 90, 180, 270].map((bearing) => destinationPoint(HOME, bearing + 45, 1000));
+      const fine = { ...hop, geofence: { polygon: around, maxAlt: null, action: 'rtl' } } as unknown as MissionPlan;
+      expect((await hub.uploadMission(owner.orgId, droneId, me, { id: fenced, name: 'Fenced', plan: fine, airspaceAccepted: true })).result).toBe('accepted');
+      expect((await hub.sendCommand(owner.orgId, droneId, me, 'mission_start')).result).toBe('accepted');
+      expect(received).toEqual(['mission_start']);
+      await hub.sendCommand(owner.orgId, droneId, me, 'land');
+      await waitFor(() => hub.telemetryOf(droneId)?.inAir === false && !hub.telemetryOf(droneId)?.armed, 30_000);
     } finally {
       drone.handleCommand = handle;
     }
-  }, 60_000);
+  }, 90_000);
 });

@@ -492,6 +492,7 @@ export function registerDroneRoutes(app: FastifyInstance, ctx: AppContext): void
         (fields.notes ?? '').slice(0, 2000),
         nowIso(),
       );
+      storage.adopt(file.stored.storagePath);
       audit(db, a.orgId, a.userId, 'firmware.upload', id, { version, sha256: file.stored.sha256 });
       reply.code(201);
       return packageDto(db.get('SELECT * FROM firmware_packages WHERE id = ?', id));

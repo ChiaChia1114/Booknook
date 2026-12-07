@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { destinationPoint, haversineDistance, newItemId, type MissionPlan, type SwarmDto } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
-import { api, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
+import { api, cutDataLink, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 47.3977, lon: 8.5456 };
 const at = (east: number, north: number) => destinationPoint(destinationPoint(HOME, 90, east), 0, north);
@@ -126,11 +126,52 @@ function closestApproach(from: number): { distanceM: number; horizontalM: number
 }
 
 /**
- * Switches the drone to HOLD just before it takes its release from its return altitude (its second
- * hold) – as its pilot's switch would: a resume then goes on with the item it is at, its loiter
- * there, and it stays. Notes the mission item each `mission_resume` found it at.
+ * Notes where the drones really are (their own positions, also while the server hears nothing from
+ * one) every 50 ms; `closest` is the closest approach of two of them airborne (above 3 m) since.
  */
-function holdBeforeSecondRelease(d: (typeof drones)[number]): { resumedAt: number[]; switchedAt: () => number; undo: () => void } {
+function trueTracks(): { stop(): void; closest(): { distanceM: number; horizontalM: number; verticalM: number } } {
+  const samples: { lat: number; lon: number; alt: number; up: boolean }[][] = [];
+  const timer = setInterval(() => {
+    samples.push(
+      drones.map((d) => {
+        const t = d.sim.telemetry();
+        return { lat: t.lat, lon: t.lon, alt: t.altRel, up: t.inAir && t.altRel > 3 };
+      }),
+    );
+  }, 50);
+  return {
+    stop: () => clearInterval(timer),
+    closest: () => {
+      let best = { distanceM: Infinity, horizontalM: Infinity, verticalM: Infinity };
+      for (const ps of samples) {
+        for (let i = 0; i < ps.length; i++) {
+          for (let j = i + 1; j < ps.length; j++) {
+            const a = ps[i]!;
+            const b = ps[j]!;
+            if (!a.up || !b.up) continue;
+            const h = haversineDistance(a, b);
+            const v = Math.abs(a.alt - b.alt);
+            if (Math.hypot(h, v) < best.distanceM) best = { distanceM: Math.hypot(h, v), horizontalM: h, verticalM: v };
+          }
+        }
+      }
+      return best;
+    },
+  };
+}
+
+/** The drone loiters at a hold of its swarm mission (an unlimited loiter), in MISSION mode. */
+const atHold = (d: (typeof drones)[number]) => {
+  const it = d.sim.mission?.items[d.sim.missionIndex];
+  return d.sim.mode === 'MISSION' && it?.type === 'loiter' && !!it.unlimited && haversineDistance(d.sim.telemetry(), it as { lat: number; lon: number }) < 3;
+};
+
+/**
+ * Switches the drone to HOLD just before it takes its release from its return altitude (its last
+ * hold but one) – as its pilot's switch would: a resume then goes on with the item it is at, its
+ * loiter there, and it stays. Notes the mission item each `mission_resume` found it at.
+ */
+function holdBeforeReturnAltitudeRelease(d: (typeof drones)[number]): { resumedAt: number[]; switchedAt: () => number; undo: () => void } {
   const take = d.sim.handleCommand;
   const resumedAt: number[] = [];
   let switchedAt = -1;
@@ -139,8 +180,8 @@ function holdBeforeSecondRelease(d: (typeof drones)[number]): { resumedAt: numbe
       const items = d.sim.mission?.items ?? [];
       const cur = items[d.sim.missionIndex];
       resumedAt.push(d.sim.missionIndex);
-      const second = cur?.type === 'loiter' && !!cur.unlimited && items.slice(0, d.sim.missionIndex).filter((i) => i.type === 'loiter' && i.unlimited).length === 1;
-      if (switchedAt < 0 && second && d.sim.mode === 'MISSION') {
+      const returnAltitude = cur?.type === 'loiter' && !!cur.unlimited && items.slice(d.sim.missionIndex + 1).filter((i) => i.type === 'loiter' && i.unlimited).length === 1;
+      if (switchedAt < 0 && returnAltitude && d.sim.mode === 'MISSION') {
         take('mission_pause', {});
         switchedAt = d.sim.missionIndex;
       }
@@ -238,7 +279,7 @@ describe('swarm ways home', () => {
     const org = `/api/v2/organisations/${owner.orgId}`;
     const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Held at its hold' })).json();
     const a = drones[0]!;
-    const held = holdBeforeSecondRelease(a);
+    const held = holdBeforeReturnAltitudeRelease(a);
     try {
       const from = Date.now();
       await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
@@ -263,7 +304,8 @@ describe('swarm ways home', () => {
     const org = `/api/v2/organisations/${owner.orgId}`;
     const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Left, progress said late' })).json();
     await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
-    await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 2)), 60_000);
+    // Released from the first waypoint (a hold, as every sync point): on their way to the second.
+    await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 2 && m.state === 'flying')), 60_000);
     // Paused by hand, it leaves the operation; resumed, it flies its mission on by itself – the
     // operation's holds ahead of it are released as it reaches them.
     const b = drones[1]!;
@@ -276,13 +318,13 @@ describe('swarm ways home', () => {
     // Switched to HOLD at its return altitude just before it takes its release there: that release
     // only takes it back to its loiter – a while after it answered, still there, it is released
     // again.
-    const held = holdBeforeSecondRelease(b);
+    const held = holdBeforeReturnAltitudeRelease(b);
     try {
       expect((await call('POST', `${org}/drones/${b.id}/commands`, { command: 'mission_resume' })).statusCode).toBe(200);
       await landed();
-      // Its own resume, then the holds ahead – the last waypoint, its return altitude (twice),
-      // above its home.
-      expect(held.resumedAt).toHaveLength(5);
+      // Its own resume, then the holds ahead – the second and the last waypoint, its return
+      // altitude (twice), above its home.
+      expect(held.resumedAt).toHaveLength(6);
       expect(held.switchedAt()).toBeGreaterThan(0);
       expect(held.resumedAt.filter((i) => i === held.switchedAt())).toHaveLength(2);
       expect(haversineDistance(s.ctx.hub.droneState(b.id)!.telemetry!, b.home)).toBeLessThan(3);
@@ -297,8 +339,9 @@ describe('swarm ways home', () => {
     const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Return all' })).json();
     const from = Date.now();
     await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
-    // On the last leg (heading south, 150 m east): the ways home cross.
-    await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 3)), 60_000);
+    // On the last leg (heading south, 150 m east – released from the second waypoint): the ways
+    // home cross.
+    await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 3 && m.state === 'flying')), 60_000);
     const ret = (await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'rtl' })).json();
     expect(ret).toMatchObject({ state: 'returning', message: 'Climbing to separate return altitudes' });
     const plans = (await call('GET', `${org}/missions?swarm=true`)).json().filter((m: any) => m.swarmId === op.id);
@@ -315,5 +358,91 @@ describe('swarm ways home', () => {
     expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(8);
     expect(separationAlerts(from)).toEqual([]);
     for (const d of drones) expect(haversineDistance(s.ctx.hub.droneState(d.id)!.telemetry!, d.home)).toBeLessThan(3);
+  }, 240_000);
+
+  it('"Return all" waits for a member whose data link is lost: it is sent on its way home once it is back – nobody comes closer than planned', async () => {
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Return all, link lost' })).json();
+    const from = Date.now();
+    const tracks = trueTracks();
+    try {
+      await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
+      // On the last leg (heading south, 150 m east): the ways home cross.
+      await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 3 && m.state === 'flying')), 60_000);
+      const b = drones[1]!;
+      const link = cutDataLink(b.client);
+      await waitFor(() => swarmUpdates(op.id).find((u) => u.members.find((m) => m.droneId === b.id)?.message?.startsWith('Data link lost')), 10_000);
+      const before = taken.get(b.id)!.length;
+      const ret: SwarmDto = (await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'rtl' })).json();
+      expect(ret).toMatchObject({ state: 'returning', message: 'Climbing to separate return altitudes' });
+      expect(ret.members.find((m) => m.droneId === b.id)).toMatchObject({
+        state: 'returning',
+        message: 'Data link lost – it is sent on its way home once it is back – the others wait for it at their next step home',
+      });
+      // It flies on to its next hold (the last waypoint) by itself and loiters there; the others
+      // climb to their return altitudes and wait there for it – nobody flies home.
+      const rt = (s.ctx.swarms as unknown as { ops: Map<string, { members: { droneId: string; homewardReady: boolean }[] }> }).ops.get(op.id)!;
+      await waitFor(() => (atHold(b) && rt.members.every((m) => m.droneId === b.id || m.homewardReady) ? true : null), 60_000);
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(swarmUpdates(op.id).at(-1)!.message).toBe('Climbing to separate return altitudes');
+      expect(taken.get(b.id)!.length).toBe(before);
+      // Back: sent its climb; once it is at its return altitude all fly home, then land together.
+      link.back();
+      await waitFor(() => swarmUpdates(op.id).find((u) => u.message === 'Flying home, each drone at its own altitude'), 60_000);
+      expect(taken.get(b.id)![before]).toBe('goto');
+      const alts = drones.map((d) => s.ctx.hub.droneState(d.id)!.telemetry!.altRel).sort((x, y) => x - y);
+      expect(alts[1]! - alts[0]!).toBeGreaterThan(8);
+      expect(alts[2]! - alts[1]!).toBeGreaterThan(8);
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(done.members.map((m) => m.state)).toEqual(['done', 'done', 'done']);
+      expect(swarmUpdates(op.id).some((u) => u.members.some((m) => m.state === 'detached'))).toBe(false);
+      await landed();
+      // Climb, home, land.
+      expect(taken.get(b.id)!.slice(before)).toEqual(['goto', 'goto', 'land']);
+    } finally {
+      tracks.stop();
+    }
+    const closest = tracks.closest();
+    expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(8);
+    expect(separationAlerts(from)).toEqual([]);
+    for (const d of drones) expect(haversineDistance(s.ctx.hub.droneState(d.id)!.telemetry!, d.home)).toBeLessThan(3);
+  }, 240_000);
+
+  it('"Land all" lands a member whose data link is lost once it is back – it holds at its next sync point meanwhile', async () => {
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Land all, link lost' })).json();
+    const tracks = trueTracks();
+    try {
+      await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
+      await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 3 && m.state === 'flying')), 60_000);
+      const b = drones[1]!;
+      const link = cutDataLink(b.client);
+      await waitFor(() => swarmUpdates(op.id).find((u) => u.members.find((m) => m.droneId === b.id)?.message?.startsWith('Data link lost')), 10_000);
+      const before = taken.get(b.id)!.length;
+      const landing: SwarmDto = (await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'land' })).json();
+      expect(landing.members.find((m) => m.droneId === b.id)).toMatchObject({
+        state: 'returning',
+        message: 'Data link lost – it is told to land once it is back, unless it has landed by then',
+      });
+      // The others land where they are; it holds at its next sync point – the operation is not over.
+      await waitFor(() => (drones.every((d) => d.id === b.id || !s.ctx.hub.droneState(d.id)?.telemetry?.armed) && atHold(b) ? true : null), 90_000);
+      await new Promise((r) => setTimeout(r, 1000));
+      expect(swarmUpdates(op.id).at(-1)!.state).toBe('returning');
+      expect(taken.get(b.id)!.length).toBe(before);
+      // Back: told to land, where it is.
+      const held = { lat: b.sim.lat, lon: b.sim.lon };
+      link.back();
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(done.members.map((m) => m.state)).toEqual(['done', 'done', 'done']);
+      await landed();
+      expect(taken.get(b.id)!.slice(before)).toEqual(['land']);
+      expect(haversineDistance(s.ctx.hub.droneState(b.id)!.telemetry!, held)).toBeLessThan(3);
+    } finally {
+      tracks.stop();
+    }
+    const closest = tracks.closest();
+    expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(8);
   }, 240_000);
 });

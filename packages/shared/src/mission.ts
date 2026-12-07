@@ -375,6 +375,24 @@ export interface ValidateOptions {
   maxAltitude?: number;
 }
 
+/** The degrees of longitude a mission's route and its geofence span (`lonSpan`). */
+function missionSpans(plan: MissionPlan, path: readonly LatLon[] = missionPath(plan)): { route: number; fence: number } {
+  return { route: lonSpan(path), fence: plan.geofence ? lonSpan(plan.geofence.polygon) : 0 };
+}
+
+/**
+ * Why a mission is never flown nor its airspace checked: its route or its geofence goes on round a
+ * pole (or the world) more than twice (`MAX_LON_SPAN`, see `validateMission`) – null when neither
+ * does. Uploads refuse such a mission; one loaded by an earlier release (none had the limit) is not
+ * started, resumed or switched to MISSION mode, a blocked check overridden or not.
+ */
+export function missionSpanRefusal(plan: MissionPlan): string | null {
+  const spans = missionSpans(plan);
+  if (spans.route > MAX_LON_SPAN) return spanRefusal('The route', spans.route);
+  if (spans.fence > MAX_LON_SPAN) return spanRefusal('The geofence', spans.fence);
+  return null;
+}
+
 export function validateMission(plan: MissionPlan, opts: ValidateOptions = {}): MissionIssue[] {
   const issues: MissionIssue[] = [];
   const maxAlt = opts.maxAltitude ?? DEFAULT_MAX_ALTITUDE_M;
@@ -407,13 +425,12 @@ export function validateMission(plan: MissionPlan, opts: ValidateOptions = {}): 
   // (or the world) more than twice is refused, as every shape checked (`MAX_LON_SPAN`) – a fence
   // so is not checked against the route.
   const path = missionPath(plan);
-  const routeSpan = lonSpan(path);
-  if (routeSpan > MAX_LON_SPAN) issues.push({ level: 'error', message: spanRefusal('The route', routeSpan) });
+  const spans = missionSpans(plan, path);
+  if (spans.route > MAX_LON_SPAN) issues.push({ level: 'error', message: spanRefusal('The route', spans.route) });
   const gf = plan.geofence;
-  const fenceSpan = gf ? lonSpan(gf.polygon) : 0;
   if (gf) {
     if (gf.polygon.length < 3) issues.push({ level: 'error', message: 'Geofence needs at least 3 vertices' });
-    else if (fenceSpan > MAX_LON_SPAN) issues.push({ level: 'error', message: spanRefusal('The geofence', fenceSpan) });
+    else if (spans.fence > MAX_LON_SPAN) issues.push({ level: 'error', message: spanRefusal('The geofence', spans.fence) });
     else {
       path.forEach((p, i) => {
         if (!pointInPolygon(p, gf.polygon)) issues.push({ level: 'error', message: `Path point ${i} is outside the geofence` });

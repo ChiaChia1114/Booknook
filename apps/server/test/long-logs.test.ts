@@ -251,6 +251,8 @@ describe('long logs and long flights', () => {
       stored.storagePath,
       new Date().toISOString(),
     );
+    // Referred to by its row: in its place (as the upload routes do).
+    s.ctx.storage.adopt(stored.storagePath);
     const call = api(s.app, u);
     const files = `${org}/flights/${flightId}/files/${fileId}`;
     const topics = await stallOf(s, () => call('GET', `${files}/topics`));

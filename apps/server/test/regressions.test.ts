@@ -6,7 +6,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { tmpdir } from 'node:os';
@@ -90,8 +90,10 @@ describe('data files are private to the server user', () => {
       expect(statSync(dir).mode & 0o777).toBe(0o700);
       const storage = new FileStorage(dir);
       const f = await storage.saveBuffer('firmware', Buffer.from('firmware image'));
+      expect(statSync(f.pendingPath).mode & 0o777).toBe(0o600);
+      storage.adopt(f.storagePath);
       expect(statSync(storage.abs(f.storagePath)).mode & 0o777).toBe(0o600);
-      expect(statSync(join(dir, 'files', 'firmware')).mode & 0o777).toBe(0o700);
+      for (const sub of ['firmware', 'incoming', 'incoming/firmware']) expect(statSync(join(dir, 'files', sub)).mode & 0o777, sub).toBe(0o700);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -125,16 +127,102 @@ describe('a big stored file is put on disk as it is written – never all of it 
       expect(synced).toEqual([4 * MB, 8 * MB, 12 * MB, 16 * MB, 19 * MB]);
       expect(f.size).toBe(data.length);
       expect(f.sha256).toBe(createHash('sha256').update(data).digest('hex'));
-      expect(readFileSync(storage.abs(f.storagePath)).equals(data)).toBe(true);
-      expect(statSync(storage.abs(f.storagePath)).mode & 0o777).toBe(0o600);
+      // Below incoming/ until a row refers to it (adopted).
+      expect(f.pendingPath).toBe(join(dir, 'files', 'incoming', f.storagePath));
+      expect(readFileSync(f.pendingPath).equals(data)).toBe(true);
+      expect(statSync(f.pendingPath).mode & 0o777).toBe(0o600);
+      expect(existsSync(storage.abs(f.storagePath))).toBe(false);
       // Too big: refused, and nothing is left.
       synced.length = 0;
       await expect(storage.save('logs', Readable.from(chunks()), 10 * MB)).rejects.toThrow('File exceeds the 10 MB limit');
       expect(synced).toEqual([4 * MB, 8 * MB]);
+      expect(readdirSync(join(dir, 'files', 'incoming', 'logs'))).toEqual([f.storagePath.split('/')[1]]);
+      // Adopted: in its place, as it was.
+      storage.adopt(f.storagePath);
+      expect(readdirSync(join(dir, 'files', 'incoming', 'logs'))).toEqual([]);
       expect(readdirSync(join(dir, 'files', 'logs'))).toEqual([f.storagePath.split('/')[1]]);
+      expect(readFileSync(storage.abs(f.storagePath)).equals(data)).toBe(true);
+      expect(statSync(storage.abs(f.storagePath)).mode & 0o777).toBe(0o600);
     } finally {
       spy.mockRestore();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('files a stopped server left being written are removed at the next start (round-58 review, polish 2)', () => {
+  it('removes what no row refers to, and moves what one does to its place', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'athena-sweep-'));
+    try {
+      const storage = new FileStorage(dir);
+      const incoming = (rel: string) => join(dir, 'files', 'incoming', rel);
+      // Stopped in the middle of an upload; after an image was read but before it was recorded;
+      // right after the firmware package's row was committed.
+      writeFileSync(incoming('logs/partial'), Buffer.alloc(1_048_576, 7));
+      writeFileSync(incoming('payload/unrecorded'), PNG);
+      writeFileSync(incoming('firmware/committed'), 'firmware image');
+      const asked: string[] = [];
+      expect(
+        storage.sweep((category, path) => {
+          asked.push(`${category} ${path}`);
+          return path === 'firmware/committed';
+        }),
+      ).toEqual({ removed: 2, adopted: 1 });
+      expect(asked.sort()).toEqual(['firmware firmware/committed', 'logs logs/partial', 'payload payload/unrecorded']);
+      for (const c of ['logs', 'payload', 'firmware']) expect(readdirSync(join(dir, 'files', 'incoming', c)), c).toEqual([]);
+      expect(readFileSync(storage.abs('firmware/committed'), 'utf8')).toBe('firmware image');
+      expect(readdirSync(join(dir, 'files', 'logs'))).toEqual([]);
+      expect(readdirSync(join(dir, 'files', 'payload'))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('at start: an upload cut short leaves nothing, a log stopped right after its commit is kept and read', async () => {
+    // Given: kept when the server stops.
+    const dataDir = mkdtempSync(join(tmpdir(), 'athena-sweep-'));
+    const first = await startServer({ dataDir });
+    let firstUp = true;
+    let again: TestServer | null = null;
+    try {
+      const me = await signup(first.app);
+      const call = api(first.app, me);
+      const drone = (await call('POST', `/api/v2/organisations/${me.orgId}/drones`, { name: 'Sweep' })).json().id as string;
+      const mp = multipart({ droneId: drone }, [{ field: 'file', filename: 'kept.csv', content: Buffer.from(csvFlight(120, 1000, 'time(s)', (ms) => String(ms / 1000))) }]);
+      const r = await first.app.inject({
+        method: 'POST',
+        url: `/api/v2/organisations/${me.orgId}/flights/upload`,
+        headers: { cookie: me.cookie, 'x-csrf-token': me.csrf, 'content-type': mp.contentType },
+        payload: mp.body,
+      });
+      expect(r.statusCode).toBe(201);
+      const flightId = r.json().id as string;
+      const files = (await call('GET', `/api/v2/organisations/${me.orgId}/flights/${flightId}/files`)).json() as { id: string }[];
+      expect(files).toHaveLength(1);
+      const row = first.ctx.db.get<{ storage_path: string }>('SELECT storage_path FROM flight_files WHERE flight_id = ?', flightId)!;
+      // Recorded: in its place, nothing left below incoming/.
+      expect(existsSync(first.ctx.storage.abs(row.storage_path))).toBe(true);
+      expect(readdirSync(join(dataDir, 'files', 'incoming', 'logs'))).toEqual([]);
+      await first.close();
+      firstUp = false;
+      // As a server stopped in the middle of another upload leaves it – and one stopped between the
+      // commit of this log's row and moving it to its place.
+      writeFileSync(join(dataDir, 'files', 'incoming', 'logs', randomUUID()), Buffer.alloc(3_000_000, 1));
+      renameSync(join(dataDir, 'files', row.storage_path), join(dataDir, 'files', 'incoming', row.storage_path));
+      again = await startServer({ dataDir });
+      expect(readdirSync(join(dataDir, 'files', 'incoming', 'logs'))).toEqual([]);
+      expect(readdirSync(join(dataDir, 'files', 'logs'))).toEqual([row.storage_path.split('/')[1]]);
+      const back = await again.app.inject({
+        method: 'GET',
+        url: `/api/v2/organisations/${me.orgId}/flights/${flightId}/files/${files[0]!.id}/download`,
+        headers: { cookie: me.cookie },
+      });
+      expect(back.statusCode).toBe(200);
+      expect(back.body).toBe(csvFlight(120, 1000, 'time(s)', (ms) => String(ms / 1000)));
+    } finally {
+      if (firstUp) await first.close();
+      await again?.close();
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

@@ -110,6 +110,8 @@ export async function importFlight(
     if (!(err instanceof DuplicateLogError)) storage.remove(file.storagePath);
     throw err;
   }
+  // Referred to by a committed row: in its place (see FileStorage.adopt).
+  storage.adopt(file.storagePath);
   try {
     await runSliced(insertLogSteps(db, flightId, log.samples, log.events));
     if (db.run("UPDATE flights SET status = 'completed' WHERE id = ? AND status = 'processing'", flightId).changes === 0) throw new ImportGoneError();

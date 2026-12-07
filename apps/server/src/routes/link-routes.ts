@@ -86,6 +86,7 @@ export async function registerLinkRoutes(app: FastifyInstance, ctx: AppContext):
             storage.remove(stored.storagePath);
             return { flightId: dup, attached: true, duplicate: true };
           }
+          storage.adopt(stored.storagePath);
           reply.code(201);
           return { flightId: known, attached: true, duplicate: false };
         }

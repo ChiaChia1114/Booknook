@@ -4102,9 +4102,26 @@ test.describe('Athena-sky end-to-end', () => {
       await expect(page.getByRole('button', { name: /^Notifications \([1-9]\d* unread\)$/ })).toBeVisible({ timeout: 10_000 });
       quietAlt = 0;
 
+      // A swarm operation of the two drones, ready to take off again.
+      const op2 = await page.request.post(`${base}/swarms`, { headers, data: { missionId: mission.id, droneIds: ids, options: { mode: 'formation', pattern: 'line', spacingM: 20, altStepM: 5 }, name: 'Link drop swarm', acceptWarnings: true } });
+      expect(op2.status()).toBe(201);
+      const op2Id = (await op2.json()).id as string;
+      await expect(swarmButton).toHaveText(/Swarm · ready/);
+
       // A drone whose link drops stays shown – offline, as last seen (it does not vanish).
       await clients[1]!.stop();
       await expect(page.getByTestId('tile-Slow-2').getByText('offline', { exact: true })).toBeVisible({ timeout: 25_000 });
+      // In the operation it is shown with no data link – it stays in it – and the take-off waits for it.
+      await swarmButton.click();
+      const swarmPanel = page.getByTestId('swarm-panel');
+      await expect(swarmPanel.getByTestId('swarm-nolink-Slow-2')).toHaveText('no data link');
+      await expect(swarmPanel.getByTestId('swarm-nolink-Slow-1')).toHaveCount(0);
+      const takeOff = swarmPanel.getByRole('button', { name: /Synchronised take-off/ });
+      await expect(takeOff).toBeDisabled();
+      await expect(takeOff).toHaveAttribute('title', 'Slow-2 has no data link. The take-off waits for it.');
+      expect((await page.request.post(`${base}/swarms/${op2Id}/actions`, { headers, data: { action: 'start' } })).status()).toBe(409);
+      expect((await page.request.post(`${base}/swarms/${op2Id}/actions`, { headers, data: { action: 'end' } })).status()).toBe(200);
+      await swarmPanel.getByRole('button', { name: 'Close swarm panel' }).click();
 
       // "Resume on a drone": the link lost with the focus on the drone list – the focus goes to
       // the next control of the dialog (not to the dialog's box).

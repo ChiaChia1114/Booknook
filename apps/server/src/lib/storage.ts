@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, createReadStream, mkdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, createReadStream, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -9,10 +9,15 @@ import { HttpError } from './errors';
 
 export type StorageCategory = 'logs' | 'firmware' | 'payload';
 
+const CATEGORIES: readonly StorageCategory[] = ['logs', 'firmware', 'payload'];
+
 export interface StoredFile {
+  /** Its path below the storage root once adopted – what rows refer to (see `FileStorage.adopt`). */
   storagePath: string;
   size: number;
   sha256: string;
+  /** Where its data are until it is adopted: to read it meanwhile (a log parsed, an image's type and EXIF). */
+  pendingPath: string;
 }
 
 /**
@@ -68,16 +73,23 @@ class SyncedFile extends Writable {
   }
 }
 
-/** Content-addressed-ish local file storage below <dataDir>/files. Paths are always server-generated. */
+/**
+ * Content-addressed-ish local file storage below <dataDir>/files. Paths are always server-generated.
+ *
+ * A file is written below `incoming/` and moved to its place once a committed row refers to it
+ * (`adopt`, right after the commit). So a server stopped meanwhile – in the middle of an upload, or
+ * while the log was read – leaves it there, and the next start removes it (`sweep`): only files rows
+ * refer to are ever in their place.
+ */
 export class FileStorage {
   private readonly root: string;
 
   constructor(dataDir: string) {
     this.root = resolve(dataDir, 'files');
-    for (const c of ['logs', 'firmware', 'payload'] as const) {
-      mkdirSync(join(this.root, c), { recursive: true, mode: 0o700 });
+    for (const dir of [...CATEGORIES, 'incoming', ...CATEGORIES.map((c) => join('incoming', c))]) {
+      mkdirSync(join(this.root, dir), { recursive: true, mode: 0o700 });
       try {
-        chmodSync(join(this.root, c), 0o700);
+        chmodSync(join(this.root, dir), 0o700);
       } catch {
         // not the owner: the files are still created 0600
       }
@@ -89,10 +101,14 @@ export class FileStorage {
     }
   }
 
-  /** Streams data into a new file (put on disk as it is written), computing size and SHA-256. Enforces maxBytes. */
+  /**
+   * Streams data into a new file below `incoming/` (put on disk as it is written), computing size
+   * and SHA-256. Enforces maxBytes. It is moved to its place (`storagePath`) by `adopt` once a row
+   * refers to it; until then it is read at `pendingPath`.
+   */
   async save(category: StorageCategory, source: Readable, maxBytes: number): Promise<StoredFile> {
     const rel = join(category, uuid());
-    const abs = this.abs(rel);
+    const abs = this.incoming(rel);
     const hash = createHash('sha256');
     let size = 0;
     const meter = new Transform({
@@ -112,7 +128,43 @@ export class FileStorage {
       rmSync(abs, { force: true });
       throw err;
     }
-    return { storagePath: rel, size, sha256: hash.digest('hex') };
+    return { storagePath: rel, size, sha256: hash.digest('hex'), pendingPath: abs };
+  }
+
+  /**
+   * Moves a stored file to its place: called right after the row that refers to it is committed (in
+   * the same turn – nothing reads it by its path before). The server stopped in between, the next
+   * start moves it (`sweep`).
+   */
+  adopt(storagePath: string): void {
+    try {
+      renameSync(this.incoming(storagePath), this.abs(storagePath));
+    } catch {
+      // Gone (removed meanwhile) – or moved by the next start, the row being there.
+    }
+  }
+
+  /**
+   * At start, before anything is stored: the files a stopped server left below `incoming/` – partly
+   * written, or never referred to by a committed row – removed; one a row refers to (the server
+   * stopped between the commit and `adopt`) moved to its place.
+   */
+  sweep(referenced: (category: StorageCategory, storagePath: string) => boolean): { removed: number; adopted: number } {
+    let removed = 0;
+    let adopted = 0;
+    for (const c of CATEGORIES) {
+      for (const name of readdirSync(join(this.root, 'incoming', c))) {
+        const rel = join(c, name);
+        if (referenced(c, rel)) {
+          this.adopt(rel);
+          adopted++;
+        } else {
+          rmSync(this.incoming(rel), { recursive: true, force: true });
+          removed++;
+        }
+      }
+    }
+    return { removed, adopted };
   }
 
   async saveBuffer(category: StorageCategory, data: Buffer): Promise<StoredFile> {
@@ -134,7 +186,13 @@ export class FileStorage {
     return statSync(this.abs(storagePath)).size;
   }
 
+  /** Removes a stored file – in its place or still below `incoming/`. */
   remove(storagePath: string): void {
     rmSync(this.abs(storagePath), { force: true });
+    rmSync(this.incoming(storagePath), { force: true });
+  }
+
+  private incoming(storagePath: string): string {
+    return this.abs(join('incoming', storagePath));
   }
 }

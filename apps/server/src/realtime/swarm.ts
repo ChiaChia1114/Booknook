@@ -5,15 +5,18 @@
  *  - create: plans the per-drone missions (shared `planSwarm`), stores them as missions of the
  *    operation and uploads them to all drones in parallel;
  *  - start: sends `mission_start` to every drone at the same moment (synchronised take-off);
- *  - barriers: the mission items listed as sync points (take-off completion, waypoints or the
- *    last waypoint) are barriers – a drone that passes one while another has not yet reached it
- *    is held (`mission_pause`) and all waiting drones continue together (`mission_resume`) when
- *    the last one arrives;
+ *  - barriers: the sync points (above the take-off spot, waypoints or the last waypoint, the
+ *    return altitude, above home) are holds the drones keep by themselves – unlimited loiters – and
+ *    the operation releases them together (`mission_resume`) once every drone waits at the same
+ *    one and every one can be reached (its data link up, its data new);
  *  - pause / resume / return home / land act on every drone of the operation at once.
  *
- * A drone leaves the operation (and stops holding the others back) when its link is lost,
- * another pilot takes control of it, it changes to a mode the operation did not command (e.g. a
- * battery failsafe) or a command is refused. Every change is pushed to live viewers.
+ * A drone leaves the operation (and stops holding the others back) when another pilot takes
+ * control of it, it changes to a mode the operation did not command (e.g. a battery failsafe) or
+ * a command is refused. One whose data link is lost stays in it: flying its mission it holds by
+ * itself at its next sync point, where the others wait for it; once it is back, what it says
+ * tells what it took of the commands sent as its link was lost, and what it missed is sent (see
+ * `relinked`). Every change is pushed to live viewers.
  */
 import type { AirspaceCheckDto, MissionPlan, Role, SwarmAction, SwarmDto, SwarmMemberDto, SwarmMemberState, SwarmOptionsDto, SwarmPreviewDto, SwarmState, Telemetry } from '@athena-sky/shared';
 import { MOVING_COMMANDS, airframeById, can, flownFrom, haversineDistance, type SwarmMemberInput, type SwarmPlanResult } from '@athena-sky/shared';
@@ -63,6 +66,28 @@ interface MemberRt extends SwarmMemberDto {
   holds: { index: number; ordinal: number; lat: number; lon: number; alt: number }[];
   /** The member's own altitude on the way home (m above take-off). */
   returnAltM: number | null;
+  /**
+   * Its data link is lost (the hub said so): it is sent nothing – the others wait for it (see
+   * `evaluate`, `homewardNext`) – until it is back (`linkBack`: it said hello again, its mission
+   * re-established) and its data is new (see `relinked`).
+   */
+  linkLost: boolean;
+  linkBack: boolean;
+  /**
+   * The command of the operation it did not answer as its link was lost: whether it took it is
+   * told by what it says once it is back (its state was set as if it had).
+   */
+  inDoubt: 'mission_start' | 'mission_pause' | 'mission_resume' | null;
+  /** The step of "Return all home" or "Land all" it is to be sent once its link is back. */
+  owed: HomewardStep | null;
+  /** It holds at a sync point the others have left (its release did not reach it): said once. */
+  leftBehind: boolean;
+  /**
+   * The hold (its ordinal) it took its last release from: still there a while after it answered,
+   * the release only took it back to its loiter there (switched to HOLD meanwhile) – it is released
+   * again (see `evaluate`).
+   */
+  releasedFrom: number | null;
   home: { lat: number; lon: number } | null;
   /** "Return all home": the member has reached the current step (return altitude, above home). */
   homewardReady: boolean;
@@ -112,6 +137,10 @@ const ACTION_REFUSAL: Record<SwarmAction, (state: SwarmState) => string | null> 
 const MEMBER_FINAL = new Set<SwarmMemberState>(['done', 'detached', 'upload_failed']);
 /** Modes a drone reports shortly after an operation command are not judged for this long. */
 const MODE_GRACE_MS = 5000;
+/** How a member's message starts while its data link is lost (see `onLinkLost`). */
+const LINK_LOST = 'Data link lost';
+/** How a member's message starts while it is left behind (see `evaluate`, `relinked`). */
+const LEFT_BEHIND = 'Left behind';
 
 const memberDto = (m: MemberRt | SwarmMemberDto): SwarmMemberDto => ({
   droneId: m.droneId,
@@ -169,9 +198,14 @@ export class SwarmService {
     deps.hub.events.on('commanded', (_orgId, droneId, user, command, sent) => this.onCommanded(droneId, user, command, sent));
     deps.hub.events.on('progress', (_orgId, droneId, seq, total) => this.onProgress(droneId, seq, total));
     deps.hub.events.on('telemetry', (_orgId, droneId, t) => this.onTelemetry(droneId, t));
-    // A drone that comes back after a link drop still has its holds released (the entry goes
-    // when it lands, gets another mission or joins another operation).
-    deps.hub.events.on('offline', (_orgId, droneId) => this.detachDrone(droneId, 'Data link lost'));
+    // A member whose data link is lost stays in its operation (the others wait for it); one that
+    // left an operation has its holds released also once it is back (the entry goes when it lands,
+    // gets another mission or joins another operation).
+    deps.hub.events.on('offline', (_orgId, droneId) => this.onLinkLost(droneId));
+    deps.hub.events.on('hello', (_orgId, droneId) => {
+      const m = this.opOf(droneId)?.members.find((x) => x.droneId === droneId);
+      if (m?.linkLost) m.linkBack = true;
+    });
     deps.hub.events.on('control', (_orgId, droneId, c) => {
       const op = this.opOf(droneId);
       if (op && c && c.userId !== op.actor.id) this.detachDrone(droneId, `${c.name} took control`);
@@ -323,6 +357,12 @@ export class SwarmService {
         returnAltM: m.returnAltM,
         home: m.plan.home ? { lat: m.plan.home.lat, lon: m.plan.home.lon } : null,
         homewardReady: false,
+        linkLost: false,
+        linkBack: false,
+        inDoubt: null,
+        owed: null,
+        leftBehind: false,
+        releasedFrom: null,
       })),
       homeward: null,
       createdBy: actor.id,
@@ -422,8 +462,18 @@ export class SwarmService {
       throw conflict(`${stoppedSince.map((m) => m.name).join(', ')} ${stoppedSince.length === 1 ? 'was' : 'were'} told to stop (hold, land, return or pause) after the start was asked for – not started`);
     }
     if (action === 'start') {
-      const unavailable = op.members.filter((m) => MEMBER_FINAL.has(m.state) || !this.deps.hub.droneState(m.droneId)?.online);
-      if (unavailable.length) throw conflict(`Not every drone is available: ${unavailable.map((m) => `${m.name}${m.message ? ` (${m.message})` : ''}`).join(', ')}`);
+      const unavailable = op.members.filter((m) => MEMBER_FINAL.has(m.state) || !this.deps.hub.isOnline(m.droneId));
+      if (unavailable.length) {
+        throw conflict(`Not every drone is available: ${unavailable.map((m) => `${m.name}${m.message ? ` (${m.message})` : !this.deps.hub.isOnline(m.droneId) ? ' (no data link)' : ''}`).join(', ')}`);
+      }
+    }
+    // One whose data link is lost would be left behind where it is: resuming waits for it.
+    if (action === 'resume') {
+      const lost = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && this.linkDown(m));
+      if (lost.length) {
+        const one = lost.length === 1;
+        throw conflict(`${lost.map((m) => m.name).join(', ')} ${one ? 'has' : 'have'} no data link – resuming waits for ${one ? 'it' : 'them'}`);
+      }
     }
     // A drone with no new data (what it is doing is not known) is never set flying with the others.
     if (action === 'start' || action === 'resume') {
@@ -440,16 +490,18 @@ export class SwarmService {
         // Synchronised take-off: every drone gets the start command at the same moment.
         const ok = await Promise.all(op.members.map((m) => this.command(op, m, 'mission_start', 'flying')));
         op.members.forEach((m, i) => {
-          if (!ok[i]) this.detach(op, m, m.message ?? 'Start refused');
+          if (!ok[i]) this.notTaken(op, m, 'Start refused');
         });
-        if (!ok.some(Boolean)) this.finish(op, 'failed', 'No drone started the mission');
+        // (One whose link was lost as it was sent may have taken it – see `relinked`.)
+        const going = op.members.filter((m) => !MEMBER_FINAL.has(m.state)).length;
+        if (!going) this.finish(op, 'failed', 'No drone started the mission');
         else
           this.deps.notifications.create(orgId, {
             level: 'info',
             category: 'swarm',
             code: 'swarm_started',
             title: 'Swarm operation started',
-            message: `"${op.name}" took off with ${ok.filter(Boolean).length} drones (${op.options.mode === 'formation' ? `${op.options.pattern ?? 'line'} formation` : 'split route'}).`,
+            message: `"${op.name}" took off with ${going} drones (${op.options.mode === 'formation' ? `${op.options.pattern ?? 'line'} formation` : 'split route'}).`,
             data: { swarmId: op.id },
           });
         break;
@@ -457,11 +509,12 @@ export class SwarmService {
       case 'pause': {
         if (op.state !== 'running') throw conflict(`The operation cannot pause while ${op.state}`);
         op.state = 'paused';
+        // One whose data link is lost is paused once it is back (see `relinked`).
         await Promise.all(
           active()
-            .filter((m) => m.state === 'flying')
+            .filter((m) => m.state === 'flying' && !this.linkDown(m))
             .map(async (m) => {
-              if (!(await this.command(op, m, 'mission_pause', 'paused'))) this.detach(op, m, m.message ?? 'Pause refused');
+              if (!(await this.command(op, m, 'mission_pause', 'paused'))) this.notTaken(op, m, 'Pause refused');
             }),
         );
         break;
@@ -481,7 +534,7 @@ export class SwarmService {
                 m.waitingAt = m.syncPassed - 1;
                 return;
               }
-              if (!(await this.command(op, m, 'mission_resume', 'flying'))) this.detach(op, m, m.message ?? 'Resume refused');
+              if (!(await this.command(op, m, 'mission_resume', 'flying'))) this.notTaken(op, m, 'Resume refused');
             }),
         );
         this.evaluate(op);
@@ -499,14 +552,20 @@ export class SwarmService {
           active().map(async (m) => {
             m.waitingAt = null;
             m.homewardReady = false;
-            const t = this.deps.hub.droneState(m.droneId)?.telemetry;
-            // A drone on the ground has nothing to return from.
-            if (!t?.inAir) {
+            this.notBehind(m);
+            const t = this.deps.hub.telemetryOf(m.droneId);
+            // A drone on the ground has nothing to return from (one whose link is lost: as last heard).
+            if (!(t ? t.inAir : m.inAir)) {
               m.state = 'done';
               return;
             }
+            // Its data link lost: it climbs once it is back – the others wait for it to fly home.
+            if (this.linkDown(m) || !t) {
+              this.owe(op, m, 'climb');
+              return;
+            }
             const alt = m.returnAltM ?? t.altRel;
-            if (!(await this.command(op, m, 'goto', 'returning', { lat: t.lat, lon: t.lon, alt }))) this.detach(op, m, m.message ?? 'Return refused');
+            if (!(await this.command(op, m, 'goto', 'returning', { lat: t.lat, lon: t.lon, alt }))) this.notTaken(op, m, 'Return refused', 'climb');
           }),
         );
         break;
@@ -519,10 +578,17 @@ export class SwarmService {
         await Promise.all(
           active().map(async (m) => {
             m.waitingAt = null;
+            this.notBehind(m);
+            // Its data link lost: it lands once it is back (on the ground already, as last heard: done).
+            if (this.linkDown(m)) {
+              if (m.inAir) this.owe(op, m, 'land');
+              else m.state = 'done';
+              return;
+            }
             if (!(await this.command(op, m, 'land', 'returning'))) {
               // A drone on the ground has nothing to land.
-              if (!this.deps.hub.droneState(m.droneId)?.telemetry?.inAir) m.state = 'done';
-              else this.detach(op, m, m.message ?? 'LAND refused');
+              if (!this.linkDown(m) && !this.deps.hub.telemetryOf(m.droneId)?.inAir) m.state = 'done';
+              else this.notTaken(op, m, 'LAND refused', 'land');
             }
           }),
         );
@@ -531,11 +597,13 @@ export class SwarmService {
       case 'end': {
         if (FINAL.has(op.state)) throw conflict('The swarm operation has ended');
         // Drones held at a barrier continue their missions on their own – one with no new data
-        // holds where it is (see `command`).
+        // holds where it is (see `command`); one whose data link is lost goes on by itself once it
+        // is back (its holds ahead are released, see `release`).
         const held: string[] = [];
+        const lost = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && this.linkDown(m)).map((m) => m.name);
         await Promise.all(
           op.members
-            .filter((m) => m.state === 'waiting')
+            .filter((m) => m.state === 'waiting' && !this.linkDown(m))
             .map(async (m) => {
               if (!(await this.command(op, m, 'mission_resume', 'flying')) && this.deps.hub.dataLate(m.droneId)) held.push(m.name);
             }),
@@ -543,11 +611,18 @@ export class SwarmService {
         // On their way home step by step ("Return all"): each finishes it by itself (RTL).
         if (op.state === 'returning' && op.homeward && op.homeward !== 'land') {
           op.homeward = null;
-          await Promise.all(op.members.filter((m) => m.state === 'returning').map((m) => this.command(op, m, 'rtl', 'returning')));
+          await Promise.all(op.members.filter((m) => m.state === 'returning' && !this.linkDown(m)).map((m) => this.command(op, m, 'rtl', 'returning')));
         }
         const allDone = op.members.every((m) => m.state === 'done');
         const one = held.length === 1;
-        this.finish(op, allDone ? 'completed' : 'aborted', `Ended by ${actor.name}${held.length ? ` – ${held.join(', ')} ${one ? 'has' : 'have'} no new data and ${one ? 'holds where it is' : 'hold where they are'}` : ''}`);
+        const oneLost = lost.length === 1;
+        this.finish(
+          op,
+          allDone ? 'completed' : 'aborted',
+          `Ended by ${actor.name}${held.length ? ` – ${held.join(', ')} ${one ? 'has' : 'have'} no new data and ${one ? 'holds where it is' : 'hold where they are'}` : ''}${
+            lost.length ? ` – ${lost.join(', ')} ${oneLost ? 'has' : 'have'} no data link and ${oneLost ? 'goes on by itself' : 'go on by themselves'} once back` : ''
+          }`,
+        );
         return this.dto(op);
       }
     }
@@ -558,7 +633,8 @@ export class SwarmService {
   /**
    * Sends a command to one member as the acting user; sets the expected state first. One that would
    * set it moving is not sent while the member has no new data (what it is doing is not known): it
-   * is held where it is instead – the callers let it go from its operation.
+   * is held where it is instead – the callers let it go from its operation. Nothing is sent to one
+   * whose data link is lost (see `notTaken`).
    */
   private async command(
     op: SwarmRt,
@@ -567,6 +643,7 @@ export class SwarmService {
     next: SwarmMemberState,
     params: { lat?: number; lon?: number; alt?: number } = {},
   ): Promise<boolean> {
+    if (this.linkDown(m)) return false;
     if ((MOVING_COMMANDS as readonly string[]).includes(command)) {
       const late = this.deps.hub.dataLate(m.droneId);
       if (late) {
@@ -598,11 +675,77 @@ export class SwarmService {
     const r = await sending;
     if (m.commands === nth) m.answeredAt = Date.now();
     const ok = r.result === 'accepted' || r.result === 'completed' || r.result === 'in_progress';
+    if (ok && command !== 'mission_pause') this.notBehind(m);
     if (!ok) {
+      // Its data link lost as it was sent: whether it took it is told by what it says once it is
+      // back – its state stays as if it had (see `relinked`).
+      if (this.linkDown(m)) {
+        if (command === 'mission_start' || command === 'mission_pause' || command === 'mission_resume') m.inDoubt = command;
+        return false;
+      }
       if (m.state === next) m.state = prev;
       m.message = `${command.replace('_', ' ')} ${r.result}${r.message ? `: ${r.message}` : ''}`;
     }
     return ok;
+  }
+
+  /** Its data link is lost – or it is back, not yet judged (see `relinked`). */
+  private linkDown(m: MemberRt): boolean {
+    return m.linkLost || !this.deps.hub.isOnline(m.droneId);
+  }
+
+  /** The operation can set it moving: its data link is up and its data new. */
+  private reachable(m: MemberRt): boolean {
+    return !this.linkDown(m) && !this.deps.hub.dataLate(m.droneId);
+  }
+
+  /**
+   * A command of the operation the member did not take. Refused, it leaves the operation. Not sent,
+   * or not answered, as its data link was lost: it stays in it – a step of the way home or the
+   * landing (`step`) is sent once it is back, what else it took is told by what it says then.
+   */
+  private notTaken(op: SwarmRt, m: MemberRt, refused: string, step?: HomewardStep): void {
+    if (MEMBER_FINAL.has(m.state) || FINAL.has(op.state)) return;
+    if (!this.linkDown(m)) {
+      this.detach(op, m, m.message ?? refused);
+      return;
+    }
+    if (step) this.owe(op, m, step);
+  }
+
+  /** The step of the way home (or the landing) a member whose link is lost is sent once it is back. */
+  private owe(op: SwarmRt, m: MemberRt, step: HomewardStep): void {
+    m.state = 'returning';
+    m.owed = step;
+    if (m.linkLost) m.message = `${LINK_LOST} – ${this.whileLost(op, m)}`;
+  }
+
+  /** What becomes of a member whose data link is lost (said in its message, see `onLinkLost`). */
+  private whileLost(op: SwarmRt, m: MemberRt): string {
+    if (op.state === 'returning') {
+      if (m.owed === 'land') return 'it is told to land once it is back, unless it has landed by then';
+      if (m.owed) return 'it is sent on its way home once it is back – the others wait for it at their next step home';
+      return op.homeward && op.homeward !== 'land' ? 'the others wait for it at their next step home' : 'it was told to land and lands by itself';
+    }
+    if (m.state === 'flying') return 'it holds by itself at its next sync point, where the others wait for it';
+    if (m.state === 'waiting') return 'it holds by itself at its sync point, where the others wait for it';
+    return 'the others wait for it';
+  }
+
+  /** Sends a member its step of "Return all home" (climb on the spot, fly home) or the landing. */
+  private sendStep(op: SwarmRt, m: MemberRt, step: HomewardStep): void {
+    const t = this.deps.hub.telemetryOf(m.droneId);
+    const target = step === 'climb' ? t : (m.home ?? t);
+    const sent =
+      step === 'land'
+        ? this.command(op, m, 'land', 'returning')
+        : target
+          ? this.command(op, m, 'goto', 'returning', { lat: target.lat, lon: target.lon, alt: m.returnAltM ?? t?.altRel })
+          : Promise.resolve(false);
+    void sent.then((ok) => {
+      if (!ok) this.notTaken(op, m, step === 'land' ? 'LAND refused' : 'Return refused', step);
+      this.changed(op);
+    });
   }
 
   // =======================================================================================
@@ -660,6 +803,100 @@ export class SwarmService {
     return id ? (this.ops.get(id) ?? null) : null;
   }
 
+  /**
+   * A member's data link is lost: it stays in its operation. Flying its mission it holds by itself
+   * at its next sync point (an unlimited loiter), where the others wait for it (see `evaluate`); on
+   * its way home the others wait for it at their next step (see `homewardNext`). It is sent nothing
+   * until it is back (see `relinked`) – its own failsafe may still take it out (it leaves the
+   * operation then). Said once; the operator decides if it does not come back.
+   */
+  private onLinkLost(droneId: string): void {
+    const op = this.opOf(droneId);
+    const m = op?.members.find((x) => x.droneId === droneId);
+    if (!op || !m || MEMBER_FINAL.has(m.state) || FINAL.has(op.state) || op.state === 'uploading' || op.state === 'ready') return;
+    m.linkLost = true;
+    m.linkBack = false;
+    const what = this.whileLost(op, m);
+    m.message = `${LINK_LOST} – ${what}`;
+    this.deps.notifications.create(op.orgId, {
+      level: 'warning',
+      category: 'swarm',
+      code: 'swarm_member_link_lost',
+      droneId: m.droneId,
+      title: 'Swarm drone lost its data link',
+      message: `${m.name} in "${op.name}": data link lost – ${what}. Return all home, land all or end the operation if it does not come back.`,
+      data: { swarmId: op.id },
+    });
+    this.changed(op);
+  }
+
+  /**
+   * A member whose data link was lost is back – it said hello again (its mission re-established,
+   * where it got to told) and its data is new: what it says tells what it took of the commands
+   * sent as its link was lost, and what it missed is sent now. On the way home it is sent the step
+   * it is owed (it left the operation if a mode of its own took it meanwhile – a failsafe). Flying
+   * the mission: a start it did not take is sent again; a pause it did not take is undone (or sent,
+   * the operation paused meanwhile); a resume at a hold it did not take leaves it there – the
+   * others wait for it at the next one, and the operator decides (see `evaluate`).
+   */
+  private relinked(op: SwarmRt, m: MemberRt, t: Telemetry): void {
+    m.linkLost = false;
+    m.linkBack = false;
+    const doubt = m.inDoubt;
+    m.inDoubt = null;
+    if (m.message?.startsWith(LINK_LOST)) m.message = null;
+    if (m.state === 'returning') {
+      const step = m.owed;
+      m.owed = null;
+      if (!step || !t.inAir) return;
+      const allowed = ['MISSION', 'HOLD', 'GUIDED', 'TAKEOFF', ...(step === 'land' ? ['LAND'] : [])];
+      if (!allowed.includes(t.mode)) {
+        this.detach(op, m, `Switched to ${t.mode} mode while its data link was lost`);
+        return;
+      }
+      // The step the others are at ("Land all" since: the landing).
+      this.sendStep(op, m, op.homeward ?? 'land');
+      return;
+    }
+    if (doubt === 'mission_start' && !t.inAir && !t.armed) {
+      // It took off and came down again by itself meanwhile (its failsafe): out of the operation.
+      if (m.seq > 0) {
+        this.detach(op, m, 'Landed before the end of its mission');
+        return;
+      }
+      void this.command(op, m, 'mission_start', 'flying').then((ok) => {
+        if (!ok) this.notTaken(op, m, 'Start refused');
+        this.changed(op);
+      });
+      return;
+    }
+    // Paused by itself (it took a pause it was not answered for) or released and gone on: told by
+    // its mode. A pause it did not take: it flies on to its next hold.
+    if (doubt === 'mission_pause' && t.mode !== 'HOLD' && (m.state === 'paused' || m.state === 'waiting')) {
+      m.state = 'flying';
+      m.waitingAt = null;
+    }
+    // A resume it did not take (paused, it still holds where it is): the others went on – they wait
+    // for it at their next sync point, the operator decides.
+    if (doubt === 'mission_resume' && t.mode === 'HOLD' && m.state === 'flying') {
+      m.state = 'paused';
+      if (op.state === 'running') {
+        this.leaveBehind(
+          op,
+          m,
+          `${LEFT_BEHIND}, paused: resuming did not reach it as its data link was lost – the others wait for it at their next sync point; pause all and resume all to set it going, or return all home, land all or end the operation`,
+        );
+      }
+    }
+    // The operation was paused meanwhile: so is it.
+    if (op.state === 'paused' && m.state === 'flying' && t.inAir) {
+      void this.command(op, m, 'mission_pause', 'paused').then((ok) => {
+        if (!ok) this.notTaken(op, m, 'Pause refused');
+        this.changed(op);
+      });
+    }
+  }
+
   private onProgress(droneId: string, seq: number, total: number): void {
     const rel = this.released.get(droneId);
     if (rel) {
@@ -676,36 +913,108 @@ export class SwarmService {
     m.seq = seq;
     m.total = total;
     m.syncPassed = Math.max(m.syncPassed, m.syncPoints.filter((s) => s < seq).length);
+    // Waiting at a hold, its mission moved on past it: it took its release (one sent as its link
+    // was lost, or whose progress was lost – told now).
+    const hold = m.state === 'waiting' ? m.holds.find((h) => h.ordinal === m.waitingAt) : undefined;
+    if (hold && seq > hold.index) {
+      m.state = 'flying';
+      m.waitingAt = null;
+      this.notBehind(m);
+    }
     this.evaluate(op);
     this.changed(op);
   }
 
-  /** Holds drones that are ahead of a barrier and releases those whose barrier everyone passed. */
-  private evaluate(op: SwarmRt): void {
-    if (op.state !== 'running' && op.state !== 'paused') return;
+  /**
+   * Releases the members waiting at a sync point. At a hold (the drones keep it by themselves) all
+   * together: once every member taking part waits at it and every one can be reached – one whose
+   * data link is lost, or whose data is old, is waited for. A member still at a hold the others
+   * have left (its release did not reach it) stays there – they wait for it at the next one – and
+   * the operator decides (Return all, Land all, End). After a sync point that is no hold (none is
+   * planned: a take-off without home) a member that is ahead is held by a pause and released once
+   * every member reached it. Returns whether a member's state changed.
+   */
+  private evaluate(op: SwarmRt): boolean {
+    if (op.state !== 'running' && op.state !== 'paused') return false;
     const active = op.members.filter((m) => !MEMBER_FINAL.has(m.state));
-    if (!active.length) return;
-    const minPassed = Math.min(...active.map((m) => m.syncPassed));
-    for (const m of active) {
-      if (m.state !== 'flying' || m.syncPassed <= minPassed || m.syncPassed === 0) continue;
-      m.waitingAt = m.syncPassed - 1;
-      void this.command(op, m, 'mission_pause', 'waiting').then((ok) => {
-        if (!ok && !MEMBER_FINAL.has(m.state)) this.detach(op, m, m.message ?? 'Hold refused');
-        this.changed(op);
-      });
-    }
-    for (const m of active) {
-      if (m.state !== 'waiting' || m.waitingAt === null || minPassed < m.waitingAt + 1) continue;
+    if (!active.length) return false;
+    let changed = false;
+    const release = (m: MemberRt) => {
+      const from = m.waitingAt;
       m.waitingAt = null;
+      changed = true;
       if (op.state === 'paused') {
         m.state = 'paused';
-        continue;
+        return;
       }
       void this.command(op, m, 'mission_resume', 'flying').then((ok) => {
-        if (!ok && !MEMBER_FINAL.has(m.state)) this.detach(op, m, m.message ?? 'Resume refused');
+        if (ok) m.releasedFrom = from;
+        else this.notTaken(op, m, 'Resume refused');
+        this.changed(op);
+      });
+    };
+    const isHold = (m: MemberRt, ordinal: number) => m.holds.some((h) => h.ordinal === ordinal);
+    const k = active[0]!.waitingAt;
+    if (k !== null && active.every((m) => m.state === 'waiting' && m.waitingAt === k) && active.every((m) => isHold(m, k))) {
+      // Paused meanwhile: they wait for "Resume all" (they hold there by themselves).
+      if (op.state === 'running' && !active.every((m) => this.reachable(m))) return false;
+      for (const m of active) release(m);
+      return true;
+    }
+    const minPassed = Math.min(...active.map((m) => m.syncPassed));
+    for (const m of active) {
+      if (m.state !== 'flying' || m.syncPassed <= minPassed || m.syncPassed === 0 || isHold(m, m.syncPassed - 1) || !this.reachable(m)) continue;
+      m.waitingAt = m.syncPassed - 1;
+      changed = true;
+      void this.command(op, m, 'mission_pause', 'waiting').then((ok) => {
+        if (!ok) this.notTaken(op, m, 'Hold refused');
         this.changed(op);
       });
     }
+    for (const m of active) {
+      const w = m.waitingAt;
+      if (m.state !== 'waiting' || w === null) continue;
+      if (isHold(m, w)) {
+        if (!active.some((x) => x.syncPassed > w + 1 || (x.syncPassed === w + 1 && x.waitingAt !== w))) continue;
+        // The others have left it. It took its release there – it only took it back to its loiter
+        // (switched to HOLD meanwhile): released again. Its release did not reach it (its data link
+        // was lost): it stays there, the others wait for it at their next one.
+        if (m.releasedFrom === w) {
+          if (op.state === 'paused' || this.reachable(m)) release(m);
+        } else if (!m.leftBehind) {
+          this.leaveBehind(
+            op,
+            m,
+            `${LEFT_BEHIND} at sync point ${w + 1}: its release did not reach it as its data link was lost – the others wait for it at their next one; return all home, land all or end the operation`,
+          );
+          changed = true;
+        }
+        continue;
+      }
+      if (minPassed >= w + 1 && (op.state === 'paused' || this.reachable(m))) release(m);
+    }
+    return changed;
+  }
+
+  /** Set going again (or brought home): no longer left behind. */
+  private notBehind(m: MemberRt): void {
+    m.leftBehind = false;
+    if (m.message?.startsWith(LEFT_BEHIND)) m.message = null;
+  }
+
+  /** A member stays behind where it is (see `evaluate`, `relinked`): said once, the operator decides. */
+  private leaveBehind(op: SwarmRt, m: MemberRt, message: string): void {
+    m.leftBehind = true;
+    m.message = message;
+    this.deps.notifications.create(op.orgId, {
+      level: 'warning',
+      category: 'swarm',
+      code: 'swarm_member_left_behind',
+      droneId: m.droneId,
+      title: 'Swarm drone left behind',
+      message: `${m.name} in "${op.name}": ${message}.`,
+      data: { swarmId: op.id },
+    });
   }
 
   private onTelemetry(droneId: string, t: Telemetry): void {
@@ -717,6 +1026,16 @@ export class SwarmService {
     m.inAir = t.inAir;
     if (t.inAir) m.airborne = true;
     if (op.state !== 'running' && op.state !== 'paused' && op.state !== 'returning') return;
+    // Back after its data link was lost: judged once it said hello again and its data is new.
+    if (m.linkLost) {
+      if (!m.linkBack || this.deps.hub.dataLate(droneId)) return;
+      this.relinked(op, m, t);
+      this.changed(op);
+      if (MEMBER_FINAL.has(m.state) || !this.ops.has(op.id)) return;
+    }
+    // Members held for one that could not be reached (its data link lost, its data old): released
+    // once every one can be.
+    if (op.members.some((x) => x.state === 'waiting') && this.evaluate(op)) this.changed(op);
     if (m.airborne && !t.inAir && !t.armed) {
       // Landed: it completed the operation – at the end of its mission, or brought home by the
       // operation ("Return all", "Land all"). Down before that by itself (its failsafe, a switch
@@ -796,12 +1115,9 @@ export class SwarmService {
     op.message = next === 'home' ? 'Flying home, each drone at its own altitude' : 'Landing';
     for (const x of going) {
       x.homewardReady = false;
-      const target = x.home ?? this.deps.hub.droneState(x.droneId)?.telemetry ?? null;
-      const sent = next === 'land' ? this.command(op, x, 'land', 'returning') : target ? this.command(op, x, 'goto', 'returning', { lat: target.lat, lon: target.lon, alt: x.returnAltM ?? undefined }) : Promise.resolve(false);
-      void sent.then((ok) => {
-        if (!ok && !MEMBER_FINAL.has(x.state)) this.detach(op, x, x.message ?? (next === 'land' ? 'LAND refused' : 'Return refused'));
-        this.changed(op);
-      });
+      // Its data link lost (it got there before): sent once it is back (see `relinked`).
+      if (this.linkDown(x)) this.owe(op, x, next);
+      else this.sendStep(op, x, next);
     }
     this.changed(op);
   }

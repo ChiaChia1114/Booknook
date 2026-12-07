@@ -5,11 +5,12 @@ import {
   destinationPoint,
   formationPlans,
   haversineDistance,
-  holdAtFinalSyncPoint,
+  holdAtSyncPoints,
   initialBearing,
   newItemId,
   planSwarm,
   planTimeline,
+  returnsAfterFinalSyncPoint,
   separationOverTime,
   splitPlan,
   swarmSyncPoints,
@@ -154,14 +155,35 @@ describe('slot assignment, sync points and timing', () => {
     expect(Math.min(...speeds.flat())).toBeLessThan(10);
   });
 
-  it('holds at the last sync point when the return home follows it', () => {
-    const p = plan([{ id: newItemId(), type: 'takeoff', alt: 30 }, wp(at(0, 100)), wp(at(0, 200)), { id: newItemId(), type: 'camera_trigger', triggerDistanceM: 0 }, { id: newItemId(), type: 'rtl' }]);
-    const held = holdAtFinalSyncPoint(p, [0, 1, 2]);
-    expect(held.items[2]).toMatchObject({ type: 'loiter', unlimited: true, lat: p.items[2]!.lat, alt: 50 });
-    expect(held.items[1]!.type).toBe('waypoint');
-    // Not when more waypoints follow, nor for a take-off-only sync.
-    expect(holdAtFinalSyncPoint(p, [0, 1]).items[1]!.type).toBe('waypoint');
-    expect(holdAtFinalSyncPoint(p, [0])).toBe(p);
+  it('makes every sync point a hold the drone keeps by itself', () => {
+    const timed = { ...wp(at(0, 300)), holdS: 5 };
+    const circle = { id: newItemId(), type: 'loiter' as const, ...at(0, 400), alt: 40, radiusM: 20, turns: 2 };
+    const p = {
+      ...plan([{ id: newItemId(), type: 'takeoff', alt: 30 }, wp(at(0, 100)), { ...wp(at(0, 200)), yawDeg: 90, speed: 6 }, timed, circle, { id: newItemId(), type: 'camera_trigger', triggerDistanceM: 0 }, { id: newItemId(), type: 'rtl' }]),
+      home: { ...HOME, alt: 0 },
+    };
+    const held = holdAtSyncPoints(p, [0, 2, 3, 4]);
+    const items = held.plan.items;
+    // Above the take-off spot at the take-off altitude; then the plain waypoint itself (its
+    // heading and speed kept); after the waypoint with a hold time and after the timed loiter.
+    expect(held.syncPoints).toEqual([1, 3, 5, 7]);
+    for (const i of held.syncPoints) expect(items[i]).toMatchObject({ type: 'loiter', unlimited: true });
+    expect(items[1]).toMatchObject({ lat: HOME.lat, lon: HOME.lon, alt: 30 });
+    expect(items[2]).toBe(p.items[1]);
+    expect(items[3]).toMatchObject({ id: p.items[2]!.id, lat: p.items[2]!.lat, alt: 50, yawDeg: 90, speed: 6 });
+    expect(items[3]!.radiusM).toBeUndefined();
+    expect(items[4]).toBe(timed);
+    expect(items[5]).toMatchObject({ lat: timed.lat, lon: timed.lon, alt: 50 });
+    expect(items[6]).toBe(circle);
+    expect(items[7]).toMatchObject({ lat: circle.lat, lon: circle.lon, alt: 40 });
+    expect(items[7]!.radiusM).toBeUndefined();
+    expect(items.slice(8)).toEqual(p.items.slice(5));
+    // Without home the take-off itself stays the sync point (the operation holds the drone).
+    expect(holdAtSyncPoints({ ...p, home: null }, [0]).syncPoints).toEqual([0]);
+    // The members return home together when the return home follows the last sync point.
+    expect(returnsAfterFinalSyncPoint(p, [0, 2, 3, 4])).toBe(true);
+    expect(returnsAfterFinalSyncPoint(p, [0, 2])).toBe(false);
+    expect(returnsAfterFinalSyncPoint(p, [0])).toBe(false);
   });
 
   it('inserts barrier waits into the timelines', () => {
@@ -207,8 +229,13 @@ describe('complete swarm plan', () => {
     expect(r.members).toHaveLength(3);
     expect(new Set(r.members.map((m) => m.slot))).toEqual(new Set([0, 1, 2]));
     expect(r.members.every((m) => m.plan.home!.lat === members.find((x) => x.id === m.droneId)!.position.lat)).toBe(true);
-    // Take-off, both waypoints, the return altitude and above home.
+    // Take-off, both waypoints, the return altitude and above home – each a hold the drone keeps
+    // by itself (the first above its take-off spot).
     expect(r.members.every((m) => m.syncPoints.length === 5)).toBe(true);
+    for (const m of r.members) {
+      for (const i of m.syncPoints) expect(m.plan.items[i]).toMatchObject({ type: 'loiter', unlimited: true });
+      expect(m.plan.items[m.syncPoints[0]!]).toMatchObject({ lat: m.plan.home!.lat, lon: m.plan.home!.lon });
+    }
     expect(r.separation!.distanceM).toBeGreaterThan(10);
     expect(r.warnings).toEqual([]);
     expect(r.durationS).toBeGreaterThan(100);
@@ -298,7 +325,9 @@ describe('complete swarm plan', () => {
       const r = planSwarm(route, row(60), { mode: 'formation', pattern: 'line', spacingM: 8, altStepM, syncWaypoints: true, maxAltM: 120 });
       expect(r.warnings, `step ${altStepM}`).toEqual([]);
       const order = (key: (m: (typeof r.members)[number]) => number) => [...r.members].sort((a, b) => key(a) - key(b)).map((m) => m.droneId);
-      expect(order((m) => m.returnAltM)).toEqual(order((m) => Math.max(...m.plan.items.filter((it) => it.type === 'waypoint').map((it) => it.alt ?? 0))));
+      // Its own altitudes: the mission's waypoints (holds at sync points), not the way home.
+      const own = (m: (typeof r.members)[number]) => m.plan.items.slice(0, -3).filter((it) => it.type === 'waypoint' || it.type === 'loiter');
+      expect(order((m) => m.returnAltM)).toEqual(order((m) => Math.max(...own(m).map((it) => it.alt ?? 0))));
     }
   });
 

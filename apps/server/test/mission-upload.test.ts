@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { destinationPoint, haversineDistance } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
-import { Viewer, addMember, api, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
+import { Viewer, addMember, api, cutDataLink, signup, startServer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 
@@ -320,6 +320,41 @@ describe('Loaded mission lifecycle', () => {
     await waitFor(() => s.ctx.db.get<any>("SELECT * FROM flights WHERE id = ? AND status = 'completed'", flight.id), 60_000);
     await waitFor(() => s.ctx.hub.droneState(droneId)?.mission === null, 10_000);
     expect((await del()).statusCode).toBe(200);
+  }, 90_000);
+
+  it('tells where the drone got to in its mission while its link was lost as soon as it is back – its progress messages went nowhere', async () => {
+    await landed();
+    const m = await createMission(pilot, 'On by itself', [
+      { type: 'takeoff', alt: 6 },
+      { type: 'waypoint', ...destinationPoint(HOME, 300, 40), alt: 6 },
+      { type: 'loiter', ...destinationPoint(HOME, 300, 80), alt: 6, unlimited: true },
+      { type: 'rtl' },
+    ]);
+    expect((await upload(pilot, m)).json()).toMatchObject({ result: 'accepted' });
+    const sim = (client as unknown as { opts: { drone: VirtualDrone } }).opts.drone;
+    const told: number[] = [];
+    const onProgress = (_orgId: string, id: string, seq: number) => {
+      if (id === droneId) told.push(seq);
+    };
+    s.ctx.hub.events.on('progress', onProgress);
+    try {
+      expect((await command(pilot, 'mission_start')).json().result).toBe('accepted');
+      await waitFor(() => (told.includes(1) ? true : null), 20_000);
+      // Its link is lost on the way to its loiter: it flies on by itself, and loiters there.
+      const link = cutDataLink(client);
+      await waitFor(() => !s.ctx.hub.droneState(droneId)?.online, 5_000);
+      await waitFor(() => (sim.missionIndex === 2 && sim.mode === 'MISSION' ? true : null), 30_000);
+      expect(told.at(-1)).toBe(1);
+      // Back: where it says it is (its hello) is told at once – it loiters there, nothing else would
+      // tell it (a swarm operation would wait for it there for ever).
+      link.back();
+      await waitFor(() => (told.at(-1) === 2 ? true : null), 10_000);
+      expect(s.ctx.hub.droneState(droneId)?.mission).toMatchObject({ missionId: m, seq: 2 });
+    } finally {
+      s.ctx.hub.events.off('progress', onProgress);
+    }
+    expect((await command(pilot, 'rtl')).json().result).toBe('accepted');
+    await landed();
   }, 90_000);
 
   it('does not let another mission replace the one a flight is flying, even paused in the air', async () => {

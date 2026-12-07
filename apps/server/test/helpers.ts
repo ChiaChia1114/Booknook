@@ -9,6 +9,7 @@ import type { AppContext } from '../src/context';
 import { Db, type Param } from '../src/db/database';
 import { MIGRATIONS } from '../src/db/schema';
 import type { FastifyInstance } from 'fastify';
+import type { LinkClient } from '@athena-sky/simulator';
 
 process.removeAllListeners('warning');
 
@@ -237,12 +238,32 @@ export function recordCommands(ctx: AppContext) {
   const hub = ctx.hub;
   const orig = hub.sendCommand.bind(hub);
   hub.sendCommand = (async (...args: Parameters<typeof orig>) => {
+    // A start checked against the airspace first is sent by the hub calling itself again (once
+    // checked): one command, logged once.
+    if (args[6]?.airspaceChecked) return orig(...args);
     const at = Date.now();
     const r = await orig(...args);
     log.push({ userId: args[2].id, droneId: args[1], command: args[3], delivered: r.delivered, at });
     return r;
   }) as typeof hub.sendCommand;
   return { log, restore: () => void (hub.sendCommand = orig) };
+}
+
+/**
+ * Cuts a simulated drone's data link: the drone flies on by itself, out of reach (its client does
+ * not reconnect) until `back` connects it again.
+ */
+export function cutDataLink(client: LinkClient): { back(): void } {
+  const link = client as unknown as { stopped: boolean; backoffMs: number; ws: { terminate(): void } | null; connect(): void };
+  link.stopped = true;
+  link.ws?.terminate();
+  return {
+    back: () => {
+      link.stopped = false;
+      link.backoffMs = 1000;
+      link.connect();
+    },
+  };
 }
 
 /** Invites `member` into the admin's organisation and accepts the invitation as `member`. */

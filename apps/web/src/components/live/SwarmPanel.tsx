@@ -91,6 +91,25 @@ export function SwarmPanel({
     return d?.online && d.late && !MEMBER_DONE.has(m.state) ? d : null;
   };
   const lateMembers = (shownOp?.members ?? []).map(lateMember).filter((d): d is DroneView => !!d);
+  // A member whose data link is lost (its drone offline) stays in the operation: it holds by itself
+  // at its next sync point, where the others wait for it – resuming waits for it (the cloud refuses
+  // it too), "Return all" and "Land all" reach it once it is back.
+  const offlineMember = (m: { droneId: string; state: string }): boolean => {
+    const d = live.drones[m.droneId];
+    return !!d && !d.online && !MEMBER_DONE.has(m.state);
+  };
+  const offlineNames = (shownOp?.members ?? []).filter(offlineMember).map((m) => m.name);
+  const oneOffline = offlineNames.length === 1;
+  // Why taking off or resuming is not offered now (null: it is).
+  const waitsFor =
+    shownOp && shownOp.state !== 'running'
+      ? [
+          offlineNames.length ? `${offlineNames.join(', ')} ${oneOffline ? 'has' : 'have'} no data link.` : '',
+          lateMembers.length ? lateMembers.map((d) => lateText(d)).join(' ') : '',
+        ]
+          .filter(Boolean)
+          .join(' ') || null
+      : null;
   // A running operation may be among the earlier ones: until they are loaded, no new one is offered.
   const opsLoading = !op && !history.data && !history.error;
 
@@ -247,6 +266,11 @@ export function SwarmPanel({
                     {lateLabel(lateMember(m)!)}
                   </span>
                 )}
+                {offlineMember(m) && (
+                  <span className="chip danger" data-testid={`swarm-nolink-${m.name}`} title="Its data link is lost: flying its mission it holds by itself at its next sync point, where the others wait for it">
+                    no data link
+                  </span>
+                )}
                 {m.message && <div className="small muted swarm-msg">{m.message}</div>}
               </div>
             ))}
@@ -259,9 +283,10 @@ export function SwarmPanel({
                 <BusyButton
                   className={`btn small${shownOp.state === 'ready' ? ' ok solid' : shownOp.state === 'paused' ? ' primary' : ''}`}
                   busy={!!busy}
-                  // Taking off or resuming waits for every drone's data (what a late one does is not known).
-                  disabled={shownOp.state !== 'running' && lateMembers.length > 0}
-                  title={shownOp.state !== 'running' && lateMembers.length > 0 ? `${lateMembers.map((d) => lateText(d)).join(' ')} ${shownOp.state === 'ready' ? 'The take-off' : 'Resuming'} waits for its data.` : undefined}
+                  // Taking off or resuming waits for every drone's data link and new data (what a late
+                  // one does is not known; one whose link is lost would be left behind).
+                  disabled={!!waitsFor}
+                  title={waitsFor ? `${waitsFor} ${shownOp.state === 'ready' ? 'The take-off' : 'Resuming'} waits for ${offlineNames.length + lateMembers.length === 1 ? 'it' : 'them'}.` : undefined}
                   onClick={() => act(shownOp.state === 'ready' ? 'start' : shownOp.state === 'running' ? 'pause' : 'resume')}
                 >
                   {shownOp.state === 'ready' ? (
@@ -285,13 +310,20 @@ export function SwarmPanel({
                   busy={!!busy}
                   onClick={() => act('rtl')}
                   // A drone with no new data is not set moving: it is held where it is and leaves the operation.
-                  title={`Each drone climbs to its own return altitude, then all fly home and land together${lateMembers.length ? ` – ${lateMembers.map((d) => d.name).join(', ')}: no new data, held where ${lateMembers.length === 1 ? 'it is' : 'they are'} and left out` : ''}`}
+                  title={`Each drone climbs to its own return altitude, then all fly home and land together${lateMembers.length ? ` – ${lateMembers.map((d) => d.name).join(', ')}: no new data, held where ${lateMembers.length === 1 ? 'it is' : 'they are'} and left out` : ''}${
+                    offlineNames.length ? ` – ${offlineNames.join(', ')}: no data link, ${oneOffline ? 'it climbs' : 'they climb'} once back (the others wait for ${oneOffline ? 'it' : 'them'})` : ''
+                  }`}
                 >
                   <House /> Return all
                 </BusyButton>
               )}
               {(shownOp.state === 'running' || shownOp.state === 'paused' || shownOp.state === 'returning') && (
-                <BusyButton className="btn small" busy={!!busy} onClick={() => act('land')} title="Every drone lands where it is">
+                <BusyButton
+                  className="btn small"
+                  busy={!!busy}
+                  onClick={() => act('land')}
+                  title={`Every drone lands where it is${offlineNames.length ? ` – ${offlineNames.join(', ')}: no data link, told to land once back` : ''}`}
+                >
                   <PlaneLanding /> Land all
                 </BusyButton>
               )}

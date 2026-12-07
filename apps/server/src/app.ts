@@ -15,7 +15,7 @@ import { openDb } from './db/database';
 import { authHook } from './auth/auth';
 import { HttpError, badRequest } from './lib/errors';
 import { createMailer } from './lib/mailer';
-import { FileStorage } from './lib/storage';
+import { FileStorage, type StorageCategory } from './lib/storage';
 import { Hub } from './realtime/hub';
 import { FlightRecorder } from './flights/recorder';
 import { discardInterruptedImports } from './flights/import';
@@ -131,6 +131,9 @@ function ownerOf(req: FastifyRequest): string {
   return req.auth ? `user:${req.auth.user.id}` : `ip:${req.ip}`;
 }
 
+/** The table whose rows refer to the stored files of each kind. */
+const FILE_TABLES: Record<StorageCategory, string> = { logs: 'flight_files', payload: 'payload_images', firmware: 'firmware_packages' };
+
 function isFile(path: string): boolean {
   try {
     return statSync(path).isFile();
@@ -155,6 +158,10 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   const allowPrivate = opts.allowPrivateTargets ?? process.env.ATHENA_ALLOW_PRIVATE_TARGETS === '1';
   const ctx = { config, db, log: app.log, allowPrivateTargets: allowPrivate } as AppContext;
   ctx.storage = new FileStorage(config.dataDir);
+  // Files the last run left being written or read (an upload, a log parsed – stopped meanwhile):
+  // removed, unless a row refers to them (stopped right after its commit: moved to their place).
+  const swept = ctx.storage.sweep((category, path) => !!db.get(`SELECT 1 FROM ${FILE_TABLES[category]} WHERE storage_path = ? LIMIT 1`, path));
+  if (swept.removed) app.log.warn({ files: swept.removed }, 'removed files whose upload was interrupted');
   // Logs whose import the last run did not finish: removed, so they can be uploaded again.
   const interrupted = discardInterruptedImports(db, ctx.storage);
   if (interrupted) app.log.warn({ flights: interrupted }, 'removed flights whose log import was interrupted');
