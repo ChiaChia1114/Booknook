@@ -72,6 +72,8 @@ export interface ULogFile {
   dropouts: { t: number; durationMs: number }[];
   /** Log messages and dropout notes beyond `maxMessages`, counted but not kept. */
   droppedMessages: number;
+  /** Log messages and dropout notes `keepMessage` said no to, counted but not kept. */
+  beyondMessages: number;
 }
 
 export interface ParseOptions {
@@ -83,6 +85,11 @@ export interface ParseOptions {
   maxSamplesPerTopic?: number;
   /** Most log messages (and dropout notes) kept; the others are counted. Default: all. */
   maxMessages?: number;
+  /**
+   * Of the log messages and dropout notes, those at boot times (µs) this says no to are counted
+   * (`beyondMessages`) and not kept: they take none of the `maxMessages` places. Default: all kept.
+   */
+  keepMessage?: (t: number) => boolean;
   /** Of an included topic, samples less than this after the last one kept are skipped (µs). */
   minIntervalUs?: (topicName: string) => number;
 }
@@ -298,6 +305,7 @@ export function* parseULogSteps(buf: Uint8Array, opts: ParseOptions = {}): Steps
   const include = opts.include ?? (() => false);
   const maxSamples = opts.maxSamplesPerTopic ?? Infinity;
   const maxMessages = opts.maxMessages ?? ULOG_LIMITS.defaultMaxMessages;
+  const keepMessage = opts.keepMessage ?? null;
   let subscriptions = 0;
   let entries = 0;
   let lastYield = 0;
@@ -309,6 +317,7 @@ export function* parseULogSteps(buf: Uint8Array, opts: ParseOptions = {}): Steps
   const included: Subscription[] = [];
   let values = 0;
   let droppedMessages = 0;
+  let beyondMessages = 0;
   let lastTimestamp = 0;
   let count = 0;
 
@@ -431,27 +440,30 @@ export function* parseULogSteps(buf: Uint8Array, opts: ParseOptions = {}): Steps
         }
         break;
       }
-      case 'L': {
-        if (messages.length >= maxMessages) {
-          droppedMessages++;
-          break;
-        }
-        const lvl = buf[start]!;
-        const t = Number(dv.getBigUint64(start + 1, true));
-        messages.push({ t, level: lvl >= 48 ? lvl - 48 : lvl, text: td.decode(buf.subarray(start + 9, start + size)).replace(/\0+$/, '') });
-        break;
-      }
+      case 'L':
       case 'C': {
+        // The level, (for 'C' the tag,) the time, then the text: a message too short for its time is not one.
+        const textAt = type === 'L' ? 9 : 11;
+        if (size < textAt) break;
+        const t = Number(dv.getBigUint64(start + textAt - 8, true));
+        if (keepMessage && !keepMessage(t)) {
+          beyondMessages++;
+          break;
+        }
         if (messages.length >= maxMessages) {
           droppedMessages++;
           break;
         }
         const lvl = buf[start]!;
-        const t = Number(dv.getBigUint64(start + 3, true));
-        messages.push({ t, level: lvl >= 48 ? lvl - 48 : lvl, text: td.decode(buf.subarray(start + 11, start + size)).replace(/\0+$/, '') });
+        messages.push({ t, level: lvl >= 48 ? lvl - 48 : lvl, text: td.decode(buf.subarray(start + textAt, start + size)).replace(/\0+$/, '') });
         break;
       }
       case 'O': {
+        if (size < 2) break;
+        if (keepMessage && !keepMessage(lastTimestamp)) {
+          beyondMessages++;
+          break;
+        }
         if (dropouts.length >= maxMessages) {
           droppedMessages++;
           break;
@@ -483,7 +495,7 @@ export function* parseULogSteps(buf: Uint8Array, opts: ParseOptions = {}): Steps
       for (const k of Object.keys(t.data)) t.data[k] = pick(t.data[k]!);
     }
   }
-  return { version, headerTimestamp, info, params, topics, messages, dropouts, droppedMessages };
+  return { version, headerTimestamp, info, params, topics, messages, dropouts, droppedMessages, beyondMessages };
 }
 
 /** Returns the first topic instance (lowest multi id) with the given name. */

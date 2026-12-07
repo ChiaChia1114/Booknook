@@ -468,20 +468,101 @@ describe('reading logs', () => {
       message: `${(own + 12_000 - (MAX_LOG_EVENTS - 1)).toLocaleString('en')} more log messages were not imported`,
     });
 
-    // 5 000 of them at a time beyond the years 0000–9999, read among the first ten thousand: left
-    // out, and said to be; the last of those kept still says how many more there were – also with
-    // room left for them once those 5 000 are out: none lost unsaid.
+    // Messages at a time beyond the years 0000–9999 are left out, and said to be, before ten
+    // thousand are kept – they take no place, wherever they are in the file (read again once the
+    // log's time base is known): as in a JSON export of the same messages.
     const broken = Buffer.from(one);
     broken.writeBigUInt64LE(2n ** 62n, 4);
-    const mixed = normalizeLog(Buffer.concat([sim.ulog!, ...Array.from({ length: 5_000 }, () => broken), ...Array.from({ length: 5_100 }, () => one)]), 'spam.ulg');
-    expect(mixed.events.length).toBeLessThan(MAX_LOG_EVENTS);
-    expect(mixed.events.every((e) => e.t >= Date.UTC(2026, 0, 1) && e.t <= Date.UTC(2027, 0, 1))).toBe(true);
-    expect(mixed.events.filter((e) => e.code === 'log_event_times').map((e) => e.message)).toEqual(['5,000 log messages at times beyond the years 0000–9999 (UTC) not imported']);
-    const truncated = mixed.events.filter((e) => e.code === 'log_truncated');
-    expect(truncated).toHaveLength(1);
-    const more = Number(truncated[0]!.message.split(' ')[0]!.replace(/,/g, ''));
-    expect(more).toBeGreaterThan(0);
-    expect(mixed.events.length - 2 + more + 5_000).toBe(own + 10_100);
+    const spam = (parts: [Buffer, number][]) => normalizeLog(Buffer.concat([sim.ulog!, ...parts.flatMap(([b, n]) => Array.from({ length: n }, () => b))]), 'spam.ulg');
+    const inYears = (e: { t: number }) => e.t >= Date.UTC(2026, 0, 1) && e.t <= Date.UTC(2027, 0, 1);
+    const beyond = (n: number) => `${n.toLocaleString('en')} log messages at times beyond the years 0000–9999 (UTC) not imported`;
+    // 5 000 of them among the first ten thousand: the 5 100 others all kept.
+    const mixed = spam([
+      [broken, 5_000],
+      [one, 5_100],
+    ]);
+    expect(mixed.events).toHaveLength(own + 5_100 + 1);
+    expect(mixed.events.every(inYears)).toBe(true);
+    expect(mixed.events.filter((e) => e.code === 'log_event_times').map((e) => e.message)).toEqual([beyond(5_000)]);
+    expect(mixed.events.filter((e) => e.code === 'log_truncated')).toHaveLength(0);
+    // More than room for, those beyond before, after and on both sides of them: ten thousand in
+    // all – the earliest at good times, the last of them saying how many more there were.
+    const cases: [Buffer, number][][] = [
+      [
+        [broken, 600],
+        [one, 9_900],
+      ],
+      [
+        [broken, 600],
+        [one, 10_000],
+      ],
+      [
+        [one, 10_000],
+        [broken, 600],
+      ],
+      [
+        [broken, 300],
+        [one, 10_200],
+        [broken, 300],
+      ],
+    ];
+    for (const parts of cases) {
+      const good = own + parts.reduce((n, [b, k]) => n + (b === one ? k : 0), 0);
+      const log = spam(parts);
+      const label = parts.map(([b, k]) => `${b === one ? 'good' : 'beyond'} ${k}`).join(', ');
+      expect(log.events.every(inYears), label).toBe(true);
+      expect(log.events.filter((e) => e.code === 'log_event_times').map((e) => e.message), label).toEqual([beyond(600)]);
+      if (good + 1 <= MAX_LOG_EVENTS) {
+        expect(log.events, label).toHaveLength(good + 1);
+        expect(log.events.filter((e) => e.code === 'log_truncated'), label).toHaveLength(0);
+      } else {
+        expect(log.events, label).toHaveLength(MAX_LOG_EVENTS);
+        expect(log.events.filter((e) => e.code === null), label).toHaveLength(MAX_LOG_EVENTS - 2);
+        expect(log.events.filter((e) => e.code === 'log_truncated').map((e) => e.message), label).toEqual([`${(good - (MAX_LOG_EVENTS - 2)).toLocaleString('en')} more log messages were not imported`]);
+      }
+    }
+  });
+
+  it('leaves out the messages and dropouts of a ULog without a time base of its own at times beyond the years 0000–9999 as it is dated (ending when received) before keeping ten thousand', () => {
+    // Boot times only (no GNSS time): the log is dated to end when it was received – 2 s after
+    // its first position at 1 s (all in milliseconds a whole number of 4 µs: exact in doubles).
+    const receivedAt = Date.UTC(2026, 3, 1, 8, 0, 0);
+    const LAST = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
+    /** Positions at 1, 2 and 3 s; dropouts after a topic's sample at a time beyond the years, then after one at a good time. */
+    const writer = (beyondDropouts: number): ULogWriter => {
+      const w = new ULogWriter(0);
+      w.format('vehicle_global_position:uint64_t timestamp;double lat;double lon;float alt');
+      w.format('sensor_tick:uint64_t timestamp');
+      for (const us of [1_000_000, 2_000_000, 3_000_000]) w.data('vehicle_global_position', { timestamp: us, lat: 25, lon: 121, alt: 10 });
+      w.data('sensor_tick', { timestamp: 2 ** 62 });
+      for (let i = 0; i < beyondDropouts; i++) w.dropout(20);
+      w.data('sensor_tick', { timestamp: 2_000_000 });
+      for (let i = 0; i < 2; i++) w.dropout(20);
+      return w;
+    };
+    // Ten thousand dropouts beyond the years take none of the places of the two after them.
+    const drops = normalizeLog(writer(10_000).toBuffer(), 'dropouts.ulg', receivedAt);
+    expect(drops.events.map((e) => [e.t - receivedAt, e.code, e.message])).toEqual([
+      [-2000, 'log_event_times', '10,000 log messages at times beyond the years 0000–9999 (UTC) not imported'],
+      [-1000, 'log_dropout', 'Logging dropout 20 ms'],
+      [-1000, 'log_dropout', 'Logging dropout 20 ms'],
+    ]);
+    const w = writer(5);
+    for (let i = 0; i < 9_000; i++) w.log(6, 2_000_000, `good ${i}`);
+    for (let i = 0; i < 600; i++) w.log(6, 2 ** 62, 'broken');
+    // At the last instant of the year 9999 as the log is dated, and a millisecond after it.
+    const at = (ms: number) => 1000 * (ms + 2000 - receivedAt) + 1_000_000;
+    w.log(6, at(LAST), 'the last instant');
+    w.log(6, at(LAST + 1), 'after it');
+    for (let i = 0; i < 1_000; i++) w.log(6, 2_000_000, `good ${9_000 + i}`);
+    const log = normalizeLog(w.toBuffer(), 'boot-times.ulg', receivedAt);
+    expect(log.absoluteTime).toBe(false);
+    expect(log.endedAt).toBe(receivedAt);
+    expect(log.events).toHaveLength(MAX_LOG_EVENTS);
+    expect(log.events.every((e) => e.t >= receivedAt - 2000 && e.t <= LAST)).toBe(true);
+    expect(log.events.filter((e) => e.code === 'log_event_times').map((e) => e.message)).toEqual(['606 log messages at times beyond the years 0000–9999 (UTC) not imported']);
+    // 10 001 messages and 2 dropouts at good times: 9 998 kept, and how many more.
+    expect(log.events.filter((e) => e.code === 'log_truncated').map((e) => e.message)).toEqual(['5 more log messages were not imported']);
   });
 
   it('leaves out messages at times beyond the years 0000–9999 before keeping ten thousand: they take no room, and the last kept says how many more there were', () => {

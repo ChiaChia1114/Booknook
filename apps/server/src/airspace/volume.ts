@@ -13,7 +13,7 @@
  * that near is measured on the sphere.
  */
 import type { LatLon, Shape, XY } from '@athena-sky/shared';
-import { LocalProjection, distSegmentSegmentXY, haversineDistance, isValidLatLon, pointInPolygonXY, spreadOf } from '@athena-sky/shared';
+import { LocalProjection, copyShifts, distSegmentSegmentXY, haversineDistance, isValidLatLon, pointInPolygonXY, spreadOf, unwrapLon } from '@athena-sky/shared';
 import type { Steps } from '../lib/slice';
 
 /** About this many segment pairs (or edges of inside tests) are measured between two steps. */
@@ -99,12 +99,18 @@ export class PreparedVolume {
     if (this.prepared) return;
     const pts = this.ok ? pointsOf(this.shape) : [{ lat: 0, lon: 0 }];
     const v: XY[] = [];
+    // As `toXYs`: each point the short way round from the one before.
+    const { ref, kx, ky } = this.proj;
+    let prev = ref.lon;
     for (const p of pts) {
-      v.push(this.proj.toXY(p));
+      prev = unwrapLon(p.lon, prev);
+      v.push({ x: (prev - ref.lon) * kx, y: (p.lat - ref.lat) * ky });
       this.minLat = Math.min(this.minLat, p.lat);
       this.maxLat = Math.max(this.maxLat, p.lat);
       if (this.worked(1)) yield;
     }
+    // A polygon going round a pole: its ring closed round that pole (`ringXYs` – the cap it holds).
+    if (this.shape.kind === 'polygon') this.proj.roundPole(v, pts);
     this.ring = this.shape.kind === 'polygon' ? v : null;
     [this.from, this.to] = segmentsOf(this.shape.kind, v);
     for (const p of v) {
@@ -197,78 +203,87 @@ export class PreparedVolume {
     // Segments farther apart than this (on the sphere) cannot decide an answer within the limit –
     // nor farther than any point of the volume from any of the other.
     const margin = Math.min(limit + this.r + rb, haversineDistance(pointsOf(this.shape)[0]!, points[0]!));
-    const v = points.map((p) => this.proj.toXY(p));
+    // As `toXYs`: each point the short way round from the one before – a polygon going round a
+    // pole closed round it (`ringXYs`).
+    const v = other.kind === 'polygon' ? this.proj.ringXYs(points) : this.proj.toXYs(points);
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
     let minLat = this.minLat;
     let maxLat = this.maxLat;
-    for (let i = 0; i < v.length; i++) {
-      const p = v[i]!;
+    for (const p of v) {
       minX = Math.min(minX, p.x);
       minY = Math.min(minY, p.y);
       maxX = Math.max(maxX, p.x);
       maxY = Math.max(maxY, p.y);
-      minLat = Math.min(minLat, points[i]!.lat);
-      maxLat = Math.max(maxLat, points[i]!.lat);
+    }
+    for (const p of points) {
+      minLat = Math.min(minLat, p.lat);
+      maxLat = Math.max(maxLat, p.lat);
     }
     // Projecting the other's points is work too.
     if (this.worked(v.length)) yield;
     // In the projection, a distance is at most `spread` times what it is on the sphere.
     const spread = this.proj.spread(minLat, maxLat, margin);
     const reach = spreadOf(spread, margin);
-    if (minX - reach > this.maxX || maxX + reach < this.minX || minY - reach > this.maxY || maxY + reach < this.minY) return Infinity;
+    if (minY - reach > this.maxY || maxY + reach < this.minY) return Infinity;
+    // The other at each place 360° of longitude apart within reach of the volume (see `copyShifts`:
+    // a shape going on round a pole comes back there) – as it is, for most.
+    const shifts = copyShifts(minX, maxX, this.minX, this.maxX, reach, this.proj.turn);
     let core = Infinity;
+    for (const dx of shifts) {
+      if (core <= 0) break;
+      const w = dx === 0 ? v : v.map((p) => ({ x: p.x + dx, y: p.y }));
+      core = Math.min(core, yield* this.copySteps(other, w, minX + dx, minY, maxX + dx, maxY, spread, margin, core));
+    }
+    return core - this.r - rb;
+  }
+
+  /**
+   * The core distance (no radii) from the volume to the other shape's projected vertices `v` (one
+   * of its places 360° apart, its box `minX`…`maxY`), or `core` – the nearest found so far, at
+   * another of them – when that is nearer: whether one holds a vertex of the other, then the pairs
+   * of segments within reach.
+   */
+  private *copySteps(other: Shape, v: XY[], minX: number, minY: number, maxX: number, maxY: number, spread: number, margin: number, core: number): Steps<number> {
     // A vertex of the other shape inside the volume's polygon (only those in the volume's box can be).
     if (this.ring) {
       for (const p of v) {
         if (p.x < this.minX - EDGE_M || p.x > this.maxX + EDGE_M || p.y < this.minY - EDGE_M || p.y > this.maxY + EDGE_M) continue;
-        if (pointInPolygonXY(p, this.ring)) {
-          core = 0;
-          break;
-        }
+        if (pointInPolygonXY(p, this.ring)) return 0;
         if (this.worked(this.ring.length)) yield;
       }
     }
     // A vertex of the volume inside the other's polygon: an end of a segment in the polygon's box.
-    if (core > 0 && other.kind === 'polygon') {
+    if (other.kind === 'polygon') {
       for (const k of this.candidates(minX - EDGE_M, minY - EDGE_M, maxX + EDGE_M, maxY + EDGE_M)) {
         for (const p of [this.from[k]!, this.to[k]!]) {
           if (p.x < minX - EDGE_M || p.x > maxX + EDGE_M || p.y < minY - EDGE_M || p.y > maxY + EDGE_M) continue;
-          if (pointInPolygonXY(p, v)) {
-            core = 0;
-            break;
-          }
+          if (pointInPolygonXY(p, v)) return 0;
           if (this.worked(v.length)) yield;
         }
-        if (core === 0) break;
       }
     }
-    if (core > 0) {
-      // Pairs of segments: for each of the other's, the volume's within reach of it – the nearer the
-      // closest pair found so far, the fewer – each measured on the sphere unless they cross.
-      const [from, to] = segmentsOf(other.kind, v);
-      for (let i = 0; i < from.length && core > 0; i++) {
-        const q1 = from[i]!;
-        const q2 = to[i]!;
-        const g = spreadOf(spread, Math.min(margin, core));
-        for (const k of this.candidates(Math.min(q1.x, q2.x) - g, Math.min(q1.y, q2.y) - g, Math.max(q1.x, q2.x) + g, Math.max(q1.y, q2.y) + g)) {
-          const d = distSegmentSegmentXY(this.from[k]!, this.to[k]!, q1, q2);
-          if (d === 0) {
-            core = 0;
-            break;
-          }
-          if (d <= spreadOf(spread, Math.min(margin, core))) {
-            const m = this.proj.segmentsM(this.from[k]!, this.to[k]!, q1, q2);
-            if (m < core) core = m;
-            if (this.worked(4)) yield;
-          }
-          if (this.worked(1)) yield;
+    // Pairs of segments: for each of the other's, the volume's within reach of it – the nearer the
+    // closest pair found so far, the fewer – each measured on the sphere unless they cross.
+    const [from, to] = segmentsOf(other.kind, v);
+    for (let i = 0; i < from.length && core > 0; i++) {
+      const q1 = from[i]!;
+      const q2 = to[i]!;
+      const g = spreadOf(spread, Math.min(margin, core));
+      for (const k of this.candidates(Math.min(q1.x, q2.x) - g, Math.min(q1.y, q2.y) - g, Math.max(q1.x, q2.x) + g, Math.max(q1.y, q2.y) + g)) {
+        const d = distSegmentSegmentXY(this.from[k]!, this.to[k]!, q1, q2);
+        if (d === 0) return 0;
+        if (d <= spreadOf(spread, Math.min(margin, core))) {
+          const m = this.proj.segmentsM(this.from[k]!, this.to[k]!, q1, q2);
+          if (m < core) core = m;
+          if (this.worked(4)) yield;
         }
         if (this.worked(1)) yield;
       }
+      if (this.worked(1)) yield;
     }
-    return core - this.r - rb;
+    return core;
   }
 }

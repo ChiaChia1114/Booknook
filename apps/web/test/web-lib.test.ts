@@ -249,6 +249,19 @@ describe('places near the antimeridian on the maps', () => {
     expect(worldCopies([[-15, 179], [-15, -179]])).toEqual([[[-15, 179], [-15, 181]], [[-15, -181], [-15, -179]]]);
     expect(worldCopies([[-15, -179], [-15, 179]])).toEqual([[[-15, -179], [-15, -181]], [[-15, 181], [-15, 179]]]);
     expect(worldCopies([[-15, 170], [-15, 175]])).toEqual([[[-15, 170], [-15, 175]], [[-15, -190], [-15, -185]]]);
+    // One going on round a pole: each leg the short way round from the one before, as the checks take it.
+    expect(worldCopies([[-84, 0], [-84, 100], [-84, -160], [-84, -60]])).toEqual([
+      [[-84, 0], [-84, 100], [-84, 200], [-84, 300]],
+      [[-84, -360], [-84, -260], [-84, -160], [-84, -60]],
+    ]);
+    // An area round a pole: closed round it – the cap it holds; the same points as a line are not.
+    const cap: [number, number][] = [[-84, 0], [-84, 90], [-84, 180], [-84, -90]];
+    expect(worldCopies(cap, true)).toEqual([
+      [[-84, 0], [-84, 90], [-84, 180], [-84, 270], [-84, 360], [-90, 360], [-90, 0]],
+      [[-84, -360], [-84, -270], [-84, -180], [-84, -90], [-84, 0], [-90, 0], [-90, -360]],
+    ]);
+    expect(worldCopies(cap)[0]).toEqual([[-84, 0], [-84, 90], [-84, 180], [-84, 270]]);
+    expect(worldCopies(cap.map(([lat, lon]) => [-lat, lon]), true)[0]!.slice(-2)).toEqual([[90, 360], [90, 0]]);
     // Far from it, as it is.
     expect(worldCopies([[25, 121], [25.1, 121.2]])).toEqual([[[25, 121], [25.1, 121.2]]]);
     expect(worldCopies([])).toEqual([]);

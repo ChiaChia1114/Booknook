@@ -659,7 +659,8 @@ export default function Live3D(props: Live3DProps) {
         const color = Cesium.Color.fromCssColorString(ZONE_COLORS[z.type]);
         const base = hs[i] ?? 0;
         const common = { height: base + z.floorM, extrudedHeight: base + Math.min(z.ceilingM, 1500), material: color.withAlpha(0.15), outline: true, outlineColor: color };
-        if (z.geometry.kind === 'polygon') ds.entities.add({ name: z.name, polygon: { hierarchy: Cesium.Cartesian3.fromDegreesArray(z.geometry.polygon.flatMap((p) => [p.lon, p.lat])), ...common } });
+        // Edges straight in Mercator (rhumb lines) as on the map – along a parallel as checked: a polygon round a pole holds it.
+        if (z.geometry.kind === 'polygon') ds.entities.add({ name: z.name, polygon: { hierarchy: Cesium.Cartesian3.fromDegreesArray(z.geometry.polygon.flatMap((p) => [p.lon, p.lat])), arcType: Cesium.ArcType.RHUMB, ...common } });
         else if (z.geometry.kind === 'circle') ds.entities.add({ name: z.name, position: Cesium.Cartesian3.fromDegrees(z.geometry.center.lon, z.geometry.center.lat), ellipse: { semiMajorAxis: z.geometry.radiusM, semiMinorAxis: z.geometry.radiusM, ...common } });
         else ds.entities.add({ name: z.name, corridor: { positions: Cesium.Cartesian3.fromDegreesArray(z.geometry.line.flatMap((p) => [p.lon, p.lat])), width: z.geometry.bufferM * 2, ...common } });
       });

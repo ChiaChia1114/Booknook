@@ -3,11 +3,15 @@
  *
  * Long-range values (distance, bearing, destination) use spherical formulas.
  * Shape-vs-shape checks (airspace conflicts, geofences, corridors) take the
- * edges of shapes as straight in latitude and longitude and decide what touches
- * or contains what in a local equirectangular projection (which keeps straight
- * lines straight); the distance between two shapes is the sphere's, between the
- * nearest points – the projection only finds which pairs of edges can be the
- * nearest (`LocalProjection.spread`). Not within 1° of a pole.
+ * edges of shapes as straight in latitude and longitude, each the short way
+ * round between its own ends (`unwrapLon`), and decide what touches or contains
+ * what in a local equirectangular projection (which keeps straight lines
+ * straight), a shape with its copies 360° apart (`copyShifts`);
+ * the distance between two shapes is the sphere's, between the nearest points –
+ * the projection only finds which pairs of edges can be the nearest
+ * (`LocalProjection.spread`). A polygon whose edges go round a pole holds the
+ * cap between them and that pole (`turnsRoundPole`). Distances are accurate
+ * up to 500 km and 85° of latitude (`pointSegmentM`); not within 1° of a pole.
  */
 
 export interface LatLon {
@@ -174,23 +178,79 @@ export function interpolateLatLon(a: LatLon, b: LatLon, f: number): LatLon {
 }
 
 /**
- * The points with their longitudes taken the short way round from `ref` (the first point's, by
- * default) – as `LocalProjection`, and so every check, takes them: a line across the antimeridian
- * goes on east past 180° (or west past -180°), not back round the world. For boxes and flat maps,
- * where longitudes 360° apart are the same place; the points within 180° of `ref` stay as they are.
+ * The points with their longitudes as the edges between them go – as `LocalProjection.toXYs`, and
+ * so every check, takes a shape: each the short way round from the one before (`unwrapLon`; the
+ * first from `ref`, by default as it is). An edge goes the same way whichever end it is drawn
+ * from; a line across the antimeridian goes on east past 180° (or west past -180°), not back round
+ * the world; and a shape going on round a pole more than half way from its first point goes on
+ * past 180° from it. For boxes and flat maps, where longitudes 360° apart are the same place;
+ * points already so stay as they are.
  */
 export function unwrapLons<T extends LatLon>(points: readonly T[], ref: number | undefined = points[0]?.lon): T[] {
   if (ref === undefined) return [];
+  let prev = ref;
   return points.map((p) => {
-    const lon = unwrapLon(p.lon, ref);
+    const lon = unwrapLon(p.lon, prev);
+    prev = lon;
     return lon === p.lon ? p : { ...p, lon };
   });
 }
 
-/** A longitude taken the short way round from `ref` (see `unwrapLons`): within 180° of it. */
+/**
+ * A longitude taken the short way round from `ref`: within 180° of it. Exactly 180° from it, the
+ * way by the side whose middle is from -90° up to 90° – from either end, the same way.
+ */
 export function unwrapLon(lon: number, ref: number): number {
   const d = lon - ref;
-  return d >= -180 && d < 180 ? lon : ref + normalizeLon(d);
+  if (d > -180 && d < 180) return lon;
+  const n = normalizeLon(d);
+  if (n !== -180) return ref + n;
+  const west = normalizeLon(ref - 90);
+  return west >= -90 && west < 90 ? ref - 180 : ref + 180;
+}
+
+/**
+ * Most degrees of longitude a shape's points may span, each the short way round from the one
+ * before (`lonSpan`): twice round a pole (or the world) – a drone's volume or a zone goes round at
+ * most once; more is refused (every check compares a shape with the others at each place 360°
+ * apart along it).
+ */
+export const MAX_LON_SPAN = 720;
+
+/**
+ * The degrees of longitude a shape's points span, each the short way round from the one before
+ * (`unwrapLons`): over 360° only for one going on round a pole (or the world) more than once.
+ */
+export function lonSpan(points: readonly LatLon[]): number {
+  if (points.length === 0) return 0;
+  let prev = points[0]!.lon;
+  let lo = prev;
+  let hi = prev;
+  for (const p of points) {
+    prev = unwrapLon(p.lon, prev);
+    if (prev < lo) lo = prev;
+    if (prev > hi) hi = prev;
+  }
+  return hi - lo;
+}
+
+/**
+ * How many times a polygon's edges – each the short way round between its ends (`unwrapLons`),
+ * the last back to its first – go round a pole: 0 for one that holds no pole. One that does is the
+ * cap between its edges and that pole (`poleOf`, `LocalProjection.ringXYs`).
+ */
+export function turnsRoundPole(polygon: readonly LatLon[]): number {
+  if (polygon.length < 3) return 0;
+  let lon = polygon[0]!.lon;
+  for (let i = 1; i < polygon.length; i++) lon = unwrapLon(polygon[i]!.lon, lon);
+  return Math.round((unwrapLon(polygon[0]!.lon, lon) - polygon[0]!.lon) / 360);
+}
+
+/** The pole a polygon going round one holds (`turnsRoundPole`): the one on the side of the equator its points are, on average (the south one for the equator itself). */
+export function poleOf(polygon: readonly LatLon[]): -90 | 90 {
+  let sum = 0;
+  for (const p of polygon) sum += p.lat;
+  return sum > 0 ? 90 : -90;
 }
 
 /**
@@ -209,23 +269,34 @@ export function polylineLengthM(points: LatLon[]): number {
 }
 
 /**
- * The box of points – their longitudes the short way round from the first, as every check takes a
- * shape (`unwrapLons`): the box of one across the antimeridian is across it (its east past 180°,
- * see `normalBox`), not the rest of the world.
+ * The box of points – their longitudes as a shape's edges go, each the short way round from the
+ * one before (`unwrapLons`), as every check takes a shape: the box of one across the antimeridian
+ * is across it (its east past 180°, see `normalBox`), not the rest of the world; that of one going
+ * on round a pole more than half way holds all of it. A polygon's (`closed`) with its last edge,
+ * back to its first point: one going round a pole spans every longitude.
  */
-export function bboxOf(points: readonly LatLon[]): BBox | null {
+export function bboxOf(points: readonly LatLon[], closed = false): BBox | null {
   if (points.length === 0) return null;
-  const ref = points[0]!.lon;
+  let prev = points[0]!.lon;
   let minLat = Infinity;
   let minLon = Infinity;
   let maxLat = -Infinity;
   let maxLon = -Infinity;
-  for (const p of points) {
-    const lon = unwrapLon(p.lon, ref);
+  const n = points.length + (closed && points.length > 2 ? 1 : 0);
+  for (let i = 0; i < n; i++) {
+    const p = points[i % points.length]!;
+    const lon = unwrapLon(p.lon, prev);
+    prev = lon;
     if (p.lat < minLat) minLat = p.lat;
     if (p.lat > maxLat) maxLat = p.lat;
     if (lon < minLon) minLon = lon;
     if (lon > maxLon) maxLon = lon;
+  }
+  // A polygon going round a pole – back to its first point a turn or more on – holds the cap
+  // between its edges and that pole (`turnsRoundPole`): its box reaches the pole.
+  if (n > points.length && Math.round((prev - points[0]!.lon) / 360) !== 0) {
+    if (poleOf(points) < 0) minLat = -90;
+    else maxLat = 90;
   }
   return normalBox({ minLat, minLon, maxLat, maxLon });
 }
@@ -255,15 +326,16 @@ export function boxesOverlap(a: BBox, b: BBox): boolean {
   return false;
 }
 
-/** The mean of the points – their longitudes the short way round from the first (`unwrapLons`): the middle of a shape across the antimeridian is on it, not on the other side of the Earth. */
+/** The mean of the points – their longitudes each the short way round from the one before (`unwrapLons`): the middle of a shape across the antimeridian is on it, not on the other side of the Earth. */
 export function centroidOf(points: readonly LatLon[]): LatLon | null {
   if (points.length === 0) return null;
-  const ref = points[0]!.lon;
+  let prev = points[0]!.lon;
   let lat = 0;
   let lon = 0;
   for (const p of points) {
     lat += p.lat;
-    lon += unwrapLon(p.lon, ref);
+    prev = unwrapLon(p.lon, prev);
+    lon += prev;
   }
   const mean = lon / points.length;
   return { lat: lat / points.length, lon: mean >= -180 && mean <= 180 ? mean : normalizeLon(mean) };
@@ -284,6 +356,52 @@ export class LocalProjection {
 
   toXY(p: LatLon): XY {
     return { x: normalizeLon(p.lon - this.ref.lon) * this.kx, y: (p.lat - this.ref.lat) * this.ky };
+  }
+
+  /**
+   * A shape's points in the projection as its edges go – each the short way round from the one
+   * before (`unwrapLons`), the first from the reference's (`x`): a shape going on more than half
+   * way round a pole (or the world) from the reference goes on past 180° from it, where the same
+   * places come again a `turn` apart (see `copyShifts`).
+   */
+  toXYs(points: readonly LatLon[]): XY[] {
+    const { ref, kx, ky } = this;
+    let prev = ref.lon;
+    return points.map((p) => {
+      prev = unwrapLon(p.lon, prev);
+      return { x: (prev - ref.lon) * kx, y: (p.lat - ref.lat) * ky };
+    });
+  }
+
+  /**
+   * A polygon's ring in the projection (`toXYs`) – for one going round a pole (`turnsRoundPole`),
+   * closed round that pole: on to its first point as many turns on, along the pole as many turns
+   * back. What the ring holds is then the polygon (the cap round that pole); the edges added lie in
+   * it, so no point outside it is nearer to them than to the polygon's own.
+   */
+  ringXYs(polygon: readonly LatLon[]): XY[] {
+    return this.roundPole(this.toXYs(polygon), polygon);
+  }
+
+  /** `ring` – a polygon's points as `toXYs` gives them – closed round the pole the polygon goes round (as it is for one going round none; see `ringXYs`). */
+  roundPole(ring: XY[], polygon: readonly LatLon[]): XY[] {
+    const turns = turnsRoundPole(polygon);
+    if (turns === 0 || ring.length < 3) return ring;
+    const { x, y } = ring[0]!;
+    const back = x + turns * this.turn;
+    const pole = (poleOf(polygon) - this.ref.lat) * this.ky;
+    ring.push({ x: back, y }, { x: back, y: pole }, { x, y: pole });
+    return ring;
+  }
+
+  /** Where a longitude is east of the reference in the projection, the short way round from it (as the first point of `toXYs`). */
+  x(lon: number): number {
+    return (unwrapLon(lon, this.ref.lon) - this.ref.lon) * this.kx;
+  }
+
+  /** 360° of longitude in the projection: the same places come again this far east and west. */
+  get turn(): number {
+    return 360 * this.kx;
   }
 
   toLatLon(x: number, y: number): LatLon {
@@ -336,6 +454,24 @@ export class LocalProjection {
 /** `m` metres times a projection's `spread` – none for none (also with a spread of Infinity). */
 export function spreadOf(spread: number, m: number): number {
   return m > 0 ? spread * m : 0;
+}
+
+/**
+ * The shifts east, whole turns of the Earth (`turn`: 360° of longitude in a projection), that take
+ * what spans `x0` to `x1` there within `reach` of what spans `minX` to `maxX` – the same places 360°
+ * of longitude apart: the nearest points of two shapes are at most 180° apart (half a turn – a
+ * larger `reach` is taken as that), so one of these has them at their distance. None shifted
+ * (0) first when it is one of them; none at all when none is within reach.
+ */
+export function copyShifts(x0: number, x1: number, minX: number, maxX: number, reach: number, turn: number): number[] {
+  if (!(turn > 0)) return [0];
+  // A little more than half a turn: a copy exactly half a turn away is one of them.
+  const r = Math.min(Math.max(0, reach), turn / 2 + turn * 1e-9);
+  const k0 = Math.ceil((minX - r - x1) / turn);
+  const k1 = Math.floor((maxX + r - x0) / turn);
+  const out: number[] = k0 <= 0 && k1 >= 0 ? [0] : [];
+  for (let k = k0; k <= k1; k++) if (k !== 0) out.push(k * turn);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -405,15 +541,29 @@ export function pointInPolygonXY(p: XY, poly: XY[]): boolean {
   return inside;
 }
 
+/**
+ * Whether a point is in a polygon (on its boundary counts) – its edges each the short way round
+ * between their ends, as the checks take a shape (`toXYs`): the point at each place 360° of
+ * longitude apart within the polygon's (one going on round a pole comes back there).
+ */
 export function pointInPolygon(p: LatLon, polygon: LatLon[]): boolean {
   if (polygon.length < 3) return false;
   const proj = new LocalProjection(polygon[0]!);
-  return pointInPolygonXY(proj.toXY(p), polygon.map((v) => proj.toXY(v)));
+  const ring = proj.ringXYs(polygon);
+  const [lo, hi] = xRange(ring);
+  const point = { x: 0, y: (p.lat - proj.ref.lat) * proj.ky };
+  const x = proj.x(p.lon);
+  for (let k = Math.ceil((lo - 1e-6 - x) / proj.turn); x + k * proj.turn <= hi + 1e-6; k++) {
+    point.x = x + k * proj.turn;
+    if (pointInPolygonXY(point, ring)) return true;
+  }
+  return false;
 }
 
-/** The distance on the sphere from a point to a segment (`pointSegmentM`), the segment's ends the short way round from the point. */
+/** The distance on the sphere from a point to a segment (`pointSegmentM`), the segment the short way round between its ends – its start the short way round from the point. */
 export function distancePointToSegmentM(p: LatLon, a: LatLon, b: LatLon): number {
-  return pointSegmentM(p.lat, 0, a.lat, normalizeLon(a.lon - p.lon), b.lat, normalizeLon(b.lon - p.lon));
+  const aLon = normalizeLon(a.lon - p.lon);
+  return pointSegmentM(p.lat, 0, a.lat, aLon, b.lat, unwrapLon(b.lon - p.lon, aLon));
 }
 
 export function distancePointToPolylineM(p: LatLon, line: LatLon[]): number {
@@ -424,24 +574,53 @@ export function distancePointToPolylineM(p: LatLon, line: LatLon[]): number {
   return best;
 }
 
+/**
+ * The area of a polygon on the sphere, its edges each the short way round between their ends
+ * (latitude and longitude changing in step along each, as the checks take them) – for one going
+ * round a pole (`turnsRoundPole`), the cap between its edges and that pole.
+ */
 export function polygonAreaM2(polygon: LatLon[]): number {
   if (polygon.length < 3) return 0;
-  const proj = new LocalProjection(polygon[0]!);
-  const pts = polygon.map((p) => proj.toXY(p));
-  let s = 0;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) s += (pts[j]!.x + pts[i]!.x) * (pts[j]!.y - pts[i]!.y);
-  return Math.abs(s) / 2;
+  // Along each edge, ∫ sin φ dλ (φ in step with λ: Δλ · sin of the middle · sinc of half the
+  // change), and ∫ dλ: R² ∫ (1 ± sin φ) dλ round the ring is what lies between it and a pole.
+  let sines = 0;
+  let turned = 0;
+  let lon = polygon[0]!.lon;
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i]!;
+    const b = polygon[(i + 1) % polygon.length]!;
+    const next = unwrapLon(b.lon, lon);
+    const dLon = (next - lon) * D2R;
+    lon = next;
+    const half = ((b.lat - a.lat) * D2R) / 2;
+    sines += dLon * Math.sin(((a.lat + b.lat) * D2R) / 2) * (half === 0 ? 1 : Math.sin(half) / half);
+    turned += dLon;
+  }
+  const turns = Math.round(turned / (2 * Math.PI));
+  const steradians = turns === 0 ? sines : poleOf(polygon) < 0 ? turned + sines : turned - sines;
+  return Math.abs(steradians) * EARTH_RADIUS_M * EARTH_RADIUS_M;
 }
 
-/** True if the segment a-b crosses any edge of the polygon. */
+/**
+ * True if the segment a-b crosses any edge of the polygon – each the short way round between its
+ * ends (`toXYs`), the last back to its first (as many turns on for one going round a pole: only
+ * its own edges, not those `ringXYs` adds in it), the segment at each place 360° of longitude apart
+ * within the polygon's.
+ */
 export function segmentCrossesPolygon(a: LatLon, b: LatLon, polygon: LatLon[]): boolean {
   if (polygon.length < 3) return false;
   const proj = new LocalProjection(a);
-  const pa = proj.toXY(a);
-  const pb = proj.toXY(b);
-  const ring = polygon.map((p) => proj.toXY(p));
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    if (segmentsIntersectXY(pa, pb, ring[j]!, ring[i]!)) return true;
+  const [pa, pb] = proj.toXYs([a, b]) as [XY, XY];
+  const { turn } = proj;
+  const ring = proj.toXYs(polygon);
+  ring.push({ x: ring[0]!.x + turnsRoundPole(polygon) * turn, y: ring[0]!.y });
+  const [lo, hi] = xRange(ring);
+  for (const dx of copyShifts(Math.min(pa.x, pb.x), Math.max(pa.x, pb.x), lo, hi, 0, turn)) {
+    const qa = { x: pa.x + dx, y: pa.y };
+    const qb = { x: pb.x + dx, y: pb.y };
+    for (let i = 1; i < ring.length; i++) {
+      if (segmentsIntersectXY(qa, qb, ring[i - 1]!, ring[i]!)) return true;
+    }
   }
   return false;
 }
@@ -461,29 +640,33 @@ function shapeRef(s: Shape): LatLon {
   return s.polygon[0]!;
 }
 
-function shapeSegments(s: Shape, proj: LocalProjection): [XY, XY][] {
-  if (s.kind === 'point') {
-    const p = proj.toXY(s.point);
-    return [[p, p]];
-  }
-  if (s.kind === 'line') {
-    const pts = s.line.map((p) => proj.toXY(p));
-    if (pts.length === 1) return [[pts[0]!, pts[0]!]];
-    const segs: [XY, XY][] = [];
-    for (let i = 1; i < pts.length; i++) segs.push([pts[i - 1]!, pts[i]!]);
-    return segs;
-  }
-  const ring = s.polygon.map((p) => proj.toXY(p));
+/** The edges of a shape of `kind` through its projected vertices (a point's: one of no length; a polygon's: back to the first). */
+function segmentsOf(kind: Shape['kind'], v: readonly XY[]): [XY, XY][] {
+  if (v.length === 1) return [[v[0]!, v[0]!]];
   const segs: [XY, XY][] = [];
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) segs.push([ring[j]!, ring[i]!]);
+  if (kind === 'polygon') for (let i = 0, j = v.length - 1; i < v.length; j = i++) segs.push([v[j]!, v[i]!]);
+  else for (let i = 1; i < v.length; i++) segs.push([v[i - 1]!, v[i]!]);
   return segs;
 }
 
+/** A shape's vertices in a projection, as its edges go (`toXYs`) – a polygon's ring closed round the pole it goes round, if it goes round one (`ringXYs`). */
 function shapeVertices(s: Shape, proj: LocalProjection): XY[] {
-  if (s.kind === 'point') return [proj.toXY(s.point)];
-  if (s.kind === 'line') return s.line.map((p) => proj.toXY(p));
-  return s.polygon.map((p) => proj.toXY(p));
+  return s.kind === 'polygon' ? proj.ringXYs(s.polygon) : proj.toXYs(s.kind === 'point' ? [s.point] : s.line);
 }
+
+/** The lowest and highest `x` of points. */
+function xRange(v: readonly XY[]): [number, number] {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const p of v) {
+    if (p.x < lo) lo = p.x;
+    if (p.x > hi) hi = p.x;
+  }
+  return [lo, hi];
+}
+
+/** Points moved `dx` east (themselves for none). */
+const shifted = (v: XY[], dx: number): XY[] => (dx === 0 ? v : v.map((p) => ({ x: p.x + dx, y: p.y })));
 
 function shapeRadius(s: Shape): number {
   return s.kind === 'polygon' ? (s.radiusM ?? 0) : s.radiusM;
@@ -510,29 +693,30 @@ function latRange(s: Shape): [number, number] {
  * Minimum horizontal distance between two shapes in metres after subtracting
  * their buffer radii. Zero or negative means the shapes overlap.
  *
- * Whether they touch, cross or one holds the other is decided in a projection around `a`'s
- * first point (straight lines stay straight in it, as the edges are); otherwise the distance is
- * the sphere's between the nearest pair of edges – each pair the projection can have made farther
- * than it is (`spread`) measured on the sphere (`pointSegmentM`) – the same whichever way round
- * either shape is drawn.
+ * Each edge goes the short way round between its ends (`toXYs`). Whether they touch, cross or one
+ * holds the other is decided in a projection around `a`'s first point (straight lines stay
+ * straight in it, as the edges are), with `b` at each place 360° of longitude apart its nearest
+ * points to `a` can be at (`copyShifts`: a shape going on round a pole comes back there);
+ * otherwise the distance is the sphere's between the nearest pair of edges – each pair the
+ * projection can have made farther than it is (`spread`) measured on the sphere (`pointSegmentM`)
+ * – the same whichever way round either shape is drawn.
  */
 export function shapeDistanceM(a: Shape, b: Shape): number {
   if (!isValidShape(a) || !isValidShape(b)) return Infinity;
   const proj = new LocalProjection(shapeRef(a));
   const ra = shapeRadius(a);
   const rb = shapeRadius(b);
+  const va = shapeVertices(a, proj);
+  const vb = shapeVertices(b, proj);
+  const [ax0, ax1] = xRange(va);
+  const [bx0, bx1] = xRange(vb);
+  const copies = copyShifts(bx0, bx1, ax0, ax1, Infinity, proj.turn).map((dx) => shifted(vb, dx));
   let core = Infinity;
-  if (a.kind === 'polygon') {
-    const ring = a.polygon.map((p) => proj.toXY(p));
-    if (shapeVertices(b, proj).some((v) => pointInPolygonXY(v, ring))) core = 0;
-  }
-  if (core > 0 && b.kind === 'polygon') {
-    const ring = b.polygon.map((p) => proj.toXY(p));
-    if (shapeVertices(a, proj).some((v) => pointInPolygonXY(v, ring))) core = 0;
-  }
+  if (a.kind === 'polygon' && copies.some((c) => c.some((v) => pointInPolygonXY(v, va)))) core = 0;
+  if (core > 0 && b.kind === 'polygon' && copies.some((c) => va.some((v) => pointInPolygonXY(v, c)))) core = 0;
   if (core > 0) {
-    const sa = shapeSegments(a, proj);
-    const sb = shapeSegments(b, proj);
+    const sa = segmentsOf(a.kind, va);
+    const sb = copies.flatMap((c) => segmentsOf(b.kind, c));
     // The nearest pair in the projection.
     let planar = Infinity;
     let nearest: [number, number] = [0, 0];
@@ -576,9 +760,11 @@ export function shapeDistanceM(a: Shape, b: Shape): number {
  * `shapeDistanceM` of points (radius 0) from one shape, prepared once for testing many points:
  * the shape is projected a single time, and a point more than `beyondM` from the shape returns
  * `Infinity` (or another value above `beyondM`) after a bounding-box test – the box grown by what
- * the projection can make a distance longer than on the sphere (`spread`). The distance is the
- * sphere's, to the nearest edge (`pointSegmentM`): the nearest in the projection, and every other
- * the projection can have made farther than it is.
+ * the projection can make a distance longer than on the sphere (`spread`). A point is tested at
+ * each place 360° of longitude apart within that of the shape's box (`copyShifts`: a shape going
+ * on round a pole comes back there). The distance is the sphere's, to the nearest edge
+ * (`pointSegmentM`): the nearest in the projection, and every other the projection can have made
+ * farther than it is.
  *
  * Shapes with many edges (large polygons, long corridors) are indexed in bands across their
  * longer side: a point is tested against the edges of its band only – all edges a ray along the
@@ -589,13 +775,14 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
   if (!isValidShape(shape)) return () => Infinity;
   const proj = new LocalProjection(shapeRef(shape));
   const r = shapeRadius(shape);
-  const segs = shapeSegments(shape, proj);
-  const ring = shape.kind === 'polygon' ? shapeVertices(shape, proj) : null;
+  const vertices = shapeVertices(shape, proj);
+  const segs = segmentsOf(shape.kind, vertices);
+  const ring = shape.kind === 'polygon' ? vertices : null;
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const v of shapeVertices(shape, proj)) {
+  for (const v of vertices) {
     minX = Math.min(minX, v.x);
     minY = Math.min(minY, v.y);
     maxX = Math.max(maxX, v.x);
@@ -633,18 +820,37 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
     }
     return core;
   };
+  const { ref, ky, turn } = proj;
+  // The places of a point 360° apart that can be nearest to the shape: within `pad` of its box –
+  // and half a turn (the nearest points of the shape and the point are at most 180° apart).
+  const across = Math.min(pad, turn / 2 + turn * 1e-9);
+  /** The point at each such place: the nearest it comes (`one` at a place: Infinity beyond `pad`). */
+  const nearest = (one: (px: number, py: number, lat: number) => number) => (p: LatLon) => {
+    const py = (p.lat - ref.lat) * ky;
+    if (py < minY - pad || py > maxY + pad) return Infinity;
+    const px = proj.x(p.lon);
+    const k1 = Math.floor((maxX + across - px) / turn);
+    let best = Infinity;
+    for (let k = Math.ceil((minX - across - px) / turn); k <= k1; k++) {
+      const d = one(px + k * turn, py, p.lat);
+      if (d < best) best = d;
+    }
+    return best;
+  };
   const index = Number.isFinite(pad) && segs.length > 24 ? bandIndex(segs, { minX, minY, maxX, maxY }, pad) : null;
   if (!index) {
     // Called for every point of long flights: nothing is allocated per call.
-    const { ref, kx, ky } = proj;
     const all = segs.map((_, k) => k);
-    return (p) => {
-      const qx = normalizeLon(p.lon - ref.lon) * kx;
-      const qy = (p.lat - ref.lat) * ky;
-      if (qx < minX - pad || qx > maxX + pad || qy < minY - pad || qy > maxY + pad) return Infinity;
-      if (ring && pointInPolygonXY({ x: qx, y: qy }, ring)) return -r;
+    const point = { x: 0, y: 0 };
+    return nearest((qx, qy, lat) => {
+      if (qx < minX - pad || qx > maxX + pad) return Infinity;
+      if (ring) {
+        point.x = qx;
+        point.y = qy;
+        if (pointInPolygonXY(point, ring)) return -r;
+      }
       let best = Infinity;
-      let nearest = 0;
+      let nearestEdge = 0;
       for (let k = 0; k < segs.length; k++) {
         const [a, b] = segs[k]!;
         // As distPointSegmentXY.
@@ -656,29 +862,26 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
         planarOf[k] = d;
         if (d < best) {
           best = d;
-          nearest = k;
+          nearestEdge = k;
         }
       }
       if (!(best <= pad)) return Infinity;
-      return onSphere(qx, qy, all, nearest, spreadFor(p.lat, best)) - r;
-    };
+      return onSphere(qx, qy, all, nearestEdge, spreadFor(lat, best)) - r;
+    });
   }
   // In the index's frame (x and y swapped when the shape is wider than tall: bands then run
   // north–south and the ray of the inside test goes north – the parity is the same).
   const { swap, edges, at } = index;
   const lo = edges.map(([a, b]) => Math.min(a.x, b.x));
   const hi = edges.map(([a, b]) => Math.max(a.x, b.x));
-  const { ref, kx, ky } = proj;
-  return (p) => {
-    // Called for every point of long flights: nothing is allocated per call.
-    const px = normalizeLon(p.lon - ref.lon) * kx;
-    const py = (p.lat - ref.lat) * ky;
-    if (px < minX - pad || px > maxX + pad || py < minY - pad || py > maxY + pad) return Infinity;
+  // Called for every point of long flights: nothing is allocated per call.
+  return nearest((px, py) => {
+    if (px < minX - pad || px > maxX + pad) return Infinity;
     const qx = swap ? py : px;
     const qy = swap ? px : py;
     const list = at(qy);
     let best = Infinity;
-    let nearest = -1;
+    let nearestEdge = -1;
     for (const k of list) {
       if (lo[k]! - qx > pad || qx - hi[k]! > pad) {
         planarOf[k] = Infinity;
@@ -694,7 +897,7 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
       planarOf[k] = d;
       if (d < best) {
         best = d;
-        nearest = k;
+        nearestEdge = k;
       }
     }
     if (ring) {
@@ -707,9 +910,9 @@ export function pointShapeDistance(shape: Shape, beyondM = Infinity): (p: LatLon
       }
       if (inside) return -r;
     }
-    if (nearest < 0 || !(best <= pad)) return Infinity;
-    return onSphere(px, py, list, nearest, spread) - r;
-  };
+    if (nearestEdge < 0 || !(best <= pad)) return Infinity;
+    return onSphere(px, py, list, nearestEdge, spread) - r;
+  });
 }
 
 /** Most entries of a band index (beyond, the bands get wider). */
@@ -745,13 +948,13 @@ function bandIndex(segs: [XY, XY][], box: { minX: number; minY: number; maxX: nu
 
 /**
  * Whether a shape (with its radius and `padM` more) can reach into a latitude/longitude box – a
- * cheap test before checking many points against the shape; across the antimeridian too (see
- * `bboxOf`, `boxesOverlap`).
+ * cheap test before checking many points against the shape; across the antimeridian and round a
+ * pole too (see `bboxOf`, `boxesOverlap`).
  */
 export function shapeNearBox(shape: Shape, box: BBox, padM = 0): boolean {
   if (!isValidShape(shape)) return false;
   const pts = shape.kind === 'point' ? [shape.point] : shape.kind === 'line' ? shape.line : shape.polygon;
-  const b = bboxOf(pts)!;
+  const b = bboxOf(pts, shape.kind === 'polygon')!;
   const m = shapeRadius(shape) + Math.max(0, padM) + 1;
   const dLat = m / 111_000;
   const dLon = m / (111_000 * Math.max(0.01, Math.cos(toRad(Math.min(89, Math.max(Math.abs(b.minLat), Math.abs(b.maxLat)) + dLat)))));

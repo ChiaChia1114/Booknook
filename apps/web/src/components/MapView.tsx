@@ -234,7 +234,7 @@ export function MapView(props: MapViewProps) {
     // Lines and areas across the antimeridian drawn across it (see `worldCopies`).
     for (const p of props.polygons ?? []) {
       if (p.points.length < 3) continue;
-      for (const points of worldCopies(p.points)) {
+      for (const points of worldCopies(p.points, true)) {
         const poly = L.polygon(points, { color: p.color ?? '#f59e0b', weight: 2, fillOpacity: p.fillOpacity ?? 0.15, dashArray: p.dashed ? '6 6' : undefined });
         if (p.label) poly.bindTooltip(textContent(p.label));
         poly.addTo(g);

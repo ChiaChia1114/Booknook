@@ -246,6 +246,61 @@ describe('route optimisation', () => {
     expect(r.around).toEqual(['Square']);
   });
 
+  it('does not route round an area going round a pole (the cap it holds): says so, and why', () => {
+    // A prohibited area round the South Pole – everything south of 84° S – drawn with five corners.
+    const cap = [0, 72, 144, -144, -72].map((lon) => ({ lat: -84, lon }));
+    const reason = 'an area round a pole is not routed around';
+    // A leg 2 km long at `lat`, and a square across it that reaches 700 m south of it and 3 km
+    // north: the short way round the square is south of it.
+    const at = (lat: number) => {
+      const proj = new LocalProjection({ lat, lon: 10 });
+      const square = [[-200, -700], [200, -700], [200, 3000], [-200, 3000]].map(([x, y]) => proj.toLatLon(x!, y!));
+      return { a: proj.toLatLon(-1000, 0), b: proj.toLatLon(1000, 0), square };
+    };
+    const near = at(-83.995); // 556 m north of the cap
+    const far = at(-83.9); // 10.6 km north of it
+    for (const ring of [cap, [...cap].reverse(), [...cap.slice(2), ...cap.slice(0, 2)]]) {
+      const zone = { name: 'Cap', ring };
+      // clear of it with nothing else in the way: straight on
+      expect(routeAround(near.a, near.b, [zone])).toEqual({ points: [], around: [], ok: true });
+      expect(routeAround(far.a, far.b, [zone], 600)).toEqual({ points: [], around: [], ok: true });
+      // within the buffer of it: not avoided
+      expect(routeAround(near.a, near.b, [zone], 600)).toEqual({ points: [], around: ['Cap'], ok: false, reason });
+      expect(routeAround(near.b, near.a, [zone], 600)).toEqual({ points: [], around: ['Cap'], ok: false, reason });
+      // the way round the square goes into it: not avoided either
+      expect(routeAround(near.a, near.b, [{ name: 'Square', ring: near.square }, zone])).toEqual({ points: [], around: ['Cap'], ok: false, reason });
+      // farther away, round the square as without it
+      const r = routeAround(far.a, far.b, [zone, { name: 'Square', ring: far.square }], 600);
+      expect(r).toEqual(routeAround(far.a, far.b, [{ name: 'Square', ring: far.square }], 600));
+      expect(r.ok && r.around).toEqual(['Square']);
+      expect(r.points).toHaveLength(2);
+    }
+    // (without the cap the way round the square would have gone into it)
+    const into = routeAround(near.a, near.b, [{ name: 'Square', ring: near.square }]);
+    expect(into.ok).toBe(true);
+    for (const p of into.points) expect(p.lat).toBeLessThan(-84);
+    // the route optimiser says which legs, and why
+    const plan = { ...route([near.b]), home: { ...near.a, alt: 0 } };
+    const zones = [{ name: 'Polar', type: 'prohibited' as const, geometry: { kind: 'polygon' as const, polygon: cap }, floorM: 0, ceilingM: 500 }];
+    const { plan: out, report } = optimizeRoute(plan, { zones, bufferM: 600 });
+    expect(report.unresolved).toEqual([`Leg 1 cannot avoid Polar (${reason}).`, `Leg 2 cannot avoid Polar (${reason}).`]);
+    expect(report.detours).toEqual([]);
+    expect(out.items.map((i) => i.type)).toEqual(['takeoff', 'waypoint', 'rtl']);
+    // ... and with the buffer clear of it (taken from it as it is drawn), nothing to say
+    expect(optimizeRoute({ ...route([far.b]), home: { ...far.a, alt: 0 } }, { zones, bufferM: 600 }).report).toMatchObject({ unresolved: [], detours: [] });
+    expect(optimizeRoute(plan, { zones, bufferM: 500 }).report).toMatchObject({ unresolved: [], detours: [] });
+    // as before, why a leg starting in a zone cannot avoid it
+    const onTarget = [{ name: 'Target', type: 'prohibited' as const, geometry: { kind: 'circle' as const, center: east, radiusM: 200 }, floorM: 0, ceilingM: 500 }];
+    expect(optimizeRoute(route([east]), { zones: onTarget }).report.unresolved).toEqual([
+      'Leg 1 cannot avoid Target (start or end point inside the buffered zone).',
+      'Leg 2 cannot avoid Target (start or end point inside the buffered zone).',
+    ]);
+    // areas round a pole are not surveyed or flown round: no lines in a plane across them
+    expect(() => generatePerimeter({ polygon: cap, offsetM: 20, alt: 30, spacingM: 50 })).toThrow('perimeter area goes round a pole: draw areas that do not');
+    expect(() => generateCameraSurvey({ polygon: cap, camera: QUAD.camera, alt: 60, frontOverlap: 0.7, sideOverlap: 0.6, angleDeg: 0 })).toThrow('survey area goes round a pole: draw areas that do not');
+    expect(() => splitSurvey([...cap].reverse(), 2, { spacingM: 50, angleDeg: 0, alt: 60 })).toThrow('survey area goes round a pole: draw areas that do not');
+  });
+
   it('reorders waypoints into a short tour (TSP) and keeps RTL last', () => {
     const ring = [0, 180, 45, 225, 90, 270, 135, 315].map((b) => destinationPoint(HOME, b, 1000));
     const { plan, report } = optimizeRoute(route(ring), { reorder: true });

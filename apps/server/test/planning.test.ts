@@ -122,6 +122,17 @@ describe('automatic waypoint generation API', () => {
     const bad = await call('POST', '/api/v2/planning/generate', { kind: 'perimeter', params: { polygon: [HOME], alt: 30 } });
     expect(bad.statusCode).toBe(400);
     expect(bad.json().message).toMatch(/at least 3 positions/);
+    // an area round a pole – the cap it holds – is not surveyed or flown round: no lines in a plane across it
+    const cap = [0, 72, 144, -144, -72].map((lon) => ({ lat: -84, lon }));
+    for (const [kind, params, message] of [
+      ['perimeter', { polygon: cap, alt: 30 }, 'perimeter area goes round a pole: draw areas that do not'],
+      ['survey', { polygon: cap, spacingM: 50, alt: 30 }, 'survey area goes round a pole: draw areas that do not'],
+      ['camera_survey', { polygon: [...cap].reverse(), airframeId: 'specter-10x', gsdCmPerPx: 2.5 }, 'survey area goes round a pole: draw areas that do not'],
+    ] as const) {
+      const r = await call('POST', '/api/v2/planning/generate', { kind, params });
+      expect(r.statusCode).toBe(400);
+      expect(r.json().message).toBe(message);
+    }
   });
 });
 

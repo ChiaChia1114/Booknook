@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { destinationPoint, type AuthGeometry, type LatLon } from '@athena-sky/shared';
+import { destinationPoint, normalizeLon, type AuthGeometry, type LatLon } from '@athena-sky/shared';
 import { authBox, storedAuthBox } from '../src/airspace/auth-box';
 import { MAP_MAX_POINTS, MAP_MAX_RESERVATIONS, publicReservationJson } from '../src/airspace/public-map';
 import { publicReservationDto } from '../src/airspace/airspace-service';
@@ -75,6 +75,25 @@ function earlierBox(g: AuthGeometry): { minLat: number; maxLat: number; minLon: 
   const minLon = Math.min(...points.map((p) => p.lon)) - dLon;
   const maxLon = Math.max(...points.map((p) => p.lon)) + dLon;
   return minLon >= -180 && maxLon <= 180 ? { minLat, maxLat, minLon, maxLon } : { minLat, maxLat, minLon: -180, maxLon: 180 };
+}
+
+/**
+ * The box the releases with migrations 31 and 32 kept with a volume (4d310f0 airspace/auth-box.ts):
+ * a corridor's points each the short way round from its first.
+ */
+function boxFromFirst(g: AuthGeometry): { minLat: number; maxLat: number; minLon: number; maxLon: number } {
+  const points = g.kind === 'cylinder' ? [g.center] : g.line.map((p) => ({ lat: p.lat, lon: g.line[0]!.lon + normalizeLon(p.lon - g.line[0]!.lon) }));
+  const r = g.kind === 'cylinder' ? g.radiusM : g.widthM / 2;
+  const dLat = r / 110_000;
+  const minLat = Math.max(-90, Math.min(...points.map((p) => p.lat)) - dLat);
+  const maxLat = Math.min(90, Math.max(...points.map((p) => p.lat)) + dLat);
+  const cos = Math.cos((Math.max(Math.abs(minLat), Math.abs(maxLat)) * Math.PI) / 180);
+  const dLon = cos > 0.01 ? r / (111_000 * cos) : Infinity;
+  const minLon = Math.min(...points.map((p) => p.lon)) - dLon;
+  const maxLon = Math.max(...points.map((p) => p.lon)) + dLon;
+  if (!(maxLon - minLon < 360)) return { minLat, maxLat, minLon: -180, maxLon: 180 };
+  const west = minLon >= -180 && minLon < 180 ? minLon : normalizeLon(minLon);
+  return { minLat, maxLat, minLon: west, maxLon: maxLon + (west - minLon) };
 }
 
 describe('the box of a volume', () => {
@@ -506,6 +525,64 @@ describe('the public safety map', () => {
         expect(await refs(third, '0,-17,20,-16')).toEqual(['WRAP-NEAR']);
       } finally {
         await third.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('finds the corridors going on round a pole stored by the release before by their boxes – from either end (migration 34)', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'athena-map-'));
+    try {
+      const first = await startServer({ dataDir });
+      const o = await signup(first.app, { name: 'Pia Polar' });
+      const now = Date.now();
+      // The round-56 review's corridor: 84.5°S, from 0° west round the pole to 150°E – and drawn the other way.
+      const west = [0, -42, -84, -126, -168, 150].map((lon) => ({ lat: -84.5, lon }));
+      const volumes: [string, AuthGeometry, string?][] = [
+        ['POLE-WEST', { kind: 'corridor', line: west, widthM: 2000 }],
+        ['POLE-EAST', { kind: 'corridor', line: [...west].reverse(), widthM: 2000 }],
+        ['POLE-PEND', { kind: 'corridor', line: west, widthM: 2000 }, 'pending'],
+        ['POLE-GONE', { kind: 'corridor', line: west, widthM: 2000 }, 'cancelled'],
+        ['WRAP-OK', { kind: 'corridor', line: [{ lat: -16.5, lon: 179.8 }, { lat: -16.5, lon: -179.8 }], widthM: 200 }],
+        ['FAR-NEAR', { kind: 'cylinder', center: { lat: -84.5, lon: 105 }, radiusM: 500 }],
+      ];
+      for (const [ref, geometry, status] of volumes) store(first, o.orgId, { ref, geometry, start: now, end: now + 3_600_000, status });
+      const box = (t: TestServer, ref: string) => t.ctx.db.get<{ minLat: number; maxLat: number; minLon: number; maxLon: number }>('SELECT min_lat AS minLat, max_lat AS maxLat, min_lon AS minLon, max_lon AS maxLon FROM authorizations WHERE reference = ?', ref)!;
+      // Now: all of it, from 150°E west round to 0° (a little more for its width), either way.
+      for (const ref of ['POLE-WEST', 'POLE-EAST']) {
+        expect(box(first, ref).minLon, ref).toBeCloseTo(149.9, 1);
+        expect(box(first, ref).maxLon, ref).toBeCloseTo(360.1, 1);
+      }
+      // As the release before kept them.
+      for (const [ref, geometry] of volumes) {
+        const b = boxFromFirst(geometry);
+        first.ctx.db.run('UPDATE authorizations SET min_lat = ?, max_lat = ?, min_lon = ?, max_lon = ? WHERE reference = ?', b.minLat, b.maxLat, b.minLon, b.maxLon, ref);
+      }
+      const refs = async (t: TestServer, bbox: string) => (await ask(t, `?bbox=${bbox}`)).json().reservations.map((r: { reference: string }) => r.reference).sort();
+      // Sent for where they do not go (105°E, between their ends the other way round) – and the one
+      // drawn from 0° not for where it does go (171°E, on its last leg).
+      expect(await refs(first, '104,-85,106,-84')).toEqual(['FAR-NEAR', 'POLE-EAST', 'POLE-WEST']);
+      expect(await refs(first, '170,-85,172,-84')).toEqual(['POLE-EAST']);
+      expect(await refs(first, '-101,-85,-99,-84')).toEqual(['POLE-EAST', 'POLE-WEST']);
+      first.ctx.db.run('UPDATE schema_version SET version = 33');
+      await first.close();
+      const second = await startServer({ dataDir });
+      try {
+        expect(await refs(second, '104,-85,106,-84')).toEqual(['FAR-NEAR']);
+        expect(await refs(second, '170,-85,172,-84')).toEqual(['POLE-EAST', 'POLE-WEST']);
+        expect(await refs(second, '-101,-85,-99,-84')).toEqual(['POLE-EAST', 'POLE-WEST']);
+        expect(await refs(second, '-1,-85,1,-84')).toEqual(['POLE-EAST', 'POLE-WEST']);
+        for (const ref of ['POLE-WEST', 'POLE-EAST', 'POLE-PEND']) expect(box(second, ref), ref).toEqual(authBox(volumes.find(([r]) => r === ref)![1]));
+        // Approved later: found by its box there.
+        second.ctx.db.run("UPDATE authorizations SET status = 'approved' WHERE reference = 'POLE-PEND'");
+        expect(await refs(second, '170,-85,172,-84')).toEqual(['POLE-EAST', 'POLE-PEND', 'POLE-WEST']);
+        // Those that can no longer be approved, and those the release before already boxed as now: as they were.
+        expect(box(second, 'POLE-GONE')).toEqual(boxFromFirst(volumes.find(([r]) => r === 'POLE-GONE')![1]));
+        expect(box(second, 'WRAP-OK')).toEqual(authBox(volumes.find(([r]) => r === 'WRAP-OK')![1]));
+        expect(box(second, 'FAR-NEAR')).toEqual(authBox(volumes.find(([r]) => r === 'FAR-NEAR')![1]));
+      } finally {
+        await second.close();
       }
     } finally {
       rmSync(dataDir, { recursive: true, force: true });

@@ -564,19 +564,20 @@ function* complianceInputSteps(db: Db, flightId: string, zonesFor: (orgId: strin
     },
   );
   // Airspace other operators had reserved during the flight (named only when public) – near it (its
-  // longitudes the short way round from the first, as `bboxOf` takes them: across the antimeridian
-  // too).
+  // longitudes each the short way round from the one before, as `bboxOf` takes them and as the
+  // flight went between them: across the antimeridian too, and all of one going on round a pole).
   let box: BBox | null = null;
-  let ref = 0;
+  let prev = 0;
   for (let i = 0; i < samples.length; i++) {
     if ((i & 8191) === 8191) yield;
     const p = samples[i]!;
     if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon)) continue;
     if (!box) {
       box = { minLat: p.lat, maxLat: p.lat, minLon: p.lon, maxLon: p.lon };
-      ref = p.lon;
+      prev = p.lon;
     } else {
-      const lon = unwrapLon(p.lon, ref);
+      const lon = unwrapLon(p.lon, prev);
+      prev = lon;
       if (p.lat < box.minLat) box.minLat = p.lat;
       if (p.lat > box.maxLat) box.maxLat = p.lat;
       if (lon < box.minLon) box.minLon = lon;

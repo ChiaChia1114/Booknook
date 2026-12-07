@@ -952,22 +952,7 @@ DELETE FROM sessions WHERE rowid IN (
   // them are more than 180° apart (the short way between them across the antimeridian, as the
   // checks take it): the boxes that wide of the authorisations requested or approved are worked
   // out again (one that is so as it is stays so).
-  (db) => {
-    for (let after = 0; ; ) {
-      const rows = db.all<{ rid: number; geometry: string; min_lat: number; max_lat: number; min_lon: number; max_lon: number }>(
-        "SELECT rowid AS rid, geometry, min_lat, max_lat, min_lon, max_lon FROM authorizations WHERE rowid > ? AND status IN ('pending', 'approved') AND max_lon - min_lon >= 180 ORDER BY rowid LIMIT 1000",
-        after,
-      );
-      for (const r of rows) {
-        const box = storedAuthBox(r.geometry);
-        if (box && (box.minLat !== r.min_lat || box.maxLat !== r.max_lat || box.minLon !== r.min_lon || box.maxLon !== r.max_lon)) {
-          db.run('UPDATE authorizations SET min_lat = ?, max_lat = ?, min_lon = ?, max_lon = ? WHERE rowid = ?', box.minLat, box.maxLat, box.minLon, box.maxLon, r.rid);
-        }
-      }
-      if (rows.length < 1000) break;
-      after = rows[rows.length - 1]!.rid;
-    }
-  },
+  (db) => reboxWide(db),
   // 33: an organisation's (or a drone's) operations listed in the order of their time and id, each
   // page found in the index itself from where the one before ended – after the time and the rowid
   // of the last one read, which SQLite finds in an index by the time alone, the operations planned
@@ -981,4 +966,32 @@ DROP INDEX schedules_drone;
 CREATE INDEX schedules_drone ON schedules(drone_id, planned_at, id, org_id);
 `);
   },
+  // 34: a corridor's points are boxed each the short way round from the one before, as its edges go
+  // and as the checks take them – earlier releases took each the short way round from the first,
+  // and boxed one going on more than half way round a pole from its first point (180° of longitude)
+  // on the wrong side of the world there. A box from the points so taken is half the world wide or
+  // wider wherever that changes it: those of the authorisations requested or approved are worked
+  // out again, as by migration 32.
+  (db) => reboxWide(db),
 ];
+
+/**
+ * The boxes of the authorisations requested or approved that are half the world wide or wider
+ * worked out again (`storedAuthBox`), a thousand rows at a time – those that differ written.
+ */
+function reboxWide(db: MigrationDb): void {
+  for (let after = 0; ; ) {
+    const rows = db.all<{ rid: number; geometry: string; min_lat: number; max_lat: number; min_lon: number; max_lon: number }>(
+      "SELECT rowid AS rid, geometry, min_lat, max_lat, min_lon, max_lon FROM authorizations WHERE rowid > ? AND status IN ('pending', 'approved') AND max_lon - min_lon >= 180 ORDER BY rowid LIMIT 1000",
+      after,
+    );
+    for (const r of rows) {
+      const box = storedAuthBox(r.geometry);
+      if (box && (box.minLat !== r.min_lat || box.maxLat !== r.max_lat || box.minLon !== r.min_lon || box.maxLon !== r.max_lon)) {
+        db.run('UPDATE authorizations SET min_lat = ?, max_lat = ?, min_lon = ?, max_lon = ? WHERE rowid = ?', box.minLat, box.maxLat, box.minLon, box.maxLon, r.rid);
+      }
+    }
+    if (rows.length < 1000) break;
+    after = rows[rows.length - 1]!.rid;
+  }
+}

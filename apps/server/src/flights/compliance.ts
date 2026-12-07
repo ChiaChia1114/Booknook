@@ -156,15 +156,17 @@ export function* complianceSteps(input: ComplianceInput): Steps<ComplianceDto> {
   const from = flown[0]!.t;
   const to = flown[flown.length - 1]!.t;
   // Zones and reservations nowhere near the flight are not tested point by point. (The points
-  // between samples lie between them: the samples' box holds them all – their longitudes the short
-  // way round from the first, as `bboxOf` takes them: a flight across the antimeridian is boxed
-  // across it.)
-  const ref = flown[0]!.lon;
+  // between samples lie between them: the samples' box holds them all – their longitudes each the
+  // short way round from the one before, as `bboxOf` takes them and as the flight went between
+  // them: a flight across the antimeridian is boxed across it, one going on round a pole holds all
+  // of it.)
+  let prev = flown[0]!.lon;
   let box = bboxOf(flown.slice(0, 1))!;
   for (let i = 1; i < flown.length; i++) {
     if ((i & 8191) === 8191) yield;
     const p = flown[i]!;
-    const lon = unwrapLon(p.lon, ref);
+    const lon = unwrapLon(p.lon, prev);
+    prev = lon;
     if (p.lat < box.minLat) box = { ...box, minLat: p.lat };
     if (p.lat > box.maxLat) box = { ...box, maxLat: p.lat };
     if (lon < box.minLon) box = { ...box, minLon: lon };

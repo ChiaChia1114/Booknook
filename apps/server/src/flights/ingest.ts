@@ -204,7 +204,13 @@ export function normalizeULog(file: ULogFile, fallbackStart: number): Normalized
   return settleEvents(runAtOnce(normalizeULogSteps(file, fallbackStart)));
 }
 
-function* normalizeULogSteps(file: ULogFile, fallbackStart: number): Steps<ReadLog> {
+/**
+ * A ULog as read (`file`) – and, for one with more messages than were kept while reading, how to
+ * read them again (`reread`: keeping those at the boot times it is told yes for). Their times are
+ * known only once the log's time base is, from its position data: then they are read again, those
+ * at times beyond the years 0000–9999 (UTC) taking none of the places (as in the other formats).
+ */
+function* normalizeULogSteps(file: ULogFile, fallbackStart: number, reread?: (keep: (us: number) => boolean) => Steps<ULogFile>): Steps<ReadLog> {
   const gpos = topic(file, 'vehicle_global_position');
   const gps = topic(file, 'sensor_gps') ?? topic(file, 'vehicle_gps_position');
   const position = gpos && gpos.samples > 0 ? gpos : gps;
@@ -324,8 +330,18 @@ function* normalizeULogSteps(file: ULogFile, fallbackStart: number): Steps<ReadL
   // Armed state is logged but the vehicle was never armed: a bench or simulator test, not a flight
   // (stored, it would count as a flight in the statistics).
   if (armingState && !samples.some((x) => x.armed)) throw new LogFormatError('The vehicle was never armed in this log (a bench or simulator test without a flight): it is not stored as a flight');
-  const events: FlightEventDto[] = file.messages.map((m) => ({ t: toMs(m.t), level: levelOf(m.level), code: null, message: m.text.slice(0, 500) }));
-  for (const d of file.dropouts) events.push({ t: toMs(d.t), level: 'warning', code: 'log_dropout', message: `Logging dropout ${d.durationMs} ms` });
+  let read = file;
+  if (reread && file.droppedMessages > 0) {
+    // At the times `normalizeLogSteps` gives them: a log without a time base of its own is moved to
+    // end when it was received (`fallbackStart`).
+    const shift = absoluteTime ? 0 : fallbackStart - samples[samples.length - 1]!.t;
+    read = yield* reread((us) => {
+      const t = toMs(us) + shift;
+      return t >= FIRST_INSTANT_MS && t <= LAST_INSTANT_MS;
+    });
+  }
+  const events: FlightEventDto[] = read.messages.map((m) => ({ t: toMs(m.t), level: levelOf(m.level), code: null, message: m.text.slice(0, 500) }));
+  for (const d of read.dropouts) events.push({ t: toMs(d.t), level: 'warning', code: 'log_dropout', message: `Logging dropout ${d.durationMs} ms` });
   const sysName = file.info['sys_name'];
   const ver = file.info['ver_sw'] ?? file.info['ver_sw_release'];
   const hw = file.info['ver_hw'];
@@ -336,8 +352,8 @@ function* normalizeULogSteps(file: ULogFile, fallbackStart: number): Steps<ReadL
     endedAt: samples[samples.length - 1]!.t,
     samples,
     events,
-    eventsNotRead: file.droppedMessages,
-    eventsBeyond: 0,
+    eventsNotRead: read.droppedMessages,
+    eventsBeyond: read.beyondMessages,
     eventNotes: [],
     vehicle: {
       model: typeof hw === 'string' ? hw : typeof sysName === 'string' ? sysName : undefined,
@@ -932,7 +948,8 @@ function* detectLogSteps(buf: Buffer, filename: string, start: number): Steps<Re
       // Samples are stored at 2 Hz along the position: the other topics are read at up to 20 Hz.
       minIntervalUs: (n) => (POSITION_TOPICS.has(n) ? 0 : 50_000),
     });
-    return yield* normalizeULogSteps(file, start);
+    // More messages than kept: read again once their times are known (no topic decoded then).
+    return yield* normalizeULogSteps(file, start, (keep) => parseULogSteps(buf, { maxMessages: MAX_LOG_EVENTS, keepMessage: keep }));
   }
   let first = textStart(buf);
   while (first < buf.length && (isJsonSpace(buf[first]) || buf[first] === 0x0b || buf[first] === 0x0c)) first++;

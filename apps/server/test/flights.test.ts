@@ -549,6 +549,25 @@ describe('F4.2 compliance checks', () => {
     expect(checkCompliance({ samples: at(165), maxAltitudeM: 120, zones: [wide], authorizations: [], geofence: null }).compliant).toBe(true);
   });
 
+  it('checks a flight gone on round a pole from where it took off: between its samples there too', () => {
+    // Logged at take-off at 0° and – the link lost for four hours – again on the far side of the
+    // pole, two samples a second and 40 m apart either side of 180° there: more than half way round
+    // the pole from its first sample. The stretch between them is checked as it was flown.
+    const AM = { lat: -84.5, lon: 180 };
+    const far = [270, 90].map((b, i) => ({ t: 4 * 3_600_000 + i * 1000, ...destinationPoint(AM, b, 20), altRel: 40, armed: true }));
+    const samples = [{ t: 0, lat: -84.5, lon: 0, altRel: 40, armed: true }, ...far];
+    expect(far[0]!.lon).toBeGreaterThan(179.998);
+    expect(far[1]!.lon).toBeLessThan(-179.998);
+    // A zone 2 m round 180° there, and a reservation 12 m round it: entered between the two samples only.
+    const small = zone('restricted', { kind: 'circle', center: AM, radiusM: 2 });
+    expect(checkCompliance({ samples, maxAltitudeM: 120, zones: [small], authorizations: [], geofence: null }).violations.map((v) => v.type)).toEqual(['zone']);
+    const reserved = { label: 'Polar Ops (ATH-5)', geometry: { kind: 'cylinder' as const, center: AM, radiusM: 12 }, maxAltM: 80, startAt: -1, endAt: 5 * 3_600_000 };
+    expect(checkCompliance({ samples, maxAltitudeM: 120, zones: [], authorizations: [], reservations: [reserved], geofence: null }).violations).toEqual([{ type: 'reservation', message: 'Entered airspace reserved by Polar Ops (ATH-5)' }]);
+    // Not entered by the samples themselves: without the stretch between them, nothing.
+    const apart = samples.map((s, i) => ({ ...s, t: s.t + i * 2000 }));
+    expect(checkCompliance({ samples: apart, maxAltitudeM: 120, zones: [small], authorizations: [], reservations: [reserved], geofence: null }).compliant).toBe(true);
+  });
+
   it('flags leaving the authorised volume or the mission geofence', () => {
     const auth = { reference: 'ATH-2', geometry: { kind: 'cylinder' as const, center: HOME, radiusM: 300 }, maxAltM: 100 };
     const r = checkCompliance({ samples: track(50), maxAltitudeM: 120, zones: [], authorizations: [auth], geofence: null });

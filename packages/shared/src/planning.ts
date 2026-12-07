@@ -16,7 +16,7 @@
  */
 import { legKinematics, rotorPower, surveyParameters, windAtHeight, windVector, wingBorne, wingPower, airDensity, type Airframe, type CameraSpec } from './airframes';
 import type { ZoneGeometry, ZoneType } from './api';
-import { LocalProjection, bufferPolyline, centroidOf, circlePolygon, destinationPoint, haversineDistance, initialBearing, interpolateLatLon, pointInPolygonXY, segmentsIntersectXY, type LatLon, type XY } from './geo';
+import { LocalProjection, bufferPolyline, centroidOf, circlePolygon, destinationPoint, haversineDistance, initialBearing, interpolateLatLon, pointInPolygonXY, segmentsIntersectXY, shapeDistanceM, turnsRoundPole, type LatLon, type XY } from './geo';
 import { checkGeneratedItems, generateSurvey, newItemId, rtlDestination, type MissionItem, type MissionPlan } from './mission';
 
 // ---------------------------------------------------------------------------------------
@@ -123,7 +123,7 @@ export function generateCorridor(o: CorridorOptions): MissionItem[] {
   if (o.line.length < 2) throw new Error('corridor needs at least 2 points');
   if (!(o.spacingM > 0)) throw new Error('spacing must be positive');
   const proj = new LocalProjection(centroidOf(o.line)!);
-  const xy = o.line.map((p) => proj.toXY(p));
+  const xy = proj.toXYs(o.line);
   const passes = Math.max(1, Math.min(200, Math.floor(o.widthM / o.spacingM) + 1));
   checkGeneratedItems(passes * xy.length);
   const items: MissionItem[] = [];
@@ -153,9 +153,11 @@ export interface PerimeterOptions {
 /** Closed loop around (or inside) an area boundary, e.g. a fence or facade inspection. */
 export function generatePerimeter(o: PerimeterOptions): MissionItem[] {
   if (o.polygon.length < 3) throw new Error('perimeter needs at least 3 vertices');
+  // A loop offset from an area in a plane round its middle: not one round a pole (the cap it holds).
+  if (turnsRoundPole(o.polygon) !== 0) throw new Error('perimeter area goes round a pole: draw areas that do not');
   const proj = new LocalProjection(centroidOf(o.polygon)!);
   // Counter-clockwise ring: the interior is on the left, so the right-hand normal points outwards.
-  const ring = counterClockwise(o.polygon.map((p) => proj.toXY(p)));
+  const ring = counterClockwise(proj.toXYs(o.polygon));
   // Mitered offset of every vertex (wrap-around neighbours), then close the loop.
   const mitered = offsetPolylineXY([ring[ring.length - 1]!, ...ring, ring[0]!], o.offsetM).slice(1, -1);
   const off = [...mitered, mitered[0]!];
@@ -379,12 +381,15 @@ function obstacleRing(z: ObstacleZone, bufferM: number, proj: LocalProjection): 
     ring = circlePolygon(g.center, r, 24);
   } else if (g.kind === 'line') {
     ring = bufferPolyline(g.line, g.bufferM + bufferM, 4);
+  } else if (turnsRoundPole(g.polygon) !== 0) {
+    // One round a pole (the cap it holds) as it is drawn: not routed around (see `routeAround`).
+    return proj.toXYs(g.polygon);
   } else {
     // Grow the polygon: on a counter-clockwise ring the right-hand normal points outwards.
-    const ccw = counterClockwise(g.polygon.map((p) => proj.toXY(p)));
+    const ccw = counterClockwise(proj.toXYs(g.polygon));
     return offsetPolylineXY([ccw[ccw.length - 1]!, ...ccw, ccw[0]!], bufferM).slice(1, -1);
   }
-  return ring.map((p) => proj.toXY(p));
+  return proj.toXYs(ring);
 }
 
 function segmentBlocked(a: XY, b: XY, ring: XY[]): boolean {
@@ -403,6 +408,8 @@ interface RouteResult {
   points: LatLon[];
   around: string[];
   ok: boolean;
+  /** Why the leg cannot avoid what `around` names (set when not ok). */
+  reason?: string;
 }
 
 /**
@@ -410,14 +417,32 @@ interface RouteResult {
  * Returns the intermediate points (excluding a and b).
  */
 export function routeAround(a: LatLon, b: LatLon, obstacles: { name: string; ring: LatLon[] }[], bufferM = 0): RouteResult {
+  // Areas round a pole (`turnsRoundPole`: the cap each holds) are not routed around in a plane: a
+  // leg that comes within the buffer of one – directly, or on the way round the others – cannot
+  // avoid it.
+  const caps = obstacles.filter((o) => turnsRoundPole(o.ring) !== 0);
+  const near = (p: LatLon, q: LatLon) => caps.filter((c) => shapeDistanceM({ kind: 'polygon', polygon: c.ring }, { kind: 'line', line: [p, q], radiusM: 0 }) <= bufferM).map((c) => c.name);
+  const reason = 'an area round a pole is not routed around';
+  const direct = near(a, b);
+  if (direct.length > 0) return { points: [], around: direct, ok: false, reason };
+  const r = routeInPlane(a, b, caps.length > 0 ? obstacles.filter((o) => !caps.includes(o)) : obstacles, bufferM);
+  if (!r.ok || r.points.length === 0) return r;
+  const way = [a, ...r.points, b];
+  const into = new Set<string>();
+  for (let i = 1; i < way.length; i++) for (const name of near(way[i - 1]!, way[i]!)) into.add(name);
+  return into.size > 0 ? { points: [], around: [...into], ok: false, reason } : r;
+}
+
+/** `routeAround` among obstacles in a plane round `a`. */
+function routeInPlane(a: LatLon, b: LatLon, obstacles: { name: string; ring: LatLon[] }[], bufferM: number): RouteResult {
   const proj = new LocalProjection(a);
-  const rings = obstacles.map((o) => ({ name: o.name, xy: o.ring.map((p) => proj.toXY(p)) }));
+  const rings = obstacles.map((o) => ({ name: o.name, xy: proj.toXYs(o.ring) }));
   const A = proj.toXY(a);
   const B = proj.toXY(b);
   const blockedBy = (p: XY, q: XY) => rings.filter((r) => segmentBlocked(p, q, r.xy));
   if (blockedBy(A, B).length === 0) return { points: [], around: [], ok: true };
   if (rings.some((r) => pointInPolygonXY(A, r.xy) || pointInPolygonXY(B, r.xy))) {
-    return { points: [], around: rings.filter((r) => pointInPolygonXY(A, r.xy) || pointInPolygonXY(B, r.xy)).map((r) => r.name), ok: false };
+    return { points: [], around: rings.filter((r) => pointInPolygonXY(A, r.xy) || pointInPolygonXY(B, r.xy)).map((r) => r.name), ok: false, reason: 'start or end point inside the buffered zone' };
   }
   // Vertices slightly pushed outward so that paths along an outline are not "inside".
   const nodes: XY[] = [A, B];
@@ -451,7 +476,7 @@ export function routeAround(a: LatLon, b: LatLon, obstacles: { name: string; rin
       prev[v] = u;
     }
   }
-  if (dist[1] === Infinity) return { points: [], around: blockedBy(A, B).map((r) => r.name), ok: false };
+  if (dist[1] === Infinity) return { points: [], around: blockedBy(A, B).map((r) => r.name), ok: false, reason: 'no way round it' };
   const path: number[] = [];
   for (let v = prev[1]!; v > 0; v = prev[v]!) path.unshift(v);
   const around = [...new Set(path.map((i) => owner[i]!).filter(Boolean))];
@@ -585,7 +610,7 @@ export function optimizeRoute(plan: MissionPlan, opts: OptimizeOptions = {}): { 
         const relevant = obstacles.filter((o) => o.zone.floorM <= hi && o.zone.ceilingM >= lo);
         const r = routeAround(from, to, relevant.map((o) => ({ name: o.zone.name, ring: o.ring })), bufferM);
         if (!r.ok) {
-          unresolved.push(`Leg ${legIndex + 1} cannot avoid ${r.around.join(', ') || 'blocking airspace'} (start or end point inside the buffered zone).`);
+          unresolved.push(`Leg ${legIndex + 1} cannot avoid ${r.around.join(', ') || 'blocking airspace'} (${r.reason}).`);
           return [] as MissionItem[];
         }
         if (r.points.length === 0) return [];

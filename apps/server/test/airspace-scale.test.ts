@@ -7,7 +7,7 @@
  * being checked never sent after a later stop.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { destinationPoint, shapeDistanceM, type LatLon, type Shape, type Telemetry } from '@athena-sky/shared';
+import { destinationPoint, distancePointToSegmentM, pointShapeDistance, shapeDistanceM, type LatLon, type Shape, type Telemetry } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
 import { PreparedVolume } from '../src/airspace/volume';
 import { checkVolumeSteps } from '../src/airspace/geometry';
@@ -127,6 +127,126 @@ describe('distances from a prepared volume', () => {
       }
     }
     expect(within).toBeGreaterThan(9000);
+  });
+
+  it('as shapeDistanceM for shapes going on round a pole – from either end', () => {
+    let seed = 57;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const pts = (s: Shape) => (s.kind === 'point' ? [s.point] : s.kind === 'line' ? s.line : s.polygon);
+    /** A line of legs of 100–440 km round the pole at 82°–85° (10°–45° of longitude each), a circle's polygon, or a point. */
+    const shape = (c: LatLon): Shape => {
+      const kind = Math.floor(rnd() * 3);
+      const start = destinationPoint(c, rnd() * 360, rnd() * 100_000);
+      if (kind === 0) return { kind: 'point', point: start, radiusM: rnd() * 2000 };
+      if (kind === 1) return { kind: 'polygon', polygon: ring(start, 2000 + rnd() * 50_000, 3 + Math.floor(rnd() * 30)), ...(rnd() < 0.3 ? { radiusM: rnd() * 300 } : {}) };
+      const line = [start];
+      const way = rnd() < 0.5 ? 1 : -1;
+      for (let i = 1, n = 2 + Math.floor(rnd() * 12); i < n; i++) {
+        const prev = line[i - 1]!;
+        const lat = Math.sign(prev.lat) * Math.min(85, Math.max(82, Math.abs(prev.lat) + rnd() - 0.5));
+        const lon = prev.lon + (way * (100 + rnd() * 340)) / (111.195 * Math.cos((lat * Math.PI) / 180));
+        line.push({ lat, lon: ((((lon + 180) % 360) + 360) % 360) - 180 });
+      }
+      return { kind: 'line', line, radiusM: rnd() * 2000 };
+    };
+    const reversed = (s: Shape): Shape => (s.kind === 'line' ? { ...s, line: [...s.line].reverse() } : s.kind === 'polygon' ? { ...s, polygon: [...s.polygon].reverse() } : s);
+    let within = 0;
+    let around = 0;
+    for (let t = 0; t < 1500; t++) {
+      const c = { lat: (rnd() < 0.5 ? -1 : 1) * (82 + rnd() * 2.5), lon: rnd() * 360 - 180 };
+      const a = shape(c);
+      const b = shape(destinationPoint(c, rnd() * 360, 150_000));
+      if ([a, b].some((x) => pts(x).some((q) => Math.abs(q.lat) > 85))) continue;
+      const exact = shapeDistanceM(a, b);
+      // Within the accuracy claimed (distances up to 500 km): from either end, the same.
+      if (!(exact < 450_000)) continue;
+      for (const x of [a, reversed(a)]) {
+        const d = shapeDistanceM(x, b);
+        expect(d, `${t}`).toBeCloseTo(exact, 6);
+        const volume = new PreparedVolume(x);
+        for (const limit of [0, 500, 5000, 50_000, Infinity]) {
+          const got = runAtOnce(volume.distanceSteps(b, limit));
+          if (d <= limit) {
+            within++;
+            // The same pair of edges can be measured at two places 360° apart (as many as are near
+            // enough to matter): within a nanometre.
+            expect(Math.abs(got - d), `${t} ${limit}`).toBeLessThan(1e-6);
+          } else expect(got).toBeGreaterThan(limit);
+        }
+      }
+      if (a.kind === 'line' && a.line.length > 2 && Math.abs(a.line.reduce((sum, q, i) => (i ? sum + ((((q.lon - a.line[i - 1]!.lon + 180) % 360) + 360) % 360) - 180 : 0), 0)) > 180) around++;
+    }
+    expect(within).toBeGreaterThan(2000);
+    expect(around).toBeGreaterThan(100);
+  });
+
+  it('as shapeDistanceM for polygons going round a pole – the cap they hold – drawn either way', () => {
+    let seed = 58;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const norm = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180;
+    const reversed = (s: Shape): Shape => (s.kind === 'polygon' ? { ...s, polygon: [...s.polygon].reverse() } : s);
+    let inside = 0;
+    let outside = 0;
+    for (let t = 0; t < 200; t++) {
+      const sign = rnd() < 0.5 ? -1 : 1;
+      const n = 5 + Math.floor(rnd() * 40);
+      const lon0 = rnd() * 360 - 180;
+      const way = rnd() < 0.5 ? 1 : -1;
+      // Corners round the pole at 82°–85°, each less than 180° on from the one before (as drawn).
+      const corners = Array.from({ length: n }, (_, i) => ({ lat: sign * (82 + rnd() * 3), lon: lon0 + (way * (i + 0.8 * (rnd() - 0.5)) * 360) / n }));
+      const polygon = corners.map((q) => ({ lat: q.lat, lon: norm(q.lon) }));
+      const cap: Shape = { kind: 'polygon', polygon };
+      // Where its edges are at a longitude: what is nearer the pole is in it.
+      const edgeLat = (lon: number): number => {
+        for (let i = 0; i < n; i++) {
+          const a = corners[i]!;
+          const b = i + 1 < n ? corners[i + 1]! : { lat: corners[0]!.lat, lon: corners[0]!.lon + way * 360 };
+          const lo = Math.min(a.lon, b.lon);
+          const x = lo + ((((lon - lo) % 360) + 360) % 360);
+          if (x <= Math.max(a.lon, b.lon)) return a.lat + ((b.lat - a.lat) * (x - a.lon)) / (b.lon - a.lon);
+        }
+        return NaN;
+      };
+      for (let k = 0; k < 8; k++) {
+        const q = { lat: sign * (78 + rnd() * 11.9), lon: rnd() * 360 - 180 };
+        const edge = edgeLat(q.lon);
+        if (!(Math.abs(Math.abs(q.lat) - Math.abs(edge)) > 1e-6)) continue;
+        const isIn = Math.abs(q.lat) > Math.abs(edge);
+        const point: Shape = { kind: 'point', point: q, radiusM: 0 };
+        const d = shapeDistanceM(cap, point);
+        expect(d <= 0, `${t} ${k}`).toBe(isIn);
+        if (isIn) inside++;
+        else {
+          outside++;
+          // As far as its nearest edge on the sphere (within the accuracy claimed).
+          if (Math.abs(q.lat) <= 85 && d < 450_000) {
+            let nearest = Infinity;
+            for (let i = 0; i < n; i++) nearest = Math.min(nearest, distancePointToSegmentM(q, polygon[i]!, polygon[(i + 1) % n]!));
+            expect(d, `${t} ${k}`).toBeCloseTo(nearest, 6);
+          }
+        }
+        for (const x of [cap, reversed(cap)]) {
+          expect(shapeDistanceM(x, point), `${t} ${k}`).toBeCloseTo(d, 6);
+          expect(shapeDistanceM(point, x), `${t} ${k}`).toBeCloseTo(d, 6);
+          expect(pointShapeDistance(x)(q), `${t} ${k}`).toBeCloseTo(d, 6);
+          const volume = new PreparedVolume(x);
+          for (const limit of [0, 5000, Infinity]) {
+            const got = runAtOnce(volume.distanceSteps(point, limit));
+            if (d <= limit) expect(Math.abs(got - d), `${t} ${k} ${limit}`).toBeLessThan(1e-6);
+            else expect(got, `${t} ${k} ${limit}`).toBeGreaterThan(limit);
+          }
+          // The cap as the other shape, against a point's volume.
+          expect(Math.abs(runAtOnce(new PreparedVolume(point).distanceSteps(x, Infinity)) - d), `${t} ${k}`).toBeLessThan(1e-6);
+        }
+        // A corridor from outside it to the pole goes in.
+        const across: Shape = { kind: 'line', line: [{ lat: sign * 78, lon: q.lon }, { lat: sign * 89, lon: q.lon }], radiusM: 0 };
+        expect(shapeDistanceM(cap, across), `${t} ${k}`).toBeLessThanOrEqual(0);
+        expect(runAtOnce(new PreparedVolume(cap).distanceSteps(across, 0)), `${t} ${k}`).toBeLessThanOrEqual(0);
+        expect(runAtOnce(new PreparedVolume(across).distanceSteps(cap, 0)), `${t} ${k}`).toBeLessThanOrEqual(0);
+      }
+    }
+    expect(inside).toBeGreaterThan(300);
+    expect(outside).toBeGreaterThan(300);
   });
 });
 

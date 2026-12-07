@@ -13,11 +13,11 @@ const M_PER_DEG_LON = 111_000;
  * The box of an authorisation's volume in degrees – its radius or half-width included – never
  * smaller than the volume: what the public safety map finds the reservations of an area by
  * (migration 28). Its sides are straight in latitude and longitude, as the volume's are where it is
- * drawn and checked (a segment's latitudes are between its ends'), a corridor's points the short
- * way round from its first, as the checks take them (`unwrapLons`): one across the antimeridian
- * has its west from -180° up to 180° and its east past 180° (179.8° to 180.2°: the longitudes
- * 179.8° to -179.8°) – not every longitude. One reaching a pole, or round the world, spans every
- * longitude (-180° to 180°).
+ * drawn and checked (a segment's latitudes are between its ends'), a corridor's points each the
+ * short way round from the one before, as the checks take them (`unwrapLons`): one across the
+ * antimeridian has its west from -180° up to 180° and its east past 180° (179.8° to 180.2°: the
+ * longitudes 179.8° to -179.8°) – not every longitude. One reaching a pole, or round it (or the
+ * world), spans every longitude (-180° to 180°).
  */
 export function authBox(g: AuthGeometry): BBox {
   const points = g.kind === 'cylinder' ? [g.center] : unwrapLons(g.line);

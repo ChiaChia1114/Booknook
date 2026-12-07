@@ -593,6 +593,8 @@ export default function MissionPlannerPage() {
         ds.entities.add({
           polygon: {
             hierarchy: new Cesium.PolygonHierarchy(gf.polygon.map((v) => Cesium.Cartesian3.fromDegrees(v.lon, v.lat))),
+            // Edges straight in Mercator (rhumb lines) as on the map – along a parallel as checked.
+            arcType: Cesium.ArcType.RHUMB,
             height: homeElev,
             extrudedHeight: homeElev + (gf.maxAlt ?? 120),
             material: Cesium.Color.ORANGE.withAlpha(0.08),
@@ -623,7 +625,7 @@ export default function MissionPlannerPage() {
       const common = { height: homeElev + z.floorM, extrudedHeight: homeElev + z.ceilingM, material: color.withAlpha(0.18), outline: true, outlineColor: color };
       const name = `${z.name} (${z.type.replace('_', ' ')}, ${z.floorM}–${z.ceilingM} m)`;
       if (z.geometry.kind === 'polygon') {
-        ds.entities.add({ name, polygon: { ...common, hierarchy: new Cesium.PolygonHierarchy(z.geometry.polygon.map((v) => Cesium.Cartesian3.fromDegrees(v.lon, v.lat))) } });
+        ds.entities.add({ name, polygon: { ...common, arcType: Cesium.ArcType.RHUMB, hierarchy: new Cesium.PolygonHierarchy(z.geometry.polygon.map((v) => Cesium.Cartesian3.fromDegrees(v.lon, v.lat))) } });
       } else if (z.geometry.kind === 'circle') {
         ds.entities.add({ name, position: Cesium.Cartesian3.fromDegrees(z.geometry.center.lon, z.geometry.center.lat), ellipse: { ...common, semiMajorAxis: z.geometry.radiusM, semiMinorAxis: z.geometry.radiusM } });
       } else {

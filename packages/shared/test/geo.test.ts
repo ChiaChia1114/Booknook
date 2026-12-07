@@ -5,22 +5,29 @@ import {
   bufferPolyline,
   centroidOf,
   circlePolygon,
+  copyShifts,
   destinationPoint,
   distancePointToPolylineM,
+  EARTH_RADIUS_M,
   haversineDistance,
   initialBearing,
   LocalProjection,
   lerpLon,
+  lonSpan,
+  MAX_LON_SPAN,
   normalBox,
   pointInPolygon,
   pointSegmentM,
   pointShapeDistance,
+  poleOf,
   shapeDistanceM,
   shapeNearBox,
   type Shape,
   polygonAreaM2,
   segmentCrossesPolygon,
   shapesOverlap,
+  turnsRoundPole,
+  unwrapLon,
   unwrapLons,
 } from '../src/geo';
 
@@ -241,6 +248,244 @@ describe('across the antimeridian', () => {
   });
 });
 
+describe('round a pole', () => {
+  const box = (minLat: number, maxLat: number, minLon: number, maxLon: number) => ({ minLat, maxLat, minLon, maxLon });
+  // The round-56 review's corridor: 84.5°S, five legs of about 440 km west round the pole – its last
+  // across the meridian opposite its first point – 2 km wide; a 500 m circle on that last leg.
+  const line = [0, -42, -84, -126, -168, 150].map((lon) => ({ lat: -84.5, lon }));
+  const corridor: Shape = { kind: 'line', line, radiusM: 1000 };
+  const reversed: Shape = { kind: 'line', line: [...line].reverse(), radiusM: 1000 };
+  const circle = (lon: number): Shape => ({ kind: 'point', point: { lat: -84.5, lon }, radiusM: 500 });
+
+  it('takes each point the short way round from the one before (lines, spans, boxes)', () => {
+    expect(unwrapLons(line).map((p) => p.lon)).toEqual([0, -42, -84, -126, -168, -210]);
+    expect(unwrapLons([...line].reverse()).map((p) => p.lon)).toEqual([150, 192, 234, 276, 318, 360]);
+    expect(lonSpan(line)).toBe(210);
+    expect(lonSpan([...line].reverse())).toBe(210);
+    expect(lonSpan([{ lat: 0, lon: 179 }, { lat: 0, lon: -179 }])).toBe(2);
+    expect(lonSpan([])).toBe(0);
+    // Twice round: at most what a shape may span.
+    const twice = Array.from({ length: 18 }, (_, i) => ({ lat: -84.5, lon: normalizeLonOf(-42 * i) }));
+    expect(lonSpan(twice)).toBe(714);
+    expect(lonSpan([...twice, { lat: -84.5, lon: normalizeLonOf(-42 * 18) }])).toBeGreaterThan(MAX_LON_SPAN);
+    // The box holds all of it, drawn either way: 150°E west round to 0° – not 0° east to 150°E.
+    expect(bboxOf(line)).toEqual(box(-84.5, -84.5, 150, 360));
+    expect(bboxOf([...line].reverse())).toEqual(box(-84.5, -84.5, 150, 360));
+    expect(shapeNearBox(corridor, box(-84.51, -84.49, 171, 171.01))).toBe(true);
+    expect(shapeNearBox(reversed, box(-84.51, -84.49, 171, 171.01))).toBe(true);
+    expect(shapeNearBox(corridor, box(-84.51, -84.49, 105, 105.01))).toBe(false);
+    expect(shapeNearBox(reversed, box(-84.51, -84.49, 105, 105.01))).toBe(false);
+    // A polygon's box with its last edge: one round a pole holds the cap round it – every
+    // longitude, down to the pole.
+    const round = [0, 90, 180, -90].map((lon) => ({ lat: -85, lon }));
+    expect(bboxOf(round)).toEqual(box(-85, -85, 0, 270));
+    expect(bboxOf(round, true)).toEqual(box(-90, -85, -180, 180));
+    expect(bboxOf(round.map((p) => ({ ...p, lat: 85 })), true)).toEqual(box(85, 90, -180, 180));
+  });
+
+  it('takes a longitude exactly 180° away the same way from either end', () => {
+    for (let ref = -180; ref < 180; ref += 7.5) {
+      const there = normalizeLonOf(ref + 180);
+      // The middle of the edge from each end: the same meridian, from -90° up to 90°.
+      const fromRef = normalizeLonOf((ref + unwrapLon(there, ref)) / 2);
+      const fromThere = normalizeLonOf((there + unwrapLon(ref, there)) / 2);
+      expect(fromRef, `${ref}`).toBe(fromThere);
+      expect(fromRef >= -90 && fromRef < 90, `${ref}`).toBe(true);
+      expect(Math.abs(unwrapLon(there, ref) - ref)).toBe(180);
+    }
+    expect(unwrapLon(180, 0)).toBe(-180);
+    expect(unwrapLon(0, 180)).toBe(360);
+    expect(unwrapLon(-90, 90)).toBe(-90);
+    expect(unwrapLon(90, -90)).toBe(90);
+    // Otherwise the short way round.
+    expect(unwrapLon(-179, 179)).toBe(181);
+    expect(unwrapLon(10, 20)).toBe(10);
+    expect(unwrapLon(150, -168)).toBe(-210);
+  });
+
+  it('shifts a whole turn to compare the places 360° apart within reach – half a turn at most', () => {
+    expect(copyShifts(0, 10, 0, 10, 0, 100)).toEqual([0]);
+    expect(copyShifts(0, 10, 95, 120, 0, 100)).toEqual([100]);
+    expect(copyShifts(0, 10, 95, 120, 30, 100)).toEqual([100]);
+    expect(copyShifts(0, 10, 35, 120, 30, 100)).toEqual([0, 100]);
+    expect(copyShifts(0, 10, 300, 320, 0, 100)).toEqual([300]);
+    expect(copyShifts(0, 10, 150, 170, 0, 100)).toEqual([]);
+    // A point exactly half a turn from a shape is near it at one place; beyond that it is a turn.
+    expect(copyShifts(0, 0, 50, 50, Infinity, 100)).toEqual([0, 100]);
+    expect(copyShifts(0, 0, 0, 0, Infinity, 100)).toEqual([0]);
+    expect(copyShifts(0, 0, 0, 300, Infinity, 100)).toEqual([0, 100, 200, 300]);
+    expect(copyShifts(0, 0, -250, 0, 10, 100)).toEqual([0, -200, -100]);
+  });
+
+  it('checks a shape going on round a pole the same from either end (the round-56 review\'s corridor)', () => {
+    // On its last leg (171°E: 189°W): 1 500 m into the corridor, drawn either way, either shape first.
+    for (const [a, b] of [[corridor, circle(171)], [reversed, circle(171)], [circle(171), corridor], [circle(171), reversed]] as [Shape, Shape][]) {
+      expect(shapeDistanceM(a, b)).toBeCloseTo(-1500, 6);
+    }
+    for (const shape of [corridor, reversed]) {
+      expect(pointShapeDistance(shape)({ lat: -84.5, lon: 171 })).toBeCloseTo(-1000, 6);
+      expect(pointShapeDistance(shape, 0)({ lat: -84.5, lon: -175 })).toBeCloseTo(-1000, 6);
+    }
+    // At 105°E – between its ends the other way round, which it does not go – it is as far as its
+    // end at 150°E (467.5 km), drawn either way; not on it.
+    const far = haversineDistance({ lat: -84.5, lon: 105 }, { lat: -84.5, lon: 150 });
+    expect(far).toBeCloseTo(467_464, -1);
+    for (const [a, b] of [[corridor, circle(105)], [reversed, circle(105)], [circle(105), corridor], [circle(105), reversed]] as [Shape, Shape][]) {
+      expect(shapeDistanceM(a, b)).toBeCloseTo(far - 1500, 6);
+    }
+    for (const shape of [corridor, reversed]) {
+      expect(pointShapeDistance(shape)({ lat: -84.5, lon: 105 })).toBeCloseTo(far - 1000, 6);
+      expect(pointShapeDistance(shape, 400_000)({ lat: -84.5, lon: 105 })).toBeGreaterThan(400_000);
+      expect(pointShapeDistance(shape, 500_000)({ lat: -84.5, lon: 105 })).toBeCloseTo(far - 1000, 6);
+    }
+    // The review's corridor at 86–88°S: a circle on its second leg, across the meridian opposite its first point.
+    const deep = [{ lat: -86.4, lon: 74.0 }, { lat: -87.6, lon: -4.53 }, { lat: -87.54, lon: -138.9 }];
+    const f = (-108.49 - -4.53) / (-138.9 - -4.53);
+    const on: Shape = { kind: 'point', point: { lat: -87.6 + (-87.54 - -87.6) * f, lon: -108.49 }, radiusM: 500 };
+    for (const l of [deep, [...deep].reverse()]) {
+      expect(shapeDistanceM({ kind: 'line', line: l, radiusM: 1000 }, on)).toBeCloseTo(-1500, 3);
+      expect(shapeDistanceM(on, { kind: 'line', line: l, radiusM: 1000 })).toBeCloseTo(-1500, 3);
+    }
+    // Twice round: every longitude of its latitude is on it.
+    const twice: Shape = { kind: 'line', line: Array.from({ length: 18 }, (_, i) => ({ lat: -84.5, lon: normalizeLonOf(-42 * i) })), radiusM: 10 };
+    for (let lon = -180; lon < 180; lon += 13) {
+      expect(shapeDistanceM(twice, { kind: 'point', point: { lat: -84.5, lon }, radiusM: 0 }), `${lon}`).toBeCloseTo(-10, 6);
+      expect(pointShapeDistance(twice, 0)({ lat: -84.5, lon }), `${lon}`).toBeCloseTo(-10, 6);
+    }
+  });
+
+  it('says what a polygon going on round a pole holds the same from either end', () => {
+    const bandArea = EARTH_RADIUS_M ** 2 * ((210 * Math.PI) / 180) * (Math.sin((85 * Math.PI) / 180) - Math.sin((84 * Math.PI) / 180));
+    // A band from 84°S to 85°S, from 0° west round to 150°E (210°), and the same drawn the other way.
+    const west = [0, -42, -84, -126, -168, -210].map((lon) => ({ lat: -84, lon: normalizeLonOf(lon) }));
+    const band = [...west, ...[...west].reverse().map((p) => ({ lat: -85, lon: p.lon }))];
+    for (const polygon of [band, [...band].reverse(), [...band.slice(3), ...band.slice(0, 3)]]) {
+      expect(pointInPolygon({ lat: -84.5, lon: 171 }, polygon)).toBe(true);
+      expect(pointInPolygon({ lat: -84.5, lon: -100 }, polygon)).toBe(true);
+      expect(pointInPolygon({ lat: -84.5, lon: 105 }, polygon)).toBe(false);
+      expect(pointInPolygon({ lat: -83.5, lon: 171 }, polygon)).toBe(false);
+      expect(segmentCrossesPolygon({ lat: -83.5, lon: 171 }, { lat: -85.5, lon: 171 }, polygon)).toBe(true);
+      expect(segmentCrossesPolygon({ lat: -83.5, lon: 105 }, { lat: -85.5, lon: 105 }, polygon)).toBe(false);
+      // A degree of latitude by 210° of longitude at 84.5°S: 248 860 km² on the sphere.
+      expect(polygonAreaM2(polygon) / bandArea).toBeCloseTo(1, 9);
+      expect(bandArea).toBeCloseTo(248_862e6, -7);
+      expect(turnsRoundPole(polygon)).toBe(0);
+      expect(bboxOf(polygon, true)).toEqual(box(-85, -84, 150, 360));
+      const zone: Shape = { kind: 'polygon', polygon };
+      expect(shapeDistanceM(zone, circle(171))).toBeCloseTo(-500, 6);
+      expect(shapeDistanceM(circle(171), zone)).toBeCloseTo(-500, 6);
+      expect(pointShapeDistance(zone, 0)({ lat: -84.5, lon: 171 })).toBeCloseTo(0, 9);
+      expect(shapeDistanceM(zone, circle(105))).toBeGreaterThan(100_000);
+      expect(shapeDistanceM(circle(105), zone)).toBeCloseTo(shapeDistanceM(zone, circle(105)), 6);
+      expect(pointShapeDistance(zone)({ lat: -84.5, lon: 105 })).toBeCloseTo(shapeDistanceM(zone, circle(105)) + 500, 6);
+    }
+  });
+
+  it('takes a polygon going round a pole as the cap round it – however it is drawn', () => {
+    // Five corners round the South Pole, at 84°S and 84.5°S, each 72° east of the one before.
+    const ring = [0, 72, 144, -144, -72].map((lon, i) => ({ lat: i % 2 ? -84.5 : -84, lon }));
+    // Its area on the sphere, summed in small steps along its edges: R² ∮ (1 + sin φ) dλ.
+    let steradians = 0;
+    for (let i = 0; i < ring.length; i++) {
+      const a = ring[i]!;
+      const b = ring[(i + 1) % ring.length]!;
+      const dLon = normalizeLonOf(b.lon - a.lon);
+      for (let k = 0; k < 10_000; k++) steradians += ((dLon / 10_000) * Math.PI) / 180 * (1 + Math.sin(((a.lat + ((b.lat - a.lat) * (k + 0.5)) / 10_000) * Math.PI) / 180));
+    }
+    const capArea = EARTH_RADIUS_M ** 2 * steradians;
+    // About that of the cap south of 84.2°S (its corners' mean, its edges' too: 84.25°S along four, 84°S along one).
+    expect(capArea / (2 * Math.PI * EARTH_RADIUS_M ** 2 * (1 - Math.sin((84.2 * Math.PI) / 180)))).toBeCloseTo(1, 2);
+    for (const polygon of [ring, [...ring].reverse(), [...ring.slice(2), ...ring.slice(0, 2)]]) {
+      expect(Math.abs(turnsRoundPole(polygon))).toBe(1);
+      expect(poleOf(polygon)).toBe(-90);
+      // In it: the pole, and everywhere south of its edges; nowhere north of them.
+      for (const lon of [-180, -100, -37, 0, 37, 72, 100, 144, 179]) {
+        expect(pointInPolygon({ lat: -90, lon }, polygon), `${lon}`).toBe(true);
+        expect(pointInPolygon({ lat: -86, lon }, polygon), `${lon}`).toBe(true);
+        expect(pointInPolygon({ lat: -84.6, lon }, polygon), `${lon}`).toBe(true);
+        expect(pointInPolygon({ lat: -83.9, lon }, polygon), `${lon}`).toBe(false);
+        expect(pointInPolygon({ lat: 50, lon }, polygon), `${lon}`).toBe(false);
+      }
+      // A leg in it – across the meridian of any corner, or 180° – stays in it; one out of it across
+      // any edge (its last too) leaves it.
+      for (const lon of [0, 144, 180]) expect(segmentCrossesPolygon({ lat: -87, lon: lon - 10 }, { lat: -87, lon: lon + 10 }, polygon), `${lon}`).toBe(false);
+      for (const lon of [36, 108, 180, -108, -36]) expect(segmentCrossesPolygon({ lat: -86, lon }, { lat: -82, lon }, polygon), `${lon}`).toBe(true);
+      expect(segmentCrossesPolygon({ lat: -83, lon: -10 }, { lat: -83, lon: 10 }, polygon)).toBe(false);
+      // Its box: every longitude, down to the pole; its area the cap's.
+      expect(bboxOf(polygon, true)).toEqual(box(-90, -84, -180, 180));
+      const zone: Shape = { kind: 'polygon', polygon };
+      expect(shapeNearBox(zone, box(-89.1, -89, 37, 37.1))).toBe(true);
+      expect(polygonAreaM2(polygon) / capArea).toBeCloseTo(1, 7);
+      // What is in it overlaps it, from either side; what is outside is as far as its edges: 83°S
+      // at 0° a degree north of its corner at 84°S.
+      const inside: Shape = { kind: 'line', line: [{ lat: -88, lon: 0 }, { lat: -88, lon: 120 }, { lat: -88, lon: -120 }], radiusM: 10 };
+      expect(shapeDistanceM(zone, inside)).toBeCloseTo(-10, 9);
+      expect(shapeDistanceM(inside, zone)).toBeCloseTo(-10, 9);
+      expect(pointShapeDistance(zone)({ lat: -89.5, lon: 123 })).toBeCloseTo(0, 9);
+      expect(pointShapeDistance(zone, 0)({ lat: -85, lon: -150 })).toBeCloseTo(0, 9);
+      const north: Shape = { kind: 'point', point: { lat: -83, lon: 0 }, radiusM: 0 };
+      expect(shapeDistanceM(zone, north)).toBeCloseTo(111_195, -1);
+      expect(shapeDistanceM(north, zone)).toBeCloseTo(shapeDistanceM(zone, north), 6);
+      expect(pointShapeDistance(zone)({ lat: -83, lon: 0 })).toBeCloseTo(shapeDistanceM(zone, north), 6);
+      expect(pointShapeDistance(zone, 100_000)({ lat: -83, lon: 0 })).toBeGreaterThan(100_000);
+    }
+    // Round the North Pole: the cap round it.
+    const arctic = ring.map((p) => ({ ...p, lat: -p.lat }));
+    expect(poleOf(arctic)).toBe(90);
+    expect(pointInPolygon({ lat: 89, lon: 10 }, arctic)).toBe(true);
+    expect(pointInPolygon({ lat: -89, lon: 10 }, arctic)).toBe(false);
+    expect(polygonAreaM2(arctic) / capArea).toBeCloseTo(1, 7);
+    expect(bboxOf(arctic, true)).toEqual(box(84, 90, -180, 180));
+  });
+
+  it('random shapes far north and south, going on round the pole: as their nearest pair of edges, from either end', () => {
+    let seed = 57;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+    const shapeNear = (c: LatLonT, size: number): Shape => {
+      const kind = Math.floor(rnd() * 3);
+      if (kind === 0) return { kind: 'point', point: destinationPoint(c, rnd() * 360, rnd() * size), radiusM: rnd() * 100 };
+      if (kind === 1) return { kind: 'polygon', polygon: circlePolygon(destinationPoint(c, rnd() * 360, rnd() * size), 2000 + rnd() * size * 0.4, 5 + Math.floor(rnd() * 20)) };
+      // Legs of 100–440 km round the pole, west or east: 10°–45° of longitude each at 82°–85°.
+      const line = [destinationPoint(c, rnd() * 360, rnd() * size)];
+      const way = rnd() < 0.5 ? 1 : -1;
+      for (let i = 1, n = 3 + Math.floor(rnd() * 9); i < n; i++) {
+        const prev = line[i - 1]!;
+        const lat = Math.sign(prev.lat) * Math.min(85, Math.max(82, Math.abs(prev.lat) + rnd() - 0.5));
+        line.push({ lat, lon: normalizeLonOf(prev.lon + (way * (100 + rnd() * 340)) / (111.195 * Math.cos((lat * Math.PI) / 180))) });
+      }
+      return { kind: 'line', line, radiusM: rnd() * 100 };
+    };
+    const pts = (s: Shape) => (s.kind === 'point' ? [s.point] : s.kind === 'line' ? s.line : s.polygon);
+    const reversedOf = (s: Shape): Shape => (s.kind === 'line' ? { ...s, line: [...s.line].reverse() } : s.kind === 'polygon' ? { ...s, polygon: [...s.polygon].reverse() } : s);
+    let compared = 0;
+    let around = 0;
+    for (let k = 0; k < 400; k++) {
+      const c = { lat: (rnd() < 0.5 ? -1 : 1) * (82 + rnd() * 2.5), lon: rnd() * 360 - 180 };
+      const a = shapeNear(c, 100_000);
+      const b = shapeNear(destinationPoint(c, rnd() * 360, 200_000), 100_000);
+      if ([a, b].some((s) => pts(s).some((p) => Math.abs(p.lat) > 85))) continue;
+      const truth = exact(a, b);
+      // The accuracy claimed: distances up to 500 km.
+      if (!(truth < 450_000)) continue;
+      const ra = a.kind === 'polygon' ? 0 : a.radiusM;
+      const rb = b.kind === 'polygon' ? 0 : b.radiusM;
+      const d = shapeDistanceM(a, b);
+      if (d + ra + rb > 1e-6) expect(d + ra + rb, `${k}`).toBeCloseTo(truth, 6);
+      for (const [x, y] of [[reversedOf(a), b], [a, reversedOf(b)], [b, a], [reversedOf(b), reversedOf(a)]] as [Shape, Shape][]) {
+        expect(shapeDistanceM(x, y), `${k}`).toBeCloseTo(d, 6);
+      }
+      if (b.kind === 'point') {
+        expect(pointShapeDistance(a)(b.point) - rb, `${k}`).toBeCloseTo(d, 6);
+        expect(pointShapeDistance(reversedOf(a))(b.point) - rb, `${k}`).toBeCloseTo(d, 6);
+      }
+      if (Math.max(lonSpan(pts(a)), lonSpan(pts(b))) > 180) around++;
+      compared++;
+    }
+    expect(compared).toBeGreaterThan(150);
+    expect(around).toBeGreaterThan(20);
+  });
+});
+
 describe('distances on the sphere', () => {
   let seed = 23;
   const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
@@ -340,29 +585,6 @@ describe('distances on the sphere', () => {
     expect(pointShapeDistance(down, 2000)(destinationPoint(north, 90, 1000))).toBeCloseTo(990, 1);
     // Random shapes from 45° to 85°, north and south, across 180° too: as their nearest pair of
     // edges on the sphere (each pair measured), reversed or not.
-    const exact = (a: Shape, b: Shape) => {
-      const pts = (s: Shape) => (s.kind === 'point' ? [s.point] : s.kind === 'line' ? s.line : s.polygon);
-      const segs = (s: Shape): [LatLonT, LatLonT][] => {
-        const v = pts(s);
-        if (v.length === 1) return [[v[0]!, v[0]!]];
-        const out: [LatLonT, LatLonT][] = [];
-        for (let i = 1; i < v.length; i++) out.push([v[i - 1]!, v[i]!]);
-        if (s.kind === 'polygon') out.push([v[v.length - 1]!, v[0]!]);
-        return out;
-      };
-      const ref = pts(a)[0]!.lon;
-      const u = (q: LatLonT) => ({ lat: q.lat, lon: ref + normalizeLonOf(q.lon - ref) });
-      let best = Infinity;
-      for (const [p1, p2] of segs(a)) {
-        for (const [q1, q2] of segs(b)) {
-          for (const [p, [s1, s2]] of [[p1, [q1, q2]], [p2, [q1, q2]], [q1, [p1, p2]], [q2, [p1, p2]]] as [LatLonT, [LatLonT, LatLonT]][]) {
-            const P = u(p);
-            best = Math.min(best, pointSegmentM(P.lat, P.lon, u(s1).lat, u(s1).lon, u(s2).lat, u(s2).lon));
-          }
-        }
-      }
-      return best;
-    };
     // Far from where a shape is drawn the projection is far off – drawn at 60°, a metre east–west at
     // 80° is 2.88 in it: the pair nearest in it (1 000 m apart, at 60°) is not the nearest on the
     // sphere (990 m apart at 80°, 2 851 m in it). Every pair it can have made that much too far is measured.
@@ -448,4 +670,33 @@ describe('distances on the sphere', () => {
 type LatLonT = { lat: number; lon: number };
 function normalizeLonOf(d: number): number {
   return ((((d + 180) % 360) + 360) % 360) - 180;
+}
+
+/**
+ * The distance between two shapes (radii not taken off) as their nearest pair of edges on the
+ * sphere – each pair measured, each the nearest of its ends to the other (`pointSegmentM`), each
+ * edge on its own: its start the short way round from the end it is measured from, its end the
+ * short way round from its start.
+ */
+function exact(a: Shape, b: Shape): number {
+  const pts = (s: Shape) => (s.kind === 'point' ? [s.point] : s.kind === 'line' ? s.line : s.polygon);
+  const segs = (s: Shape): [LatLonT, LatLonT][] => {
+    const v = pts(s);
+    if (v.length === 1) return [[v[0]!, v[0]!]];
+    const out: [LatLonT, LatLonT][] = [];
+    for (let i = 1; i < v.length; i++) out.push([v[i - 1]!, v[i]!]);
+    if (s.kind === 'polygon') out.push([v[v.length - 1]!, v[0]!]);
+    return out;
+  };
+  let best = Infinity;
+  for (const [p1, p2] of segs(a)) {
+    for (const [q1, q2] of segs(b)) {
+      for (const [p, [s1, s2]] of [[p1, [q1, q2]], [p2, [q1, q2]], [q1, [p1, p2]], [q2, [p1, p2]]] as [LatLonT, [LatLonT, LatLonT]][]) {
+        const l1 = p.lon + normalizeLonOf(s1.lon - p.lon);
+        const l2 = l1 + normalizeLonOf(s2.lon - s1.lon);
+        best = Math.min(best, pointSegmentM(p.lat, p.lon, s1.lat, l1, s2.lat, l2));
+      }
+    }
+  }
+  return best;
 }

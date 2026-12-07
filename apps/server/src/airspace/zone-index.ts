@@ -38,11 +38,12 @@ export function grow(b: BBox, m: number): BBox {
 }
 
 /**
- * The box of a shape, its radius included – its points the short way round from the first, as the
- * checks take them: the box of one across the antimeridian is across it (`bboxOf`).
+ * The box of a shape, its radius included – its points each the short way round from the one
+ * before, as the checks take them (a polygon's back to its first too): the box of one across the
+ * antimeridian is across it, that of one going on round a pole holds all of it (`bboxOf`).
  */
 export function shapeBox(shape: Shape): BBox {
-  const b = bboxOf(vertices(shape)) ?? { minLat: 0, maxLat: 0, minLon: 0, maxLon: 0 };
+  const b = bboxOf(vertices(shape), shape.kind === 'polygon') ?? { minLat: 0, maxLat: 0, minLon: 0, maxLon: 0 };
   const r = shape.kind === 'polygon' ? (shape.radiusM ?? 0) : shape.radiusM;
   return grow(b, r);
 }

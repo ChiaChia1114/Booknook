@@ -1,5 +1,5 @@
 import type { AirspaceZoneDto, AuthGeometry, ConflictDto, ZoneGeometry, ZoneType } from '@athena-sky/shared';
-import { LocalProjection, isValidLatLon, type LatLon, type Shape } from '@athena-sky/shared';
+import { MAX_LON_SPAN, isValidLatLon, lonSpan, polygonAreaM2, type LatLon, type Shape } from '@athena-sky/shared';
 import { badRequest } from '../lib/errors';
 import { runAtOnce, type Steps } from '../lib/slice';
 import { PreparedVolume } from './volume';
@@ -28,11 +28,16 @@ export function authShape(g: AuthGeometry): Shape {
 const pts = (v: unknown, min: number, field: string): LatLon[] => {
   if (!Array.isArray(v) || v.length < min) throw badRequest(`${field} needs at least ${min} points`);
   if (v.length > 5000) throw badRequest(`${field} has too many points`);
-  return v.map((p, i) => {
+  const out = v.map((p, i) => {
     const q = p as LatLon;
     if (!isValidLatLon(q)) throw badRequest(`${field}[${i}] is not a valid position`);
     return { lat: q.lat, lon: q.lon };
   });
+  // Its edges go the short way round between their ends: one going on round a pole (or the world)
+  // more than twice is not a place a drone flies (every check compares it at each turn).
+  const span = lonSpan(out);
+  if (span > MAX_LON_SPAN) throw badRequest(`${field} goes round a pole (or the world) more than twice: its points span ${Math.round(span)}° of longitude, each the short way round from the one before (at most ${MAX_LON_SPAN}°)`);
+  return out;
 };
 
 /** Validates untrusted zone geometry. */
@@ -41,16 +46,9 @@ export function parseZoneGeometry(raw: unknown): ZoneGeometry {
   switch (g?.kind) {
     case 'polygon': {
       const polygon = pts(g.polygon, 3, 'polygon');
-      // Corners on one line (or repeated) enclose nothing a drone could be in.
-      const proj = new LocalProjection(polygon[0]!);
-      const xy = polygon.map((p) => proj.toXY(p));
-      let area = 0;
-      for (let i = 0; i < xy.length; i++) {
-        const a = xy[i]!;
-        const b = xy[(i + 1) % xy.length]!;
-        area += a.x * b.y - b.x * a.y;
-      }
-      if (!(Math.abs(area) / 2 >= 1)) throw badRequest('polygon encloses no area (its corners lie on one line)');
+      // Corners on one line (or repeated) enclose nothing a drone could be in. (One going round a
+      // pole holds the cap round it – see `polygonAreaM2`.)
+      if (!(polygonAreaM2(polygon) >= 1)) throw badRequest('polygon encloses no area (its corners lie on one line)');
       return { kind: 'polygon', polygon };
     }
     case 'circle': {

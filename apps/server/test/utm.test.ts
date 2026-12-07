@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { destinationPoint, type Telemetry } from '@athena-sky/shared';
+import { destinationPoint, normalizeLon, type Telemetry } from '@athena-sky/shared';
 import { api, signup, startServer, type Session, type TestServer } from './helpers';
 import { authShape, checkVolume, reservedWindow } from '../src/airspace/geometry';
 
@@ -269,5 +269,126 @@ describe('airspace distances on the sphere', () => {
         expectFound((await call('POST', `/api/v2/organisations/${owner.orgId}/missions/${mission.json().id}/airspace-check`, { bufferM: 10 })).json());
       }
     }
+  });
+});
+
+describe('airspace round a pole', () => {
+  // The round-56 review's corridor: 84.5°S, five legs of about 440 km west round the pole – its last
+  // across the meridian opposite its first point. Each edge goes the short way round between its
+  // ends, whichever end it is drawn from: earlier releases took each point the short way round
+  // from the first, and drew the last leg back east round the world – the other side of the pole.
+  const west = [0, -42, -84, -126, -168, 150].map((lon) => ({ lat: -84.5, lon }));
+
+  it('checks a corridor going on round a pole the same from either end: airspace checks, authorisations, missions and drones in flight', async () => {
+    const pia = await signup(s.app, { name: 'Pia Polar' });
+    const p = api(s.app, pia);
+    const org = `/api/v2/organisations/${pia.orgId}`;
+    const zone = async (body: Record<string, unknown>) => expect((await p('POST', `${org}/airspace/zones`, { floorM: 0, ceilingM: 1000, ...body })).statusCode).toBe(201);
+    // A prohibited area on its last leg (171°E); a restricted one at 105°E – between its ends the other way round, where it does not go.
+    await zone({ name: 'On the last leg', type: 'prohibited', geometry: { kind: 'circle', center: { lat: -84.5, lon: 171 }, radiusM: 500 } });
+    await zone({ name: 'Off the corridor', type: 'restricted', geometry: { kind: 'circle', center: { lat: -84.5, lon: 105 }, radiusM: 500 } });
+    const now = Date.now();
+    const window = { maxAltM: 100, startAt: new Date(now + 3_600_000).toISOString(), endAt: new Date(now + 7_200_000).toISOString() };
+    for (const line of [west, [...west].reverse()]) {
+      const c = (await p('POST', `${org}/airspace/check`, { geometry: { kind: 'corridor', line, widthM: 2000 }, ...window })).json();
+      expect(c.verdict).toBe('blocked');
+      expect(c.conflicts.map((x: { kind: string; name: string }) => `${x.kind}:${x.name}`)).toEqual(['zone:On the last leg']);
+      const a = (await p('POST', `${org}/airspace/authorizations`, { geometry: { kind: 'corridor', line, widthM: 2000 }, ...window })).json();
+      expect(a.status).toBe('rejected');
+      expect(a.conflicts.map((x: { name: string }) => x.name)).toEqual(['On the last leg']);
+      // A mission flying it.
+      const plan = { home: { ...line[0]!, alt: 0 }, items: [{ type: 'takeoff', alt: 40 }, ...line.slice(1).map((q) => ({ type: 'waypoint', ...q, alt: 50 })), { type: 'land' }], rallyPoints: [], geofence: null, defaultSpeed: 10, defaultAlt: 50 };
+      const mission = await p('POST', `${org}/missions`, { name: 'Round the pole', plan });
+      expect(mission.statusCode).toBe(201);
+      const m = (await p('POST', `${org}/missions/${mission.json().id}/airspace-check`, {})).json();
+      expect(m.verdict).toBe('blocked');
+      expect(m.conflicts.map((x: { kind: string; name: string }) => `${x.kind}:${x.name}`)).toEqual(['zone:On the last leg']);
+    }
+    // Another operator's drone in the corridor reserved half a degree north, drawn either way.
+    const rex = await signup(s.app, { name: 'Rex Rival' });
+    const rexDrone = (await api(s.app, rex)('POST', `/api/v2/organisations/${rex.orgId}/drones`, { name: 'Skua', model: 'X4' })).json().id;
+    const at = async (lat: number, lon: number) => (await s.ctx.utm.detectWhenReady(rex.orgId, rexDrone, 'Skua', tel({ lat, lon }), Date.now())).map((d) => `${d.code}:${d.level}`);
+    for (const line of [west, [...west].reverse()]) {
+      const reserved = (await p('POST', `${org}/airspace/authorizations`, {
+        geometry: { kind: 'corridor', line: line.map((q) => ({ lat: -84, lon: q.lon })), widthM: 2000 },
+        maxAltM: 80,
+        startAt: new Date(Date.now() - 60_000).toISOString(),
+        endAt: new Date(Date.now() + 3_600_000).toISOString(),
+        isPublic: true,
+      })).json();
+      expect(reserved.status).toBe('approved');
+      s.ctx.utm.invalidate(pia.orgId);
+      expect(await at(-84, 171)).toEqual(['reservation_infringement:critical']);
+      expect(await at(-84, -100)).toEqual(['reservation_infringement:critical']);
+      expect(await at(-84, 105)).toEqual([]);
+      expect((await p('POST', `${org}/airspace/authorizations/${reserved.id}/cancel`, {})).statusCode).toBe(200);
+      s.ctx.utm.invalidate(pia.orgId);
+      expect(await at(-84, 171)).toEqual([]);
+    }
+  });
+
+  it('takes a zone or a geofence going round a pole as the cap it holds: checks, missions, drones in flight', async () => {
+    const ivo = await signup(s.app, { name: 'Ivo Ice' });
+    const p = api(s.app, ivo);
+    const org = `/api/v2/organisations/${ivo.orgId}`;
+    const drone = (await p('POST', `${org}/drones`, { name: 'Petrel', model: 'X4' })).json().id as string;
+    const now = Date.now();
+    const window = { maxAltM: 40, startAt: new Date(now).toISOString(), endAt: new Date(now + 1_800_000).toISOString() };
+    const check = async (geometry: unknown) => (await p('POST', `${org}/airspace/check`, { geometry, ...window })).json();
+    const at = async (lat: number, lon: number) => (await s.ctx.utm.detectWhenReady(ivo.orgId, drone, 'Petrel', tel({ lat, lon }), Date.now())).map((d) => `${d.code}:${d.level}`);
+    // A prohibited area round the South Pole, its corners at 84°S each 90° east of the one before –
+    // on one parallel: the cap south of it (earlier releases took that for no area at all) – drawn
+    // either way.
+    const cap = [0, 90, 180, -90].map((lon) => ({ lat: -84, lon }));
+    for (const polygon of [cap, [...cap].reverse()]) {
+      const made = await p('POST', `${org}/airspace/zones`, { name: 'South Pole', type: 'prohibited', geometry: { kind: 'polygon', polygon }, floorM: 0, ceilingM: 1000 });
+      expect(made.statusCode).toBe(201);
+      for (const [lat, lon] of [[-88, 30], [-89.9, -170], [-84.1, 135], [-86, 0]]) {
+        expect((await check({ kind: 'cylinder', center: { lat, lon }, radiusM: 50 })).conflicts.map((c: { kind: string; name: string }) => `${c.kind}:${c.name}`), `${lat} ${lon}`).toEqual(['zone:South Pole']);
+      }
+      for (const [lat, lon] of [[-83.9, 135], [-80, 0], [60, 30]]) expect(await check({ kind: 'cylinder', center: { lat, lon }, radiusM: 50 }), `${lat} ${lon}`).toEqual({ verdict: 'clear', conflicts: [] });
+      // A corridor along 83°S stays out of it; one south from there goes in.
+      expect(await check({ kind: 'corridor', line: [{ lat: -83, lon: -30 }, { lat: -83, lon: 30 }], widthM: 100 })).toEqual({ verdict: 'clear', conflicts: [] });
+      expect((await check({ kind: 'corridor', line: [{ lat: -83, lon: 45 }, { lat: -85, lon: 45 }], widthM: 100 })).verdict).toBe('blocked');
+      // A drone flying in it – near the pole, or across the meridian of a corner – and one outside.
+      expect(await at(-88, 100)).toEqual(['zone_infringement:critical']);
+      expect(await at(-85, 0)).toEqual(['zone_infringement:critical']);
+      expect(await at(-83, 100)).toEqual([]);
+      expect((await p('DELETE', `${org}/airspace/zones/${made.json().id}`)).statusCode).toBeLessThan(300);
+    }
+    // A mission round the pole inside a geofence round it (85°S): every leg in it – across the
+    // meridian of its first corner too; a waypoint at 84°S is outside it.
+    const fence = { polygon: [0, 120, -120].map((lon) => ({ lat: -85, lon })), maxAlt: null, action: 'rtl' };
+    const flying = (points: { lat: number; lon: number }[]) => ({ home: { lat: -87, lon: -10, alt: 0 }, items: [{ type: 'takeoff', alt: 40 }, ...points.map((q) => ({ type: 'waypoint', ...q, alt: 50 })), { type: 'land' }], rallyPoints: [], geofence: fence, defaultSpeed: 10, defaultAlt: 50 });
+    const issues = async (points: { lat: number; lon: number }[]) => {
+      const m = await p('POST', `${org}/missions`, { name: 'Polar loop', plan: flying(points) });
+      expect(m.statusCode).toBe(201);
+      return ((await p('GET', `${org}/missions/${m.json().id}/validate`)).json().issues as { level: string; message: string }[]).filter((i) => /geofence/.test(i.message)).map((i) => i.message);
+    };
+    expect(await issues([{ lat: -87, lon: 10 }, { lat: -88, lon: 130 }, { lat: -86, lon: -100 }, { lat: -87, lon: -10 }])).toEqual([]);
+    expect(await issues([{ lat: -87, lon: 10 }, { lat: -84, lon: 60 }, { lat: -87, lon: 120 }])).toEqual(expect.arrayContaining([expect.stringMatching(/outside the geofence/)]));
+  });
+
+  it('refuses a shape going round a pole (or the world) more than twice – every check compares it at each turn', async () => {
+    const pia = await signup(s.app, { name: 'Sol Spiral' });
+    const p = api(s.app, pia);
+    const org = `/api/v2/organisations/${pia.orgId}`;
+    // 42° a leg west at 84.5°S: 18 points span 714°, 19 span 756°.
+    const spiral = Array.from({ length: 19 }, (_, i) => ({ lat: -84.5, lon: normalizeLon(-42 * i) }));
+    const window = { maxAltM: 100, startAt: new Date(Date.now() + 3_600_000).toISOString(), endAt: new Date(Date.now() + 7_200_000).toISOString() };
+    const refused = [
+      await p('POST', `${org}/airspace/check`, { geometry: { kind: 'corridor', line: spiral, widthM: 100 }, ...window }),
+      await p('POST', `${org}/airspace/authorizations`, { geometry: { kind: 'corridor', line: spiral, widthM: 100 }, ...window }),
+      await p('POST', `${org}/airspace/zones`, { name: 'Spiral', type: 'restricted', geometry: { kind: 'line', line: spiral, bufferM: 10 }, floorM: 0, ceilingM: 100 }),
+      await p('POST', `${org}/airspace/zones`, { name: 'Coil', type: 'restricted', geometry: { kind: 'polygon', polygon: [...spiral, ...[...spiral].reverse().map((q) => ({ lat: -85, lon: q.lon }))] }, floorM: 0, ceilingM: 100 }),
+    ];
+    for (const r of refused) {
+      expect(r.statusCode).toBe(400);
+      expect(r.json().message).toMatch(/goes round a pole \(or the world\) more than twice: its points span 756° of longitude/);
+    }
+    // Twice round at most: checked.
+    const twice = await p('POST', `${org}/airspace/check`, { geometry: { kind: 'corridor', line: spiral.slice(0, 18), widthM: 100 }, ...window });
+    expect(twice.statusCode).toBe(200);
+    expect(twice.json().verdict).toBe('clear');
   });
 });

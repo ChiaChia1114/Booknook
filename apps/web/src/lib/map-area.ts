@@ -3,7 +3,7 @@
  * reservations than one answer shows (see SafetyMap.tsx) – and how the maps draw and fit places
  * near the antimeridian (see MapView.tsx).
  */
-import { unwrapLon } from '@athena-sky/shared';
+import { poleOf, unwrapLon } from '@athena-sky/shared';
 
 /** Edges of a map's view or of an area, in degrees: west and east may lie beyond ±180 (a map panned around the world). */
 export interface MapBounds {
@@ -53,21 +53,34 @@ export function bboxParam(a: MapBounds): string {
 const NEAR_ANTIMERIDIAN = 150;
 
 /**
- * A line's or polygon's points the short way round from its first, as the checks take a shape – one
- * across the antimeridian is drawn across it, not round the world – and, for one near ±180°, the
- * same a turn the other way too: it shows whichever side of the antimeridian the map shows.
+ * A line's or polygon's (`closed`) points each the short way round from the one before, as the
+ * checks take a shape's edges – one across the antimeridian is drawn across it, not round the
+ * world; a polygon going round a pole closed round that pole, the cap it holds (`turnsRoundPole`)
+ * – and, for one near ±180°, the same a turn the other way too: it shows whichever side of the
+ * antimeridian the map shows.
  */
-export function worldCopies(points: [number, number][]): [number, number][][] {
+export function worldCopies(points: [number, number][], closed = false): [number, number][][] {
   if (points.length === 0) return [];
-  const ref = points[0]![1];
+  let prev = points[0]![1];
   let min = Infinity;
   let max = -Infinity;
   const flat = points.map(([lat, lon]): [number, number] => {
-    const u = unwrapLon(lon, ref);
+    const u = unwrapLon(lon, prev);
+    prev = u;
     if (u < min) min = u;
     if (u > max) max = u;
     return [lat, u];
   });
+  if (closed && points.length > 2) {
+    const [lat0, lon0] = flat[0]!;
+    const back = unwrapLon(lon0, prev);
+    if (Math.round((back - lon0) / 360) !== 0) {
+      const pole = poleOf(points.map(([lat, lon]) => ({ lat, lon })));
+      flat.push([lat0, back], [pole, back], [pole, lon0]);
+      if (back < min) min = back;
+      if (back > max) max = back;
+    }
+  }
   const out = [flat];
   if (max > NEAR_ANTIMERIDIAN) out.push(flat.map(([lat, lon]): [number, number] => [lat, lon - 360]));
   if (min < -NEAR_ANTIMERIDIAN) out.push(flat.map(([lat, lon]): [number, number] => [lat, lon + 360]));

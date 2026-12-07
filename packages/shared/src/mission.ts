@@ -11,6 +11,7 @@ import {
   isValidLatLon,
   pointInPolygon,
   segmentCrossesPolygon,
+  turnsRoundPole,
   type LatLon,
   type LatLonAlt,
 } from './geo';
@@ -441,6 +442,8 @@ export interface SurveyOptions {
 export function generateSurvey(polygon: LatLon[], opts: SurveyOptions): MissionItem[] {
   if (polygon.length < 3) throw new Error('survey polygon needs at least 3 vertices');
   if (!(opts.spacingM > 0)) throw new Error('spacing must be positive');
+  // Lines across an area in a plane round its middle: not one round a pole (the cap it holds).
+  if (turnsRoundPole(polygon) !== 0) throw new Error('survey area goes round a pole: draw areas that do not');
   const ref = centroidOf(polygon)!;
   const proj = new LocalProjection(ref);
   const a = ((opts.angleDeg - 90) * Math.PI) / 180;
@@ -448,10 +451,7 @@ export function generateSurvey(polygon: LatLon[], opts: SurveyOptions): MissionI
   const sin = Math.sin(a);
   const rot = (x: number, y: number) => ({ x: x * cos - y * sin, y: x * sin + y * cos });
   const unrot = (x: number, y: number) => ({ x: x * cos + y * sin, y: -x * sin + y * cos });
-  const ring = polygon.map((p) => {
-    const q = proj.toXY(p);
-    return rot(q.x, q.y);
-  });
+  const ring = proj.toXYs(polygon).map((q) => rot(q.x, q.y));
   let minY = Infinity;
   let maxY = -Infinity;
   for (const p of ring) {
