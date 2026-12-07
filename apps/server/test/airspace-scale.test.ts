@@ -158,7 +158,7 @@ describe("an organisation's most zones", () => {
     expect(corridor.json().conflicts).toHaveLength(2000);
     expect(auth.statusCode).toBe(201);
     expect(auth.json().status).toBe('pending');
-    // Measured about 0.3–0.8 s each, the longest stretch about 6–11 ms (before: a minute or two in one go).
+    // Measured about 0.2–0.8 s each, the longest stretch about 5–10 ms (before: a minute or two in one go).
     expect(ms).toBeLessThan(15_000);
     expect(checked.longestMs).toBeLessThan(60);
     // In steps of little work each (about a thousand pairs of segments, or points): many steps, none long.

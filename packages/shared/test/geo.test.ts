@@ -267,7 +267,7 @@ describe('distances on the sphere', () => {
     return Math.min(f(best / 4000), f((lo + hi) / 2));
   };
 
-  it('from a point to a segment: the nearest its points come – within a millimetre up to 500 km, at latitudes up to 85°', () => {
+  it('from a point to a segment: the nearest its points come – within a tenth of a millimetre up to 500 km away, at latitudes up to 85°', () => {
     let n = 0;
     for (let k = 0; k < 600; k++) {
       const a = { lat: (rnd() * 2 - 1) * 85, lon: rnd() * 360 - 180 };
@@ -280,10 +280,51 @@ describe('distances on the sphere', () => {
       const bLon = a.lon + normalizeLonOf(b.lon - a.lon);
       const pLon = a.lon + normalizeLonOf(p.lon - a.lon);
       const truth = nearestOnSegment({ lat: p.lat, lon: pLon }, a, { lat: b.lat, lon: bLon });
-      expect(Math.abs(pointSegmentM(p.lat, pLon, a.lat, a.lon, b.lat, bLon) - truth), JSON.stringify({ a, b, p })).toBeLessThan(0.001);
+      expect(Math.abs(pointSegmentM(p.lat, pLon, a.lat, a.lon, b.lat, bLon) - truth), JSON.stringify({ a, b, p })).toBeLessThan(0.0001);
       n++;
     }
     expect(n).toBeGreaterThan(400);
+  });
+
+  it('from a point to a segment: long segments, far north and south too – within a tenth of a millimetre for segments and distances up to 500 km', () => {
+    // Its own numbers: the tests after this one keep theirs.
+    let s = 4242;
+    const r = () => ((s = (s * 16807) % 2147483647) - 1) / 2147483646;
+    // A 490.6 km segment near 85°S 444.8 km away (round-55 review): two steps of Newton's method
+    // from the projection's guess left it 3.86 mm too far.
+    const p0 = { lat: -84.78542826304718, lon: -153.57756006728928 };
+    const a0 = { lat: -81.82454263495704, lon: -178.94291326305168 };
+    const b0 = { lat: -80.19733565412213, lon: -152.35354717946942 };
+    expect(nearestOnSegment(p0, a0, b0)).toBeCloseTo(444_788.0687, 3);
+    expect(Math.abs(pointSegmentM(p0.lat, p0.lon, a0.lat, a0.lon, b0.lat, b0.lon) - nearestOnSegment(p0, a0, b0))).toBeLessThan(0.0001);
+    // Far away – 17 457 km, a 2 623 km segment in the south from 78.6°N: Newton's steps alone go
+    // the wrong way (484 km too far); kept between the places found before and after the nearest
+    // point, they find it.
+    const p1 = { lat: 78.55537911120933, lon: -57.03089080263078 };
+    const a1 = { lat: -80.91372966766357, lon: -80.6284810602665 };
+    const b1 = { lat: -73.06892134554651, lon: 47.24800277279542 };
+    expect(nearestOnSegment(p1, a1, b1)).toBeCloseTo(17_457_260.7248, 3);
+    expect(Math.abs(pointSegmentM(p1.lat, p1.lon, a1.lat, a1.lon, b1.lat, b1.lon) - nearestOnSegment(p1, a1, b1))).toBeLessThan(0.0001);
+    let n = 0;
+    let high = 0;
+    for (let k = 0; k < 700; k++) {
+      // Every other one from 75° to 85° and 100 to 500 km long – where the projection's guess is farthest off.
+      const far = k % 2 === 0;
+      const a = { lat: (r() < 0.5 ? -1 : 1) * (far ? 75 + r() * 10 : r() * 85), lon: r() * 360 - 180 };
+      const b = destinationPoint(a, r() * 360, far ? 100_000 + r() * 400_000 : 50 + r() * 500_000);
+      const t = r();
+      const on = { lat: a.lat + t * (b.lat - a.lat), lon: a.lon + t * normalizeLonOf(b.lon - a.lon) };
+      const p = destinationPoint(on, r() * 360, [0, 1, 1000, 100_000, 300_000, 500_000][Math.floor(k / 2) % 6]!);
+      if (Math.max(Math.abs(a.lat), Math.abs(b.lat), Math.abs(p.lat)) > 85) continue;
+      const bLon = a.lon + normalizeLonOf(b.lon - a.lon);
+      const pLon = a.lon + normalizeLonOf(p.lon - a.lon);
+      const truth = nearestOnSegment({ lat: p.lat, lon: pLon }, a, { lat: b.lat, lon: bLon });
+      expect(Math.abs(pointSegmentM(p.lat, pLon, a.lat, a.lon, b.lat, bLon) - truth), JSON.stringify({ a, b, p })).toBeLessThan(0.0001);
+      n++;
+      if (far) high++;
+    }
+    expect(n).toBeGreaterThan(500);
+    expect(high).toBeGreaterThan(250);
   });
 
   it('between shapes: the same whichever way round each is drawn, and as the nearest of their points come – far north and south too', () => {

@@ -86,16 +86,50 @@ class Thinner {
 }
 
 /**
- * At most `room` events (the earliest – `MAX_LOG_EVENTS` unless one is to be added after), the last
- * of them saying how many more the log had (`more`: those already left out while reading).
+ * At most `room` events (the earliest), the last of them saying how many more the log had – also
+ * when only those already left out while reading (`more`) were.
  */
-function capEvents(events: FlightEventDto[], more: number, at: number, room = MAX_LOG_EVENTS): FlightEventDto[] {
+function capEvents(events: FlightEventDto[], more: number, at: number, room: number): FlightEventDto[] {
   events.sort((a, b) => a.t - b.t);
-  if (events.length + more <= room) return events;
-  const kept = events.slice(0, room - 1);
+  if (more === 0 && events.length <= room) return events;
+  const kept = events.slice(0, Math.min(events.length, room - 1));
   const left = events.length + more - kept.length;
   kept.push({ t: kept[kept.length - 1]?.t ?? at, level: 'info', code: 'log_truncated', message: `${left.toLocaleString('en')} more log messages were not imported` });
   return kept;
+}
+
+/**
+ * A log as its reader gives it: its messages not capped yet – that is done once their times are
+ * settled (`settleEvents`), so that those at times that cannot be stored take no room.
+ */
+interface ReadLog extends NormalizedLog {
+  /** Messages the reader did not keep, past its own bound while reading: said in the last one kept. */
+  eventsNotRead: number;
+  /** Messages the reader left out for their times, beyond the years 0000–9999 (UTC). */
+  eventsBeyond: number;
+  /** The reader's notes about its messages (how many could not be read): kept whatever the cap. */
+  eventNotes: FlightEventDto[];
+}
+
+/**
+ * The messages a log keeps: those at instants of the years 0000–9999 (UTC) – the others left out,
+ * and said to be – at most `MAX_LOG_EVENTS` in all, the notes included: the earliest, the last of
+ * them saying how many more there were.
+ */
+function settleEvents(log: ReadLog): NormalizedLog {
+  const { eventsNotRead, eventsBeyond, eventNotes, ...rest } = log;
+  const events = log.events.filter((e) => e.t >= FIRST_INSTANT_MS && e.t <= LAST_INSTANT_MS);
+  const notes = eventNotes.slice();
+  const beyond = eventsBeyond + log.events.length - events.length;
+  if (beyond > 0) {
+    notes.push({ t: log.startedAt, level: 'warning', code: 'log_event_times', message: `${beyond.toLocaleString('en')} log ${beyond === 1 ? 'message' : 'messages'} at times beyond the years 0000–9999 (UTC) not imported` });
+  }
+  const kept = capEvents(events, eventsNotRead, log.startedAt, MAX_LOG_EVENTS - notes.length);
+  if (notes.length > 0) {
+    kept.push(...notes);
+    kept.sort((x, y) => x.t - y.t);
+  }
+  return { ...rest, events: kept };
 }
 
 /** The topics a ULog's position is read from (every sample of them is kept). */
@@ -167,10 +201,10 @@ function levelOf(syslog: number): FlightEventDto['level'] {
 }
 
 export function normalizeULog(file: ULogFile, fallbackStart: number): NormalizedLog {
-  return runAtOnce(normalizeULogSteps(file, fallbackStart));
+  return settleEvents(runAtOnce(normalizeULogSteps(file, fallbackStart)));
 }
 
-function* normalizeULogSteps(file: ULogFile, fallbackStart: number): Steps<NormalizedLog> {
+function* normalizeULogSteps(file: ULogFile, fallbackStart: number): Steps<ReadLog> {
   const gpos = topic(file, 'vehicle_global_position');
   const gps = topic(file, 'sensor_gps') ?? topic(file, 'vehicle_gps_position');
   const position = gpos && gpos.samples > 0 ? gpos : gps;
@@ -301,7 +335,10 @@ function* normalizeULogSteps(file: ULogFile, fallbackStart: number): Steps<Norma
     startedAt: samples[0]!.t,
     endedAt: samples[samples.length - 1]!.t,
     samples,
-    events: capEvents(events, file.droppedMessages, samples[0]!.t),
+    events,
+    eventsNotRead: file.droppedMessages,
+    eventsBeyond: 0,
+    eventNotes: [],
     vehicle: {
       model: typeof hw === 'string' ? hw : typeof sysName === 'string' ? sysName : undefined,
       firmware: typeof ver === 'string' ? ver.slice(0, 40) : typeof ver === 'number' ? String(ver) : undefined,
@@ -505,10 +542,10 @@ class LineReader {
 }
 
 export function normalizeCsv(text: string | Buffer, fallbackStart: number): NormalizedLog {
-  return runAtOnce(normalizeCsvSteps(typeof text === 'string' ? Buffer.from(text) : text, fallbackStart));
+  return settleEvents(runAtOnce(normalizeCsvSteps(typeof text === 'string' ? Buffer.from(text) : text, fallbackStart)));
 }
 
-function* normalizeCsvSteps(buf: Buffer, fallbackStart: number): Steps<NormalizedLog> {
+function* normalizeCsvSteps(buf: Buffer, fallbackStart: number): Steps<ReadLog> {
   // Rows are numbered among the lines that count (not blank, not comments); the header is row 1.
   const head = new LineReader(buf);
   const headerLine = head.nextRow();
@@ -618,7 +655,7 @@ function* normalizeCsvSteps(buf: Buffer, fallbackStart: number): Steps<Normalize
   }
   if (valid === 0) throw new LogFormatError('CSV contains no valid rows');
   const kept = yield* thin.finish();
-  return { kind: 'csv', startedAt: kept[0]!.t, endedAt: kept[kept.length - 1]!.t, absoluteTime: relativeRows === 0, samples: kept, events, vehicle: {} };
+  return { kind: 'csv', startedAt: kept[0]!.t, endedAt: kept[kept.length - 1]!.t, absoluteTime: relativeRows === 0, samples: kept, events, eventsNotRead: 0, eventsBeyond: 0, eventNotes: [], vehicle: {} };
 }
 
 // ---------------------------------------------------------------------------
@@ -772,10 +809,10 @@ function exportedSample(x: any): FlightSampleDto | null {
 }
 
 export function normalizeJson(text: string | Buffer): NormalizedLog {
-  return runAtOnce(normalizeJsonSteps(typeof text === 'string' ? Buffer.from(text) : text));
+  return settleEvents(runAtOnce(normalizeJsonSteps(typeof text === 'string' ? Buffer.from(text) : text)));
 }
 
-function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
+function* normalizeJsonSteps(buf: Buffer): Steps<ReadLog> {
   const thin = new Thinner(JSON_MIN_SPACING_MS);
   let valid = 0;
   const events: FlightEventDto[] = [];
@@ -784,6 +821,9 @@ function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
   let eventNo = 0;
   let unread = 0;
   let firstUnread = 0;
+  // Events at times beyond the years 0000–9999 (an export's are its own, as stored): left out as
+  // read – they take no room among those kept.
+  let beyond = 0;
   let doc: Record<string, unknown>;
   try {
     doc = yield* readJsonObjectSteps(buf, (key, v) => {
@@ -800,7 +840,8 @@ function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
           if (unread++ === 0) firstUnread = eventNo;
           return;
         }
-        if (events.length >= MAX_LOG_EVENTS) moreEvents++;
+        if (!(e.t >= FIRST_INSTANT_MS && e.t <= LAST_INSTANT_MS)) beyond++;
+        else if (events.length >= MAX_LOG_EVENTS) moreEvents++;
         else events.push({ t: e.t, level: LEVELS.has(e.level) ? e.level : 'info', code: typeof e.code === 'string' ? e.code.slice(0, 64) : null, message: e.message.slice(0, 500) });
       }
     });
@@ -821,16 +862,14 @@ function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
   if (doc.format !== 'athena-sky-flight' || !Array.isArray(doc.samples)) throw new LogFormatError('Not an Athena-sky flight export');
   if (valid === 0) throw new LogFormatError('Export contains no samples');
   const samples = yield* thin.finish();
-  // Room left for the one saying which could not be read: ten thousand in all.
-  const kept = capEvents(events, moreEvents, samples[0]!.t, unread > 0 ? MAX_LOG_EVENTS - 1 : MAX_LOG_EVENTS);
+  const eventNotes: FlightEventDto[] = [];
   if (unread > 0) {
-    kept.push({
+    eventNotes.push({
       t: samples[0]!.t,
       level: 'warning',
       code: 'log_events_unread',
       message: `${unread.toLocaleString('en')} log ${unread === 1 ? 'message' : 'messages'} of the export not imported – each needs a time (t, a number) and a message (text): ${unread === 1 ? 'event' : 'the first, event'} ${firstUnread.toLocaleString('en')}`,
     });
-    kept.sort((a, b) => a.t - b.t);
   }
   return {
     kind: 'json',
@@ -838,7 +877,10 @@ function* normalizeJsonSteps(buf: Buffer): Steps<NormalizedLog> {
     endedAt: samples[samples.length - 1]!.t,
     absoluteTime: true,
     samples,
-    events: kept,
+    events,
+    eventsNotRead: moreEvents,
+    eventsBeyond: beyond,
+    eventNotes,
     vehicle: {},
   };
 }
@@ -864,6 +906,7 @@ export function* normalizeLogSteps(buf: Buffer, filename: string, receivedAt = D
       log.samples[i]!.t += ms;
     }
     for (const e of log.events) e.t += ms;
+    for (const e of log.eventNotes) e.t += ms;
   }
   // Every time of the log is an instant of the years 0000–9999 in UTC: as `toISOString()` writes
   // those, they can be written and ordered as text (a log whose clock was never set, or whose times
@@ -875,18 +918,12 @@ export function* normalizeLogSteps(buf: Buffer, filename: string, receivedAt = D
       throw new LogFormatError('Its times are beyond the years 0000–9999 (UTC): a clock that was never set, or times in another unit than the log says');
     }
   }
-  // A message of the log at such a time (a broken entry) is left out – and said to be.
-  const events = log.events.filter((e) => e.t >= FIRST_INSTANT_MS && e.t <= LAST_INSTANT_MS);
-  if (events.length < log.events.length) {
-    const left = log.events.length - events.length;
-    events.push({ t: log.startedAt, level: 'warning', code: 'log_event_times', message: `${left.toLocaleString('en')} log ${left === 1 ? 'message' : 'messages'} at times beyond the years 0000–9999 (UTC) not imported` });
-    events.sort((x, y) => x.t - y.t);
-    log.events = events;
-  }
-  return log;
+  // A message of the log at such a time (a broken entry) is left out – and said to be – before the
+  // messages are capped: it takes no room.
+  return settleEvents(log);
 }
 
-function* detectLogSteps(buf: Buffer, filename: string, start: number): Steps<NormalizedLog> {
+function* detectLogSteps(buf: Buffer, filename: string, start: number): Steps<ReadLog> {
   if (isULog(buf)) {
     const file = yield* parseULogSteps(buf, {
       include: (n) => n in ULOG_FIELDS,

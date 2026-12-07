@@ -74,15 +74,20 @@ function greatCircleM(aLat: number, aLon: number, bLat: number, bLon: number): n
   return 2 * EARTH_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(s)));
 }
 
+/** Where the search for a segment's nearest point stops: a step of less than this along it, in metres² (a tenth of a millimetre). */
+const NEAREST_STEP_M2 = 1e-8;
+
 /**
  * The distance in metres on the sphere from a point to a segment straight in latitude and
  * longitude – as the edges of shapes are drawn and checked – their longitudes as given: the
  * segment from `aLon` to `bLon`, the point's within 180° of them (unwrapped, as a projection gives
  * them). The segment's nearest point is found in a projection around the point – its scale there –
- * and then on the sphere: at most two steps of Newton's method on the cosine of the angle from the
- * point, each kept only if it comes nearer. The distance is the great circle's to it – within a
- * millimetre at any distance up to 500 km at latitudes up to 85° (see the tests); not within 1° of
- * a pole, nor across one.
+ * and then on the sphere: Newton's method on the slope of the cosine of the angle from the point
+ * (largest at the nearest point), each step kept between the places already found before and after
+ * the nearest point – half way between them where a step would leave them – until a step moves
+ * less than a tenth of a millimetre along the segment. The distance is the great circle's to it:
+ * within a tenth of a millimetre for segments and distances up to 500 km at latitudes up to 85°
+ * (see the tests); not within 1° of a pole, nor across one.
  */
 export function pointSegmentM(pLat: number, pLon: number, aLat: number, aLon: number, bLat: number, bLon: number): number {
   const dLat = bLat - aLat;
@@ -93,32 +98,49 @@ export function pointSegmentM(pLat: number, pLon: number, aLat: number, aLon: nu
   if (len2 === 0) return greatCircleM(pLat, pLon, aLat, aLon);
   // In the projection around the point.
   let t = clamp(-((aLon - pLon) * cp * ex + (aLat - pLat) * dLat) / len2, 0, 1);
-  // On the sphere: where the cosine of the angle from the point (g) is largest.
+  // On the sphere: where the cosine of the angle from the point (g) is largest – its slope (g1) is
+  // positive before that place and negative after it.
   const sp = Math.sin(pLat * D2R);
   const A = dLat * D2R;
   const B = dLon * D2R;
-  let tBefore = t;
-  let gBefore = -Infinity;
-  for (let step = 0; ; step++) {
+  // (Metres along the segment per unit of t)², at most: a step moves no farther than this says.
+  const m2 = (A * A + B * B) * EARTH_RADIUS_M * EARTH_RADIUS_M;
+  // Places found before (lo) and after (hi) the nearest point – the ends until one is.
+  let lo = 0;
+  let hi = 1;
+  let loFound = false;
+  let hiFound = false;
+  for (let step = 0; step < 64; step++) {
     const u = (aLat + t * dLat) * D2R;
     const v = (aLon + t * dLon - pLon) * D2R;
     const su = Math.sin(u);
     const cu = Math.cos(u);
     const sv = Math.sin(v);
     const cv = Math.cos(v);
+    const g1 = A * sp * cu - A * cp * su * cv - B * cp * cu * sv;
+    if (g1 > 0) {
+      if (t === 1) break; // nearer still beyond the end: the end
+      lo = t;
+      loFound = true;
+    } else if (g1 < 0) {
+      if (t === 0) break; // nearer still before the start: the start
+      hi = t;
+      hiFound = true;
+    } else break;
     const g = sp * su + cp * cu * cv;
-    if (g < gBefore) {
-      t = tBefore;
+    const g2 = -A * A * g + 2 * A * B * cp * su * sv - B * B * cp * cu * cv;
+    let next = t - g1 / g2;
+    if (g2 < 0 && (next - t) * (next - t) * m2 < NEAREST_STEP_M2) {
+      t = clamp(next, lo, hi);
       break;
     }
-    if (step === 2) break;
-    const g1 = A * sp * cu - A * cp * su * cv - B * cp * cu * sv;
-    const g2 = -A * A * g + 2 * A * B * cp * su * sv - B * B * cp * cu * cv;
-    if (!(g2 < 0)) break;
-    const next = clamp(t - g1 / g2, 0, 1);
-    if (next === t) break;
-    tBefore = t;
-    gBefore = g;
+    if (!(g2 < 0) || (loFound && next <= lo) || (hiFound && next >= hi)) {
+      if ((hi - lo) * (hi - lo) * m2 < NEAREST_STEP_M2) {
+        t = (lo + hi) / 2;
+        break;
+      }
+      next = (lo + hi) / 2;
+    } else next = clamp(next, lo, hi);
     t = next;
   }
   return greatCircleM(pLat, pLon, aLat + t * dLat, aLon + t * dLon);
