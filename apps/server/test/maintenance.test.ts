@@ -3,6 +3,7 @@
  * activity heatmap, metric trends with anomalies, per-user preferences and the route
  * conformance of mission flights.
  */
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEFAULT_MAINTENANCE_PLAN, destinationPoint, newItemId, type MissionPlan } from '@athena-sky/shared';
 import { simulateMission } from '@athena-sky/simulator';
@@ -129,6 +130,37 @@ describe('maintenance schedules', () => {
     s.ctx.maintenance.check();
     const again = (await api(s.app, owner)('GET', `${org()}/notifications?limit=100`)).json();
     expect(again.items.filter((n: any) => n.code === 'maintenance_overdue')).toHaveLength(1);
+  });
+
+  it('notifies a task once when two checks run at the same time (the hourly one and one after a flight)', async () => {
+    // An organisation of its own: the others' figures stay as they are.
+    const other = await signup(s.app, { name: 'Tess Twice' });
+    const call = api(s.app, other);
+    const base = `/api/v2/organisations/${other.orgId}`;
+    const drone = (await call('POST', `${base}/drones`, { name: 'Twice checked', model: 'X4' })).json().id as string;
+    for (const name of ['Arm bolts', 'Gimbal damper']) expect((await call('POST', `${base}/drones/${drone}/maintenance/tasks`, { name, intervalDays: 1 })).statusCode).toBe(201);
+    // Done a month ago, so overdue – and a flight, so reading the drone's usage is a step of each check.
+    const monthAgo = new Date(Date.now() - 30 * DAY).toISOString();
+    s.ctx.db.run('UPDATE maintenance_tasks SET last_done_at = ?, base_at = ? WHERE drone_id = ?', monthAgo, monthAgo, drone);
+    s.ctx.db.run(
+      "INSERT INTO flights (id, org_id, drone_id, source, status, started_at, ended_at, duration_s, notes, created_at) VALUES (?, ?, ?, 'upload', 'completed', ?, ?, 60, '', ?)",
+      randomUUID(),
+      other.orgId,
+      drone,
+      monthAgo,
+      monthAgo,
+      monthAgo,
+    );
+    // A step of one, a step of the other, …: each has read the tasks before the other told them.
+    const one = s.ctx.maintenance.checkSteps(drone);
+    const all = s.ctx.maintenance.checkSteps();
+    for (let a = one.next(), b = all.next(); !a.done || !b.done; ) {
+      if (!a.done) a = one.next();
+      if (!b.done) b = all.next();
+    }
+    const notes = (await call('GET', `${base}/notifications?limit=100`)).json().items;
+    expect(notes.map((n: any) => n.code)).toEqual(['maintenance_overdue', 'maintenance_overdue']);
+    expect(notes.map((n: any) => n.message).sort()).toEqual(['Arm bolts on Twice checked is overdue.', 'Gimbal damper on Twice checked is overdue.']);
   });
 
   it('lets drone managers and the assignee complete a task, which restarts its interval', async () => {

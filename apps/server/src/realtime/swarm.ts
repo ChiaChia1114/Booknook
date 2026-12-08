@@ -18,8 +18,19 @@
  * tells what it took of the commands sent as its link was lost, and what it missed is sent (see
  * `relinked`). Every change is pushed to live viewers.
  */
-import type { AirspaceCheckDto, MissionPlan, Role, SwarmAction, SwarmDto, SwarmMemberDto, SwarmMemberState, SwarmOptionsDto, SwarmPreviewDto, SwarmState, Telemetry } from '@athena-sky/shared';
-import { MOVING_COMMANDS, SWARM_MIN_SEPARATION_M, airframeById, can, flownFrom, haversineDistance, type SwarmMemberInput, type SwarmPlanResult } from '@athena-sky/shared';
+import type { AirspaceCheckDto, CommandParams, MissionPlan, Role, SwarmAction, SwarmDto, SwarmMemberDto, SwarmMemberState, SwarmOptionsDto, SwarmPreviewDto, SwarmState, Telemetry } from '@athena-sky/shared';
+import {
+  MOVING_COMMANDS,
+  SWARM_CEILING_MARGIN_M,
+  SWARM_MIN_SEPARATION_M,
+  airframeById,
+  can,
+  flownFrom,
+  haversineDistance,
+  swarmCeiling,
+  type SwarmMemberInput,
+  type SwarmPlanResult,
+} from '@athena-sky/shared';
 import type { Planner } from '../planning/planner';
 import { turns } from '../lib/turns';
 import type { Db } from '../db/database';
@@ -33,7 +44,7 @@ import type { AirspaceService } from '../airspace/providers';
 import { checkMissionAirspaceAsync, enforceMissionAirspace } from '../airspace/mission-check';
 import type { CommandOutcome, Hub } from './hub';
 import type { NotificationService } from './notifications';
-import { SwarmWays, type Maneuver, type Volume } from './swarm-ways';
+import { SwarmWays, type LinkTiming, type Maneuver, type Target, type Volume } from './swarm-ways';
 
 export interface SwarmActor {
   id: string;
@@ -76,14 +87,31 @@ interface MemberRt extends SwarmMemberDto {
   linkBack: boolean;
   /**
    * Lost without its connection closing: a command of the operation went unanswered while nothing
-   * new came from it either (see `command`), or nothing new came from it for `SILENT_MS` (see
-   * `checkSilent`). It is back once its data is new again and it has told where it is in its
-   * mission since (`lostAt`; it tells that every second – what it told while silent went nowhere) –
-   * over the same connection, or a new one once that has closed (see `onLinkLost`).
+   * new came from it either – or nothing came for a while as it was on its way (see `command`,
+   * `quietEnded`) – or nothing new came from it for `SILENT_MS` (see `checkSilent`). It is back once
+   * its data is new again and it has told where it is in its mission since (`lostAt`; it tells that
+   * every second – what it told while silent went nowhere) – over the same connection, or a new one
+   * once that has closed (see `onLinkLost`).
    */
   silent: boolean;
   /** When its data link counted as lost (see `onLinkLost`). */
   lostAt: number;
+  /** When its telemetry came last (by the clock here; see `onTelemetry`). */
+  heardAt: number | null;
+  /**
+   * When it was heard from again after nothing new had come from it for `QUIET_MS` or more: a
+   * command of the operation on its way to it meanwhile that goes unanswered went nowhere as its
+   * link was lost – it does not leave the operation for that (see `command`).
+   */
+  quietEnded: number;
+  /**
+   * Its data link counts as lost only since it was heard from again: a command of the operation went
+   * unanswered as nothing came from it for a while (see `command`). It is not said to the operator
+   * to be lost – it is back; it is judged by what it says once it has told where it is in its mission
+   * since it was heard again (see `lostAt`, `onTelemetry`). Lost again before that, it is said to be
+   * (see `onLinkLost`, `checkSilent`).
+   */
+  heardAgain: boolean;
   /**
    * Commands of the operation sent to it and not answered yet. Back after its data link was lost,
    * it is judged only once they are: one sent as it went silent went nowhere – it does not answer
@@ -125,6 +153,38 @@ interface MemberRt extends SwarmMemberDto {
    * again (it leaves the operation, as when it answers that stop).
    */
   stops?: number;
+  /**
+   * It gives way to a drone not flying with it as planned (its id; see `protect`): paused – held, on
+   * its way home – where its way on came within `SWARM_MIN_SEPARATION_M` of where that drone may go,
+   * and set going again once it is clear.
+   */
+  yielding?: string | null;
+  /**
+   * Moved up (or down) on the spot out of the way of a drone not flying with it as planned (see
+   * `protect`): to `alt` (m above its take-off spot) from `from`, at item `seq` of its mission; `by`
+   * is that drone. It goes back once its place is clear (`back`: sent back) – on the way home, with
+   * its next step.
+   */
+  aside?: { alt: number; from: number; seq: number; by: string; back: boolean } | null;
+  /** In the way of this drone, and no height on the spot was clear (said once, see `protect`). */
+  stuck?: string | null;
+  /**
+   * Members that may have flown past it: while it held off the plan, they flew on with their
+   * missions by where it held, where it was in their way – they could not be told to keep clear of
+   * it, or did not fly as planned themselves (a pause they did not take, say; see `protect`). No
+   * longer behind it as the plan has them, they count on its way on as the drones not flying with it
+   * as planned do (see `outsiders`): it goes on with its mission only clear of them. One heard from
+   * that has yet to come by it does not count while it can still stop short of it – it counts again
+   * once it cannot (silent meanwhile, it flew on); once it flies with its mission again, such a one
+   * is behind it as the plan has it and no longer counts at all (see `passersOf`).
+   */
+  passers?: Set<string>;
+  /** The drone its step was last held back by (see `defer`). */
+  heldBy?: string | null;
+  /** The highest it may be moved to (m above its take-off spot; see `protect`). */
+  ceilingM?: number;
+  /** Repositioned by the operation (GUIDED: out of another's way, or back) since it last flew its mission. */
+  guided?: boolean;
 }
 
 /**
@@ -134,6 +194,14 @@ interface MemberRt extends SwarmMemberDto {
 type HomewardStep = 'climb' | 'home' | 'land';
 /** What a member can be owed (see `MemberRt.owed`). */
 type Owed = HomewardStep | 'pause';
+/** What becomes of a member as its operation ends (see `release`). */
+interface ReleaseOpts {
+  owed?: 'rtl' | 'land';
+  releasedAt?: number;
+  resume?: boolean;
+  /** Set going again by the operation as it ended (paused, its way on clear): see `goingAt`. */
+  going?: boolean;
+}
 
 interface SwarmRt {
   id: string;
@@ -175,6 +243,13 @@ const MEMBER_FINAL = new Set<SwarmMemberState>(['done', 'detached', 'upload_fail
 const MODE_GRACE_MS = 5000;
 /** How a member's message starts while its data link is lost (see `onLinkLost`). */
 const LINK_LOST = 'Data link lost';
+/** A member heard from again by the time its link counted as lost (see `MemberRt.heardAgain`). */
+const LINK_WAS_LOST = 'Its data link was lost for a while';
+/**
+ * What the operator is told about a member whose data link is lost (see `onLinkLost`): whatever the
+ * operation is told to do, the others wait for it until it is back – only leaving it out ends that.
+ */
+const UNTIL_LEFT_OUT = `If it does not come back, the others go on waiting for it – after Return all at their next step home, after Land all or End wherever their way would come within ${SWARM_MIN_SEPARATION_M} m of where it may go: once you know where it is (landed, or out of their way), leave it out and they no longer wait for it.`;
 /** How a member's message starts while its step home waits for new data from it (see `advance`). */
 const NO_NEW_DATA = 'No new data';
 /**
@@ -186,15 +261,66 @@ const SILENT_MS = 10_000;
 const SILENT_CHECK_MS = 1000;
 /** How a member's message starts while it is left behind (see `evaluate`, `relinked`). */
 const LEFT_BEHIND = 'Left behind';
+/** Commands the operation sends its members. */
+type OpCommand = 'mission_start' | 'mission_pause' | 'mission_resume' | 'goto' | 'hold' | 'land' | 'rtl';
 /** What each command of the operation does, for its ways (see `SwarmWays`). */
-const KIND: Record<'mission_start' | 'mission_pause' | 'mission_resume' | 'goto' | 'land' | 'rtl', Maneuver> = {
+const KIND: Record<OpCommand, Maneuver> = {
   mission_start: 'start',
   mission_pause: 'pause',
   mission_resume: 'resume',
   goto: 'climb',
+  hold: 'hold',
   land: 'land',
   rtl: 'rtl',
 };
+/**
+ * Nothing new from a drone for this long and the others keep clear of where its own data-link
+ * failsafe may fly it home (see `checkSilent`, `protect`) – before its link counts as lost
+ * (`SILENT_MS`): a PX4 drone flies home by itself 10 s after it lost its data link.
+ */
+const QUIET_MS = 3000;
+/** Members are moved out of another's way no lower than this (m above their take-off spots; see `protect`). */
+const ASIDE_FLOOR_M = 15;
+/** How a member's message starts while it gives way to a drone not flying with it as planned (see `protect`). */
+const GIVES_WAY = 'Gives way to';
+/** How a member's message starts while it is moved out of another's way (see `protect`). */
+const MOVED = 'Moved';
+/** How a member's message starts while nothing could take it out of another's way (see `protect`). */
+const IN_THE_WAY = 'In the way of';
+/** How a member's message starts while it waits for the others to climb (or descend) to their return altitudes (see `homewardWait`). */
+const AT_RETURN_ALT = 'At its return altitude';
+/** How a member's message starts while it waits above its home for the others to get above theirs (see `homewardWait`). */
+const ABOVE_HOME = 'Above its home';
+/** What a member's (a pilot's) command does, for the operations' ways (see `onCommanded`). */
+function pilotManeuver(command: string, params: CommandParams, inAir: boolean): Maneuver | null {
+  const mode = command === 'set_mode' ? String(params.mode ?? '').toUpperCase() : null;
+  if (command === 'hold' || command === 'mission_pause' || mode === 'HOLD') return 'hold';
+  if (command === 'land' || mode === 'LAND') return 'land';
+  if (command === 'rtl' || mode === 'RTL') return 'rtl';
+  if (command === 'goto' && params.lat !== undefined && params.lon !== undefined) return 'goto';
+  if (command === 'mission_start' || command === 'mission_resume' || mode === 'MISSION') return inAir ? 'resume' : 'start';
+  return null;
+}
+/** A member's message once the operator left it out (see `leaveOut`): said once, however often it was. */
+function leftOutSaid(message: string | null, by: string): string {
+  return `${(message ?? 'Left the operation').replace(/ – left out by .*$/, '')} – left out by ${by}: the others no longer keep clear of where it may fly`;
+}
+/**
+ * The message `end` left a member of the ended operation once drone `name` is left out (see
+ * `leaveOut`): it no longer waits until its way is clear of where that one may go – of the others.
+ */
+function notWaitingFor(message: string, name: string): string {
+  const at = `from where ${name} may go`;
+  const i = message.indexOf(at);
+  if (i < 0) return message;
+  const rest = message.slice(i + at.length);
+  return rest === '' || rest.startsWith(` – ${name} `) ? `${message.slice(0, i)}from where the others may go` : message;
+}
+/** Names in a sentence: "D1", "D1 and D2", "D1, D2 and D3". */
+function names(ms: readonly { name: string }[]): string {
+  const n = ms.map((m) => m.name);
+  return n.length <= 1 ? (n[0] ?? '') : `${n.slice(0, -1).join(', ')} and ${n[n.length - 1]}`;
+}
 /** Owed steps are tried again at most this often (ms; see `advance`). */
 const ADVANCE_MS = 200;
 /** Modes of a member not sent its step yet: flying on with its mission, holding, on its way (see `homewardProgress`). */
@@ -227,6 +353,8 @@ export class SwarmService {
     string,
     {
       orgId: string;
+      /** The operation it left (see `leaveOut`). */
+      swarmId: string;
       actor: SwarmActor;
       holds: MemberRt['holds'];
       seq: number;
@@ -249,6 +377,14 @@ export class SwarmService {
       ways: SwarmWays;
       /** Ended on its way home ("Return all") or owed the landing: told so once that is clear (see `releaseHold`). */
       owed: 'rtl' | 'land' | null;
+      /** Paused as the operation ended: set going again once its way on is clear (see `releaseHold`). */
+      resume: boolean;
+      /**
+       * When the operation set it going again (paused: its resume taken) – until it says it flies its
+       * mission, what it says is from before (still holding): it flies with its operation meanwhile
+       * (see `flownWith`). Null once it said so, or a member flies it.
+       */
+      goingAt: number | null;
       /** When that was last tried. */
       triedAt: number;
     }
@@ -419,6 +555,7 @@ export class SwarmService {
     for (const m of inputs) if (this.byDrone.has(m.id)) throw conflict(`${m.name} already belongs to a running swarm operation`);
     const now = nowIso();
     const ways = new SwarmWays(inputs[0]!.position);
+    const maxAltitude = getOrgSettings(this.deps.db, orgId).maxAltitudeM;
     const op: SwarmRt = {
       id: uuid(),
       orgId,
@@ -429,6 +566,8 @@ export class SwarmService {
       message: null,
       actor,
       members: r.members.map((m) => ({
+        // Moved out of another's way no higher than its return altitude may be (see `protect`).
+        ceilingM: swarmCeiling([m.plan], maxAltitude) - SWARM_CEILING_MARGIN_M,
         droneId: m.droneId,
         name: m.name,
         slot: m.slot,
@@ -457,6 +596,9 @@ export class SwarmService {
         linkBack: false,
         silent: false,
         lostAt: 0,
+        heardAt: null,
+        quietEnded: 0,
+        heardAgain: false,
         awaiting: 0,
         inDoubt: null,
         owed: null,
@@ -578,12 +720,22 @@ export class SwarmService {
         throw conflict(`Not every drone is available: ${unavailable.map((m) => `${m.name}${m.message ? ` (${m.message})` : !this.deps.hub.isOnline(m.droneId) ? ' (no data link)' : ''}`).join(', ')}`);
       }
     }
-    // One whose data link is lost would be left behind where it is: resuming waits for it.
+    // One whose data link is lost would be left behind where it is: resuming waits for it – and for
+    // one heard from again until it is judged (see `MemberRt.heardAgain`).
     if (action === 'resume') {
-      const lost = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && this.linkDown(m));
+      const lost = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && this.linkDown(m) && !m.heardAgain);
       if (lost.length) {
         const one = lost.length === 1;
-        throw conflict(`${lost.map((m) => m.name).join(', ')} ${one ? 'has' : 'have'} no data link – resuming waits for ${one ? 'it' : 'them'}`);
+        throw conflict(
+          `${lost.map((m) => m.name).join(', ')} ${one ? 'has' : 'have'} no data link – resuming waits for ${one ? 'it' : 'them'}; once you know where ${one ? 'it is' : 'they are'}, leave ${one ? 'it' : 'them'} out (or return all home, land all, end the operation)`,
+        );
+      }
+      const heard = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && this.linkDown(m) && m.heardAgain);
+      if (heard.length) {
+        const one = heard.length === 1;
+        throw conflict(
+          `${heard.map((m) => m.name).join(', ')} ${one ? 'was' : 'were'} heard again after ${one ? 'its' : 'their'} data link was lost – resuming waits until ${one ? 'it has' : 'they have'} told where ${one ? 'it is' : 'they are'} in ${one ? 'its' : 'their'} mission: try again in a moment`,
+        );
       }
     }
     // A drone with no new data (what it is doing is not known) is never set flying with the others.
@@ -592,16 +744,29 @@ export class SwarmService {
       if (late.length) throw conflict(`Not every drone has new data: ${late.map(([m, why]) => `${m.name} ${why}`).join(', ')} – ${action === 'start' ? 'the take-off' : 'resuming'} waits for it`);
     }
     // Every member resumed goes on clear of where the drones not resumed with it may go – those that
-    // left the operation (the members go on together as planned).
+    // left the operation, or are not flying with the others as planned (the members go on together
+    // as planned) – and of where those that may have flown past it may go (see `MemberRt.passers`).
+    // One whose way on is not clear stays paused and gives way – set going once it is (see
+    // `protect`); the others then keep clear of it as well.
+    const yields = new Map<MemberRt, { id: string; name: string }>();
     if (action === 'resume') {
       const leaving = new Set(stoppedSince.map((m) => m.droneId));
-      const resumed = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && !leaving.has(m.droneId));
-      const inIt = new Set(resumed.map((m) => m.droneId));
-      const minPassed = Math.min(...resumed.map((m) => m.syncPassed));
-      for (const m of resumed.filter((x) => x.state === 'paused' && x.syncPassed <= minPassed)) {
-        const vol = op.ways.volume(m.droneId, 'resume', this.deps.hub.linkTiming(m.droneId));
-        const by = vol ? op.ways.blocker(vol, (id) => !inIt.has(id)) : null;
-        if (by) throw conflict(`${m.name}'s way on comes within ${SWARM_MIN_SEPARATION_M} m of where ${by} may go – not resumed; end the operation and fly them apart`);
+      const outside = this.outsiders(op);
+      let resumed = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && !leaving.has(m.droneId));
+      for (let again = true; again; ) {
+        again = false;
+        const inIt = new Set(resumed.map((m) => m.droneId));
+        const minPassed = Math.min(...resumed.map((m) => m.syncPassed));
+        for (const m of resumed.filter((x) => x.state === 'paused' && x.syncPassed <= minPassed)) {
+          const vol = op.ways.volume(m.droneId, 'resume', this.deps.hub.linkTiming(m.droneId));
+          const passers = this.passersOf(op, m);
+          const by = vol ? op.ways.blockerOf(vol, (id) => !inIt.has(id) || outside.has(id) || !!passers?.has(id)) : null;
+          if (!by) continue;
+          yields.set(m, by);
+          resumed = resumed.filter((x) => x !== m);
+          again = true;
+          break;
+        }
       }
     }
     op.actor = actor;
@@ -660,7 +825,15 @@ export class SwarmService {
                 m.waitingAt = m.syncPassed - 1;
                 return;
               }
-              if (!(await this.command(op, m, 'mission_resume', 'flying'))) this.notTaken(op, m, 'Resume refused');
+              // Its way on not clear: it stays paused, giving way (see `protect`).
+              const by = yields.get(m);
+              if (by) {
+                m.yielding = by.id;
+                m.message = this.yieldText(op, by, 'paused', m);
+                return;
+              }
+              if (await this.command(op, m, 'mission_resume', 'flying')) this.goneOn(op, m);
+              else this.notTaken(op, m, 'Resume refused');
             }),
         );
         this.evaluate(op);
@@ -678,6 +851,8 @@ export class SwarmService {
           m.waitingAt = null;
           m.homewardReady = false;
           this.notBehind(m);
+          // Moved out of another's way, it goes home from there: not back to its place first.
+          op.ways.keepPlace(m.droneId, null);
           const t = this.deps.hub.telemetryOf(m.droneId);
           // A drone on the ground has nothing to return from (one whose link is lost: as last heard).
           if (!(t ? t.inAir : m.inAir)) {
@@ -701,6 +876,7 @@ export class SwarmService {
         for (const m of active()) {
           m.waitingAt = null;
           this.notBehind(m);
+          op.ways.keepPlace(m.droneId, null);
           const t = this.linkDown(m) ? null : this.deps.hub.telemetryOf(m.droneId);
           // A drone on the ground has nothing to land (one whose link is lost: as last heard).
           if (t ? !t.inAir && !t.armed : !m.inAir) {
@@ -721,11 +897,14 @@ export class SwarmService {
         // Drones held at a barrier continue their missions on their own: those at the same sync point
         // together, once that is clear of where the drones not going on with them may go – else each
         // by itself once its own way on is (see `releaseHold`). One with no new data holds where it is
-        // (see `command`); one whose data link is lost goes on by itself once it is back.
+        // (see `command`); one whose data link is lost goes on by itself once it is back. Paused ones
+        // (or giving way) as well: each once its own way on is clear.
         const held: string[] = [];
         const later: string[] = [];
-        const rel = new Map<MemberRt, { owed?: 'rtl' | 'land'; releasedAt?: number }>();
-        const lost = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && this.linkDown(m));
+        const rel = new Map<MemberRt, ReleaseOpts>();
+        // In the air (as last heard): one on the ground has nothing to go on with (see `release`).
+        const aloft = (m: MemberRt) => this.deps.hub.droneState(m.droneId)?.telemetry?.inAir ?? m.inAir;
+        const lost = op.members.filter((m) => !MEMBER_FINAL.has(m.state) && this.linkDown(m) && aloft(m));
         const atSync = new Map<number, MemberRt[]>();
         for (const m of op.members) if (m.state === 'waiting' && m.waitingAt !== null && !this.linkDown(m)) atSync.set(m.waitingAt, [...(atSync.get(m.waitingAt) ?? []), m]);
         await Promise.all(
@@ -752,8 +931,28 @@ export class SwarmService {
             );
           }),
         );
+        await Promise.all(
+          op.members
+            .filter((m) => m.state === 'paused')
+            .map(async (m) => {
+              if (this.reachable(m)) {
+                const vol = op.ways.volume(m.droneId, 'resume', this.deps.hub.linkTiming(m.droneId));
+                if (vol && !op.ways.blocker(vol) && (await this.command(op, m, 'mission_resume', 'flying'))) {
+                  rel.set(m, { going: true });
+                  return;
+                }
+                // Told to stop by a member since (see `command`): it left the operation.
+                if (MEMBER_FINAL.has(m.state)) return;
+              }
+              if (!this.linkDown(m)) later.push(m.name);
+              rel.set(m, { resume: true });
+            }),
+        );
         // On their way home ("Return all"): each finishes it by itself (RTL), once that is clear of
         // where the others may go; one owed the landing ("Land all") lands once it is.
+        const sentHome = new Map<MemberRt, 'rtl' | 'land'>();
+        // Not told yet: the drone in the way of where it goes (as said in its message).
+        const owedBy = new Map<MemberRt, { id: string; name: string }>();
         if (op.state === 'returning') {
           const owed = new Map<MemberRt, 'rtl' | 'land'>();
           for (const m of op.members) {
@@ -773,14 +972,59 @@ export class SwarmService {
               const vol = op.ways.volume(m.droneId, what, this.deps.hub.linkTiming(m.droneId));
               // The planned landing at the homes is kept apart by the plan (see `advance`).
               const planned = what === 'land' && homeward === 'land';
-              if (!vol || op.ways.blocker(vol, planned ? (id) => !owedIds.has(id) : undefined)) return;
-              if (await this.command(op, m, what, 'returning', {}, what, vol)) rel.delete(m);
+              const by = vol ? op.ways.blockerOf(vol, planned ? (id) => !owedIds.has(id) : undefined) : null;
+              if (by) owedBy.set(m, by);
+              if (!vol || by) return;
+              if (await this.command(op, m, what, 'returning', {}, what, vol)) {
+                rel.delete(m);
+                sentHome.set(m, what);
+              }
             }),
           );
         }
         const pending = (what: 'rtl' | 'land') => op.members.filter((m) => rel.get(m)?.owed === what).map((m) => m.name);
-        const lostOn = lost.filter((m) => !rel.get(m)?.owed).map((m) => m.name);
+        const lostOn = lost.filter((m) => !rel.get(m)?.owed && !m.heardAgain).map((m) => m.name);
+        // Heard from again (not judged yet – see `MemberRt.heardAgain`): it goes on by itself as well.
+        for (const m of lost) if (m.heardAgain && !rel.get(m)?.owed) later.push(m.name);
         const list = (names: string[], one: string, many: string) => `${names.join(', ')} ${names.length === 1 ? one : many}`;
+        // What each still in the operation does from now on: what it said – waiting for the others,
+        // going back to its place, flying home with them – no longer holds. One with no new data says
+        // so (see `command`); one in the way of another, with no clear height, still is.
+        const clear = `at least ${SWARM_MIN_SEPARATION_M} m from where the others may go`;
+        for (const m of op.members) {
+          if (MEMBER_FINAL.has(m.state) || held.includes(m.name) || m.stuck) continue;
+          const r = rel.get(m);
+          const home = sentHome.get(m);
+          if (home) m.message = home === 'rtl' ? 'Flies home by itself (RTL)' : 'Lands where it is';
+          else if (r?.owed) {
+            const what = r.owed === 'rtl' ? 'flies home by itself (RTL)' : 'lands where it is';
+            const by = owedBy.get(m);
+            m.message =
+              this.linkDown(m) && !m.heardAgain
+                ? `${LINK_LOST} – it ${what} once it is back and that keeps it ${clear}`
+                : by
+                  ? `It ${what} once that keeps it at least ${SWARM_MIN_SEPARATION_M} m from where ${by.name} may go${this.why(op, by)}`
+                  : `It ${what} once that keeps it ${clear}`;
+          } else if (lost.includes(m) && !m.heardAgain) {
+            // Paused (or its pause lost – it flies on to its next hold): set going once back (see
+            // `releaseHold`) – held, unless its own failsafe flies it home; flying its mission: its
+            // holds ahead are released once it is back; with none ahead it flies it to its end.
+            const goesOn = `once it is back it goes on with its mission, once its way on is ${clear}`;
+            m.message = `${LINK_LOST} – ${
+              m.state === 'paused'
+                ? `${goesOn}${op.ways.mayFailsafe(m.droneId) ? ' – unless its own failsafe flies it home first' : ''}`
+                : m.holds.some((h) => h.index >= m.seq)
+                  ? `${m.state === 'waiting' ? 'it holds by itself at its sync point' : 'it flies on to its next sync point and holds there'}; ${goesOn}`
+                  : 'it flies its mission to its end by itself'
+            }`;
+          } else if (later.includes(m.name)) {
+            const vol = op.ways.volume(m.droneId, 'resume', this.deps.hub.linkTiming(m.droneId));
+            const by = vol ? op.ways.blockerOf(vol) : null;
+            m.message = by
+              ? `Goes on with its mission by itself once its way on is at least ${SWARM_MIN_SEPARATION_M} m from where ${by.name} may go${this.why(op, by)}`
+              : `Goes on with its mission by itself once its way on is ${clear}`;
+          } else if (aloft(m)) m.message = null;
+        }
         const allDone = op.members.every((m) => m.state === 'done');
         this.finish(
           op,
@@ -796,6 +1040,8 @@ export class SwarmService {
         return this.dto(op);
       }
     }
+    // Members out of the way of those not flying with them as planned (see `protect`).
+    this.protect(op);
     this.changed(op);
     return this.dto(op);
   }
@@ -811,7 +1057,7 @@ export class SwarmService {
   private async command(
     op: SwarmRt,
     m: MemberRt,
-    command: 'mission_start' | 'mission_pause' | 'mission_resume' | 'goto' | 'land' | 'rtl',
+    command: OpCommand,
     next: SwarmMemberState,
     params: { lat?: number; lon?: number; alt?: number } = {},
     kind: Maneuver = KIND[command],
@@ -840,7 +1086,11 @@ export class SwarmService {
     const prev = m.state;
     m.state = next;
     m.commandAt = Date.now();
+    // Repositioned by the operation (see `protect`) until set flying its mission again.
+    if (command === 'goto') m.guided = true;
+    else if (command === 'mission_resume' || command === 'mission_start') m.guided = false;
     const nth = ++m.commands;
+    const sentAt = m.commandAt;
     m.answeredAt = null;
     // Swarm actions are audited as such (swarm.start, swarm.pause …), not every member command.
     const before = this.deps.hub.stopsSentTo(m.droneId);
@@ -862,9 +1112,13 @@ export class SwarmService {
     const ok = r.result === 'accepted' || r.result === 'completed' || r.result === 'in_progress';
     if (ok && command !== 'mission_pause') this.notBehind(m);
     if (!ok) {
-      // No answer while nothing new comes from it either: its data link is lost, though its
-      // connection has not closed (yet) – it went silent.
-      if (r.result === 'timeout' && !this.linkDown(m) && this.deps.hub.dataLate(m.droneId)) this.lostSilently(m.droneId);
+      // No answer while nothing new comes from it either – or nothing came from it for a while as
+      // the command was on its way (it went nowhere): its data link is lost (judged once it has told
+      // where it is in its mission since, see `onTelemetry`), though its connection has not closed
+      // (yet) – it went silent. Heard from again by now, it is back (see `MemberRt.heardAgain`).
+      if (r.result === 'timeout' && !this.linkDown(m) && (this.deps.hub.dataLate(m.droneId) || this.quietSince(m, sentAt))) {
+        this.lostSilently(m.droneId, !this.deps.hub.dataLate(m.droneId) && (this.deps.hub.quietFor(m.droneId) ?? 0) < QUIET_MS);
+      }
       // Its data link lost as it was sent: whether it took it is told by what it says once it is
       // back – its state stays as if it had (see `relinked`).
       if (this.linkDown(m)) {
@@ -929,7 +1183,7 @@ export class SwarmService {
   private owe(op: SwarmRt, m: MemberRt, step: Owed): void {
     if (step !== 'pause') m.state = 'returning';
     this.setOwed(op, m, step);
-    if (m.linkLost) m.message = `${LINK_LOST} – ${this.whileLost(op, m)}`;
+    if (m.linkLost) m.message = this.lostMessage(op, m);
   }
 
   /** What the member is owed (see `owe`): the operation's ways are told whether it is its climb (see `SwarmWays.owes`). */
@@ -942,6 +1196,14 @@ export class SwarmService {
   private whileLost(op: SwarmRt, m: MemberRt): string {
     // What it is owed – or was sent and has not answered: it is owed that again (see `sendOwed`).
     const due = m.owed ?? m.sending;
+    // Heard from again already (see `MemberRt.heardAgain`).
+    if (m.heardAgain) {
+      const once = 'once it has told where it is in its mission';
+      if (due === 'pause') return `heard again, it is paused ${once}`;
+      if (due === 'land') return `heard again, it is told to land ${once}, unless it has landed by then`;
+      if (due) return `heard again, it is sent on its way home ${once}`;
+      return `heard again, what it took is told by what it says ${once}`;
+    }
     if (op.state === 'returning') {
       if (due === 'land') return 'it is told to land once it is back, unless it has landed by then';
       if (due) return 'it is sent on its way home once it is back – the others wait for it at their next step home';
@@ -951,6 +1213,11 @@ export class SwarmService {
     if (m.state === 'flying') return 'it holds by itself at its next sync point, where the others wait for it';
     if (m.state === 'waiting') return 'it holds by itself at its sync point, where the others wait for it';
     return 'the others wait for it';
+  }
+
+  /** Its message while its data link counts as lost (see `onLinkLost`, `MemberRt.heardAgain`). */
+  private lostMessage(op: SwarmRt, m: MemberRt): string {
+    return `${m.heardAgain ? LINK_WAS_LOST : LINK_LOST} – ${this.whileLost(op, m)}`;
   }
 
   /**
@@ -963,7 +1230,10 @@ export class SwarmService {
   private async advance(op: SwarmRt): Promise<void> {
     if (FINAL.has(op.state) || op.state === 'uploading' || op.state === 'ready') return;
     op.advancedAt = Date.now();
-    const going = new Set(op.members.filter((x) => x.state === 'returning').map((x) => x.droneId));
+    // Taking the planned steps home together: those not flying with the others as planned (see
+    // `outsiders`) are not.
+    const outside = this.outsiders(op);
+    const going = new Set(op.members.filter((x) => x.state === 'returning' && !outside.has(x.droneId)).map((x) => x.droneId));
     const sends: Promise<void>[] = [];
     let changed = false;
     for (const m of op.members) {
@@ -992,21 +1262,23 @@ export class SwarmService {
         changed = this.holdBack(m, `${NO_NEW_DATA} – it is sent on its way home once its data is new – the others wait for it at their next step home`) || changed;
         continue;
       }
+      // Being moved out of another's way (see `protect`): its step waits until it is there.
+      if (m.aside && !op.ways.holding(m.droneId)) continue;
       const kind: Maneuver = step;
       const timing = this.deps.hub.linkTiming(m.droneId);
       const vol = op.ways.volume(m.droneId, kind, timing);
       // The planned steps home – each drone at its own return altitude – are kept apart by the plan:
       // checked against the drones not taking them with it.
       const planned = step === 'home' || (step === 'land' && op.homeward === 'land');
-      const by = vol ? op.ways.blocker(vol, planned ? (id) => !going.has(id) : undefined) : null;
+      const by = vol ? op.ways.blockerOf(vol, planned ? (id) => !going.has(id) : undefined) : null;
       if (by && vol) {
         const nearer = op.ways.nearerOnward(vol, timing);
         if (!nearer) {
-          changed = this.defer(m, step, by, t.mode) || changed;
+          changed = this.defer(op, m, step, by, t.mode) || changed;
           continue;
         }
         m.deferred = null;
-        m.message = `${DEFERRED[step]} now although that comes within ${SWARM_MIN_SEPARATION_M} m of where ${by} may go: flying on would take it nearer to where ${nearer} may have stopped`;
+        m.message = `${DEFERRED[step]} now although that comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go: flying on would take it nearer to where ${nearer} may have stopped`;
       } else this.undefer(m);
       this.setOwed(op, m, null);
       changed = true;
@@ -1015,6 +1287,7 @@ export class SwarmService {
       // not held up by it.
       if (!this.deps.hub.dataLate(m.droneId)) sends.push(sent);
     }
+    if (this.homewardWait(op)) changed = true;
     if (changed) this.changed(op);
     await Promise.all(sends);
   }
@@ -1022,6 +1295,12 @@ export class SwarmService {
   /** Sends a member what it was owed (see `advance`). */
   private async sendOwed(op: SwarmRt, m: MemberRt, step: Owed, kind: Maneuver, vol: Volume | null): Promise<void> {
     let ok = false;
+    // Sent its step, it does as the operation has it again: no longer out of another's way, nor giving
+    // way, nor waiting for the others to be ready for its next step – nor says so.
+    this.unaside(op, m);
+    m.yielding = null;
+    m.heldBy = null;
+    if (m.message && [GIVES_WAY, MOVED, AT_RETURN_ALT, ABOVE_HOME].some((x) => m.message!.startsWith(x))) m.message = null;
     // On its way until it answers: its data link lost meanwhile, that is what is said of it (see `whileLost`).
     m.sending = step;
     try {
@@ -1040,10 +1319,23 @@ export class SwarmService {
     this.changed(op);
   }
 
-  /** A member held back from what it is owed (see `advance`): says why, and what it does meanwhile. Returns whether that changed. */
-  private defer(m: MemberRt, step: Owed, by: string, mode: string): boolean {
+  /**
+   * A member held back from what it is owed (see `advance`): says why – and when that may not end by
+   * itself: the drone in the way has no data link or left the operation (see `why`), or is held back
+   * by this one in turn, both holding where they are – and what it does meanwhile. Returns whether
+   * that changed.
+   */
+  private defer(op: SwarmRt, m: MemberRt, step: Owed, by: { id: string; name: string }, mode: string): boolean {
+    m.heldBy = by.id;
     const meanwhile = mode === 'MISSION' ? 'it flies on with its mission until then, holding at its next sync point' : mode === 'GUIDED' ? 'it flies on to where it was sent until then' : 'it holds where it is until then';
-    return this.holdBack(m, `${DEFERRED[step]} once that keeps it at least ${SWARM_MIN_SEPARATION_M} m from where ${by} may still go – ${meanwhile}`);
+    const x = op.members.find((o) => o.droneId === by.id);
+    // Each held back by the other while both hold where they are: neither moves on by itself – one
+    // that still flies on (to its next sync point, where it was sent) may soon be out of the way.
+    const mutual =
+      x && !MEMBER_FINAL.has(x.state) && x.owed && x.heldBy === m.droneId && op.ways.holding(m.droneId) && op.ways.holding(x.droneId)
+        ? ` – ${by.name}'s own step waits for this one as well: take one of them over and fly it clear`
+        : '';
+    return this.holdBack(m, `${DEFERRED[step]} once that keeps it at least ${SWARM_MIN_SEPARATION_M} m from where ${by.name} may still go${this.why(op, by) || mutual} – ${meanwhile}`);
   }
 
   /** A member held back from what it is owed, and why (see `advance`). Returns whether that changed. */
@@ -1060,6 +1352,459 @@ export class SwarmService {
     if (m.message === m.deferred) m.message = null;
     m.deferred = null;
     return true;
+  }
+
+  // =======================================================================================
+  // Keeping clear of drones not flying with the others as planned
+  // =======================================================================================
+
+  /**
+   * The drones of the operation not flying with its members as planned – the plan keeps the members
+   * apart only while they fly it together: those that left the operation (detached, done), members
+   * left behind, giving way or moved out of another's way (see `protect`), members paused while it
+   * runs, and members whose data link is lost – or may be – where their own failsafe may fly them
+   * home (see `SwarmWays.mayFailsafe`).
+   */
+  private outsiders(op: SwarmRt): Set<string> {
+    const out = new Set<string>();
+    for (const m of op.members) {
+      if (MEMBER_FINAL.has(m.state) || m.leftBehind || m.yielding || m.aside || (op.state === 'running' && m.state === 'paused') || op.ways.mayFailsafe(m.droneId)) out.add(m.droneId);
+    }
+    return out;
+  }
+
+  /** Whether a drone of the operation has no data link – or may have none (see `SwarmWays.unheard`). */
+  private unheard(op: SwarmRt, droneId: string): boolean {
+    const x = op.members.find((m) => m.droneId === droneId);
+    return (!!x && !MEMBER_FINAL.has(x.state) && this.linkDown(x) && !x.heardAgain) || !this.deps.hub.isOnline(droneId) || op.ways.unheard(droneId);
+  }
+
+  /**
+   * Why waiting for a drone may not end by itself (see `defer`, `protect`): it has no data link – it
+   * is waited for until it is back, or left out – or it left the operation: until it is out of the
+   * way – or it flew past member `m` (see `MemberRt.passers`): until it is out of the way, which it
+   * never is while it waits at its sync point for `m`. Empty for a member flying with the others –
+   * and for one that may fly past `m` but has yet to come by it.
+   */
+  private why(op: SwarmRt, by: { id: string; name: string }, m?: MemberRt): string {
+    const x = op.members.find((y) => y.droneId === by.id);
+    if (!x) return '';
+    const lost = this.unheard(op, by.id);
+    if (!MEMBER_FINAL.has(x.state)) {
+      if (lost) return ` – ${by.name} has no data link: this waits until it is back, or until you leave it out`;
+      if (!m?.passers?.has(by.id) || op.ways.comesBy(by.id, m.droneId)) return '';
+      return x.state === 'waiting'
+        ? ` – ${by.name} flew past it as it could not be told to keep clear, and waits for it at its sync point: return all home, land all or end the operation`
+        : ` – ${by.name} flew past it as it could not be told to keep clear: this waits until it is out of the way`;
+    }
+    return lost
+      ? ` – ${by.name} left the operation and has no data link: this waits until it is back or out of the way, or until you leave it out`
+      : ` – ${by.name} left the operation: this waits until it is out of the way`;
+  }
+
+  /**
+   * The members that may have flown past member `m` (see `MemberRt.passers`) it keeps clear of on
+   * its way on – of them, one heard from that has yet to come by it is behind it as the plan has it
+   * once `m` flies with its mission again: it follows it, and no longer counts. Before that, such a
+   * one does not count while it can still stop short of `m`, told to (it keeps clear of `m`) – it
+   * counts again once it cannot: silent meanwhile, it may have flown on (heard again too near to
+   * stop short of it, it flies by).
+   */
+  private passersOf(op: SwarmRt, m: MemberRt): ReadonlySet<string> | undefined {
+    const ps = m.passers;
+    if (!ps?.size) return ps;
+    const onPlan = op.state === 'running' && (m.state === 'flying' || m.state === 'waiting') && !m.yielding && !m.leftBehind && (!m.aside || m.aside.back);
+    let now: Set<string> | null = null;
+    for (const id of ps) {
+      if (this.cannotGiveWay(op, id) || !op.ways.comesBy(id, m.droneId)) continue;
+      if (onPlan) ps.delete(id);
+      else if (op.ways.staysBehind(id, m.droneId, this.deps.hub.linkTiming(id))) (now ??= new Set(ps)).delete(id);
+    }
+    return now ?? ps;
+  }
+
+  /** What member `m`, giving way, says (see `protect`). */
+  private yieldText(op: SwarmRt, by: { id: string; name: string }, how: 'paused' | 'held', m: MemberRt): string {
+    return `${GIVES_WAY} ${by.name}: ${how} where its way on comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go${this.why(op, by, m)} – it goes on once that is clear`;
+  }
+
+  /**
+   * Members giving way to the member – or to one giving way to it, and so on (see `protect`): they keep
+   * clear of it, not it of them. Not one that cannot give way now (its pause to give way not answered
+   * as its data link was lost, say): the member keeps clear of that one.
+   */
+  private yieldersTo(op: SwarmRt, m: MemberRt): Set<string> {
+    const out = new Set<string>();
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const x of op.members) {
+        if (!x.yielding || out.has(x.droneId) || MEMBER_FINAL.has(x.state) || this.cannotGiveWay(op, x.droneId)) continue;
+        if (x.yielding === m.droneId || out.has(x.yielding)) {
+          out.add(x.droneId);
+          grew = true;
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * A member of the operation the operation cannot tell anything now (its data link lost, its data
+   * old, or nothing new from it for a while – see `QUIET_MS`): it cannot give way.
+   */
+  private cannotGiveWay(op: SwarmRt, droneId: string): boolean {
+    const x = op.members.find((m) => m.droneId === droneId);
+    return !!x && !MEMBER_FINAL.has(x.state) && (!this.reachable(x) || op.ways.unheard(droneId));
+  }
+
+  /** Protection runs now (see `protect`): one asked for meanwhile runs after it. */
+  private readonly protecting = new Map<string, boolean>();
+
+  /**
+   * Keeps the members at least `SWARM_MIN_SEPARATION_M` from where the drones not flying with them as
+   * planned (`outsiders`) may go – the operation's own commands are checked against all of them (see
+   * `SwarmWays.blocker`), but these drones change where they may go by themselves:
+   *  - a member flying on with its mission whose way on comes that close to where one of them may go
+   *    gives way: it is paused (once stopping keeps it clear of where the others may go – or flying
+   *    on would take it nearer) and set going again once its way on is clear; flying home (or to its
+   *    return altitude), it is held and sent its step again once that is clear;
+   *  - a member holding where one of them may come that close – a member whose data link is lost,
+   *    held, flying home by its own failsafe, a drone another pilot flies on – is moved on the spot
+   *    to the nearest height out of its way, up first (see `SwarmWays.freeAltitude`), and goes back
+   *    once its place is clear (on the way home: with its next step). There being no such height,
+   *    the operator is told.
+   * A member left behind, giving way or moved also keeps clear of members that cannot be told to.
+   * Members whose data link is lost cannot be told anything: the others keep clear of them.
+   */
+  private protect(op: SwarmRt): void {
+    if (op.state !== 'running' && op.state !== 'paused' && op.state !== 'returning') return;
+    if (this.protecting.has(op.id)) {
+      this.protecting.set(op.id, true);
+      return;
+    }
+    this.protecting.set(op.id, false);
+    try {
+      for (let round = 0; round < 3; round++) {
+        if (this.protectOnce(op)) this.changed(op);
+        if (!this.protecting.get(op.id) || !this.ops.has(op.id)) break;
+        this.protecting.set(op.id, false);
+      }
+    } finally {
+      this.protecting.delete(op.id);
+    }
+  }
+
+  /** One pass of `protect`: returns whether a member changed. */
+  private protectOnce(op: SwarmRt): boolean {
+    if (op.state !== 'running' && op.state !== 'paused' && op.state !== 'returning') return false;
+    if (!this.outsiders(op).size && !op.members.some((m) => m.yielding || m.aside || m.stuck || m.passers?.size)) return false;
+    let changed = false;
+    for (const m of op.members) {
+      if (MEMBER_FINAL.has(m.state) || FINAL.has(op.state)) continue;
+      // Paused with the others: no longer giving way – "Resume all" checks its way on again.
+      if (m.yielding && op.state === 'paused' && m.state === 'paused') {
+        m.yielding = null;
+        if (m.message?.startsWith(GIVES_WAY)) m.message = null;
+        changed = true;
+      }
+      if (!this.reachable(m) || m.awaiting) continue;
+      // Nothing new from it for a while (see `QUIET_MS`): what it does now is not known, nor whether
+      // it would take a command – it is not told anything; the others keep clear of it.
+      if (op.ways.unheard(m.droneId)) continue;
+      const t = this.deps.hub.telemetryOf(m.droneId);
+      if (!t?.inAir) continue;
+      const timing = this.deps.hub.linkTiming(m.droneId);
+      // What was sent to the members before it may have changed who flies as planned.
+      const outside = this.outsiders(op);
+      const yielders = this.yieldersTo(op, m);
+      const out = (id: string) => outside.has(id) && !yielders.has(id);
+      // On its way on, also the members that may have flown past it (see `MemberRt.passers`).
+      const passers = this.passersOf(op, m);
+      const ahead = (id: string) => out(id) || !!passers?.has(id);
+      const holding = op.ways.holding(m.droneId);
+      // Flying on with its mission: it gives way where its way on is not clear.
+      if (t.mode === 'MISSION' && !holding && (m.state === 'flying' || (m.state === 'returning' && !!m.owed))) {
+        const vol = op.ways.volume(m.droneId, 'resume', timing);
+        const by = vol ? op.ways.blockerOf(vol, ahead) : null;
+        if (by) changed = this.giveWay(op, m, by, timing) || changed;
+        else if (m.deferred?.startsWith(GIVES_WAY)) changed = this.undefer(m) || changed;
+        continue;
+      }
+      // Given way while the operation runs: on it goes once its way on is clear.
+      if (m.yielding && m.state === 'paused' && op.state === 'running') {
+        const vol = op.ways.volume(m.droneId, 'resume', timing);
+        const by = vol ? op.ways.blockerOf(vol, ahead) : null;
+        if (by) {
+          // Said anew as what it waits for changes – also once a message of its own (moved, in the
+          // way) is done with.
+          const text = this.yieldText(op, by, 'paused', m);
+          if (by.id !== m.yielding || ((!m.message || m.message.startsWith(GIVES_WAY)) && m.message !== text)) {
+            m.yielding = by.id;
+            m.message = text;
+            changed = true;
+          }
+        } else if (vol) {
+          m.yielding = null;
+          if (m.message?.startsWith(GIVES_WAY)) m.message = null;
+          changed = true;
+          void this.command(op, m, 'mission_resume', 'flying', {}, 'resume', vol).then((ok) => {
+            if (ok) this.goneOn(op, m);
+            else this.notTaken(op, m, 'Resume refused');
+            this.changed(op);
+          });
+          continue;
+        }
+      }
+      // Flying home, or to its return altitude: held where its way is not clear, its step owed again.
+      if (m.state === 'returning' && !m.owed && t.mode === 'GUIDED' && !holding && (op.homeward === 'climb' || op.homeward === 'home')) {
+        const by = op.ways.threats(m.droneId, out)[0];
+        if (by) changed = this.holdHomeward(op, m, by, timing) || changed;
+        continue;
+      }
+      if (!holding) continue;
+      // Holding: moved out of the way of one that may come within reach – one not flying as planned
+      // itself also out of the way of members that cannot be told to keep clear of it.
+      const offPlan = !!m.yielding || !!m.aside || m.leftBehind || (op.state === 'running' && m.state === 'paused');
+      const threats = op.ways.threats(m.droneId, (id) => out(id) || (offPlan && this.cannotGiveWay(op, id)));
+      // Those it keeps clear of that fly on along their routes by where it holds may fly past it –
+      // one that cannot be told to keep clear of it, or one not flying as planned (a pause it has not
+      // taken, say): see `MemberRt.passers`.
+      for (const x of threats) {
+        const y = op.members.find((z) => z.droneId === x.id);
+        if (y && !MEMBER_FINAL.has(y.state) && op.ways.comesBy(x.id, m.droneId)) (m.passers ??= new Set()).add(x.id);
+      }
+      if (threats.length) {
+        const by = threats[0]!;
+        const z = op.ways.freeAltitude(
+          m.droneId,
+          threats.map((x) => x.id),
+          timing,
+          { min: ASIDE_FLOOR_M, max: m.ceilingM ?? 115 },
+        );
+        if (z !== null) changed = this.moveAside(op, m, z, by, t, timing) || changed;
+        else if (m.stuck !== by.id) {
+          m.stuck = by.id;
+          m.message = `${IN_THE_WAY} ${by.name}: within ${SWARM_MIN_SEPARATION_M} m of where it may go${this.why(op, by)} – no height on the spot is clear of it and of the others: take ${m.name} over and fly it clear, or land it`;
+          this.deps.notifications.create(op.orgId, {
+            level: 'warning',
+            category: 'swarm',
+            code: 'swarm_member_in_way',
+            droneId: m.droneId,
+            title: 'Swarm drone in the way',
+            message: `${m.name} in "${op.name}" holds within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may fly${this.why(op, by)}, and no height on the spot is clear: take it over and fly it clear, or land it.`,
+            data: { swarmId: op.id },
+          });
+          changed = true;
+        }
+        continue;
+      }
+      if (m.stuck) {
+        m.stuck = null;
+        if (m.message?.startsWith(IN_THE_WAY)) m.message = null;
+        changed = true;
+      }
+      // Moved out of the way, its place clear again: back there – to its hold, or where it was paused
+      // (on the way home its next step takes it on).
+      const a = m.aside;
+      if (a && !a.back && (m.state === 'waiting' || m.state === 'paused')) {
+        const loiter = m.state === 'waiting' && m.holds.some((h) => h.ordinal === m.waitingAt);
+        const to = { lat: t.lat, lon: t.lon, alt: a.from };
+        const target: Target | undefined = loiter ? undefined : { to };
+        const vol = op.ways.volume(m.droneId, loiter ? 'resume' : 'goto', timing, 0, target);
+        if (!vol || op.ways.blocker(vol)) continue;
+        a.back = true;
+        m.message = `${MOVED} back: ${loiter ? 'to its sync point' : `to ${Math.round(a.from)} m, where it was paused`} – its place is clear again`;
+        changed = true;
+        const sent = loiter ? this.command(op, m, 'mission_resume', m.state, {}, 'resume', vol) : this.command(op, m, 'goto', m.state, to, 'goto', vol);
+        void sent.then((ok) => {
+          if (!ok) {
+            if (m.aside === a) a.back = false;
+            this.notTaken(op, m, 'Move back refused');
+          }
+          this.changed(op);
+        });
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * A member flying on with its mission whose way on comes within `SWARM_MIN_SEPARATION_M` of where
+   * `by` – not flying with it as planned – may go gives way: it is paused (on the way home: it holds
+   * until its step is sent) – once stopping keeps it that far from where the others may go, or flying
+   * on would take it nearer to where one may have stopped (see `advance`). Returns whether that
+   * changed anything.
+   */
+  private giveWay(op: SwarmRt, m: MemberRt, by: { id: string; name: string }, timing: LinkTiming | null): boolean {
+    const vol = op.ways.volume(m.droneId, 'pause', timing);
+    if (!vol) return false;
+    const stop = op.ways.blockerOf(vol);
+    if (stop && !op.ways.nearerOnward(vol, timing)) {
+      return this.holdBack(
+        m,
+        `${GIVES_WAY} ${by.name} once it can stop: its way on comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go${this.why(op, by)}, stopping now within ${SWARM_MIN_SEPARATION_M} m of where ${stop.name} may go – it flies on until then`,
+      );
+    }
+    m.deferred = null;
+    // The pause it was owed (the operation paused) is this one.
+    if (m.owed === 'pause') this.setOwed(op, m, null);
+    if (op.state === 'running') {
+      m.yielding = by.id;
+      m.message = this.yieldText(op, by, 'paused', m);
+    } else if (op.state === 'returning') {
+      m.yielding = by.id;
+      m.message = `${GIVES_WAY} ${by.name}: paused where its way on comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go${this.why(op, by)} – ${DEFERRED[m.owed ?? 'land'].toLowerCase()} once that is clear`;
+    } else m.message = null;
+    const next: SwarmMemberState = m.state === 'returning' ? 'returning' : 'paused';
+    // Refused, it leaves the operation (see `notTaken`). Not answered as its data link was lost, it may
+    // have taken it: it is still taken to give way – judged by its mode once it is back (see `relinked`).
+    void this.command(op, m, 'mission_pause', next, {}, 'pause', vol).then((ok) => {
+      if (!ok) this.notTaken(op, m, 'Pause refused');
+      this.changed(op);
+    });
+    return true;
+  }
+
+  /**
+   * A member flying home – or to its return altitude – whose way comes within
+   * `SWARM_MIN_SEPARATION_M` of where `by` may go is held (once stopping is clear, see `giveWay`),
+   * and sent its step again once that is clear (see `advance`). Returns whether that changed anything.
+   */
+  private holdHomeward(op: SwarmRt, m: MemberRt, by: { id: string; name: string }, timing: LinkTiming | null): boolean {
+    const vol = op.ways.volume(m.droneId, 'hold', timing);
+    if (!vol) return false;
+    const stop = op.ways.blockerOf(vol);
+    if (stop && !op.ways.nearerOnward(vol, timing)) {
+      return this.holdBack(
+        m,
+        `${GIVES_WAY} ${by.name} once it can stop: its way comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go${this.why(op, by)}, stopping now within ${SWARM_MIN_SEPARATION_M} m of where ${stop.name} may go – it flies on until then`,
+      );
+    }
+    const step = op.homeward as HomewardStep;
+    m.homewardReady = false;
+    this.setOwed(op, m, step);
+    m.yielding = by.id;
+    m.deferred = null;
+    m.message = `${GIVES_WAY} ${by.name}: held where its way comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go${this.why(op, by)} – ${DEFERRED[step].toLowerCase()} once that is clear`;
+    void this.command(op, m, 'hold', 'returning', {}, 'hold', vol).then((ok) => {
+      if (!ok) this.notTaken(op, m, 'Hold refused', step);
+      this.changed(op);
+    });
+    return true;
+  }
+
+  /**
+   * A member holding where `by` may come within `SWARM_MIN_SEPARATION_M` is moved on the spot to `z`
+   * (see `SwarmWays.freeAltitude`); on the way home its step is owed again – sent from there once
+   * clear. Said to the operator. Returns whether that changed anything.
+   */
+  private moveAside(op: SwarmRt, m: MemberRt, z: number, by: { id: string; name: string }, t: Telemetry, timing: LinkTiming | null): boolean {
+    const vol = op.ways.volume(m.droneId, 'climb', timing, 0, { alt: z });
+    if (!vol) return false;
+    const up = z > t.altRel;
+    const homeward = m.state === 'returning';
+    const a = { alt: z, from: m.aside?.from ?? t.altRel, seq: m.seq, by: by.id, back: false };
+    m.aside = a;
+    // It goes back there: none flies on past it meanwhile (on the way home its next step takes it on).
+    op.ways.keepPlace(m.droneId, homeward ? null : { from: a.from, to: z });
+    m.stuck = null;
+    m.deferred = null;
+    if (homeward) {
+      m.homewardReady = false;
+      if (!m.owed) this.setOwed(op, m, op.homeward ?? 'land');
+    }
+    m.message = `${MOVED} ${up ? 'up' : 'down'} to ${Math.round(z)} m, out of where ${by.name} may go${this.why(op, by)} – ${homeward ? 'its way home goes on from there once that is clear' : 'it goes back once its place is clear'}`;
+    void this.command(op, m, 'goto', m.state, { lat: t.lat, lon: t.lon, alt: z }, 'climb', vol).then((ok) => {
+      // Refused, it leaves the operation (see `notTaken`); unanswered as its data link was lost, it
+      // may have taken it: it goes back once its place is clear, as one that did.
+      if (!ok) this.notTaken(op, m, 'Move out of the way refused');
+      this.changed(op);
+    });
+    this.deps.notifications.create(op.orgId, {
+      level: 'warning',
+      category: 'swarm',
+      code: 'swarm_member_moved',
+      droneId: m.droneId,
+      title: 'Swarm drone moved out of the way',
+      message: `${m.name} in "${op.name}" was moved ${up ? 'up' : 'down'} to ${Math.round(z)} m, out of where ${by.name} may fly${this.why(op, by)}.`,
+      data: { swarmId: op.id },
+    });
+    return true;
+  }
+
+  /** No longer moved out of another's way (see `protect`) – nor does it go back to its place. */
+  private unaside(op: SwarmRt, m: MemberRt): void {
+    m.aside = null;
+    op.ways.keepPlace(m.droneId, null);
+  }
+
+  /**
+   * A member moved out of another's way set going with its mission from there (its way on clear): it
+   * does not go back to its place – nor says it does. It counts as moved until its mission has moved
+   * on (see `asideDone`).
+   */
+  private goneOn(op: SwarmRt, m: MemberRt): void {
+    const a = m.aside;
+    if (!a) return;
+    a.back = true;
+    op.ways.keepPlace(m.droneId, null);
+    if (m.message?.startsWith(MOVED)) m.message = null;
+  }
+
+  /** A member moved out of another's way is back (see `protect`): at its hold again, back where it was paused, or its mission moved on. */
+  private asideDone(op: SwarmRt, m: MemberRt, t: Telemetry): boolean {
+    const a = m.aside;
+    if (!a) return false;
+    if (m.seq > a.seq) return true;
+    if (!op.ways.holding(m.droneId)) return false;
+    if (t.mode === 'MISSION') return true;
+    return a.back && Math.abs(t.altRel - a.from) < 1.5;
+  }
+
+  /**
+   * The operator leaves out a drone of the operation whose data link is lost – they know where it is
+   * (landed, or out of the way): the others no longer wait for it, nor keep clear of where it may fly,
+   * until it is heard from again (see `SwarmWays.forget`). A member leaves the operation. After the
+   * operation ended, the drones still released by it no longer keep clear of it (see `releaseHold`).
+   */
+  leaveOut(orgId: string, swarmId: string, actor: SwarmActor, droneId: string): SwarmDto {
+    const op = this.ops.get(swarmId);
+    if (op && op.orgId === orgId) {
+      const m = op.members.find((x) => x.droneId === droneId);
+      if (!m) throw notFound('Swarm member');
+      if (op.ways.leftOut(droneId)) throw conflict(`${m.name} is left out already – the others no longer wait for it, nor keep clear of where it may fly`);
+      if (!this.unheard(op, droneId)) throw conflict(`${m.name} has its data link – take it over instead of leaving it out`);
+      for (const g of this.groups) g.forget(droneId);
+      audit(this.deps.db, orgId, actor.id, 'swarm.leave_out', op.id, { droneId });
+      if (!MEMBER_FINAL.has(m.state)) this.detach(op, m, `Left out by ${actor.name}: no data link – the others no longer wait for it, nor keep clear of where it may fly`, true);
+      else {
+        m.message = leftOutSaid(m.message, actor.name);
+        this.protect(op);
+        this.changed(op);
+      }
+      return this.dto(op);
+    }
+    if (!this.deps.db.get('SELECT 1 FROM swarm_operations WHERE id = ? AND org_id = ?', swarmId, orgId)) throw notFound('Swarm operation');
+    // Ended: its other drones still released keep clear of the drone until it is left out.
+    const g = [...this.released].find(([id, r]) => id !== droneId && r.swarmId === swarmId && r.orgId === orgId && r.ways.has(droneId))?.[1].ways;
+    if (!g) throw conflict('The swarm operation has ended – none of its drones waits for this one');
+    if (g.leftOut(droneId)) throw conflict('It is left out already – the drones of the operation no longer keep clear of where it may fly');
+    if (this.deps.hub.isOnline(droneId) && !g.unheard(droneId)) throw conflict('It has its data link – take it over instead of leaving it out');
+    for (const w of this.groups) w.forget(droneId);
+    audit(this.deps.db, orgId, actor.id, 'swarm.leave_out', swarmId, { droneId });
+    // As the ended operation shows it: left out.
+    const row = this.deps.db.get<{ members: string }>('SELECT members FROM swarm_operations WHERE id = ?', swarmId);
+    const members = parseJson<SwarmMemberDto[]>(row?.members, []);
+    const x = members.find((y) => y.droneId === droneId);
+    if (x) {
+      x.message = leftOutSaid(x.message, actor.name);
+      // The others no longer wait for it.
+      for (const y of members) if (y !== x && y.message) y.message = notWaitingFor(y.message, x.name);
+      this.deps.db.run('UPDATE swarm_operations SET members = ?, updated_at = ? WHERE id = ?', JSON.stringify(members), nowIso(), swarmId);
+    }
+    const dto = this.get(orgId, swarmId);
+    if (x) this.deps.hub.broadcast(orgId, { type: 'swarm', swarm: dto });
+    return dto;
   }
 
   // =======================================================================================
@@ -1086,9 +1831,25 @@ export class SwarmService {
     return null;
   }
 
-  /** A command of a user the member accepted (see `guardCommand`): it is out of the operation. */
-  private onCommanded(droneId: string, user: { id: string; name: string }, command: string, sent: { params: { mode?: string }; stops: number }): void {
+  /**
+   * A command of a user the member accepted (see `guardCommand`): it is out of the operation. Where
+   * it takes the drone counts in the ways of the operations it flies or flew in (as a command it has
+   * taken, see `SwarmWays.sent`), and their members keep clear of it (see `protect`).
+   */
+  private onCommanded(droneId: string, user: { id: string; name: string }, command: string, sent: { params: CommandParams; stops: number }): void {
     if (command === 'camera_photo') return;
+    const t = this.deps.hub.telemetryOf(droneId);
+    const kind = pilotManeuver(command, sent.params, !!t?.inAir);
+    if (kind) {
+      const p = sent.params;
+      const to = kind === 'goto' && p.lat !== undefined && p.lon !== undefined ? { lat: p.lat, lon: p.lon, alt: p.alt ?? t?.altRel ?? 0 } : undefined;
+      const timing = this.deps.hub.linkTiming(droneId);
+      for (const g of this.groups) {
+        if (!g.has(droneId)) continue;
+        const vol = g.volume(droneId, kind, timing, 0, to ? { to } : undefined);
+        g.answered(droneId, g.sent(droneId, kind, vol?.all ?? [], to), true);
+      }
+    }
     const op = this.opOf(droneId);
     const m = op?.members.find((x) => x.droneId === droneId);
     if (op && m && !MEMBER_FINAL.has(m.state) && !FINAL.has(op.state) && op.state !== 'uploading') this.detach(op, m, `${user.name} sent "${command.replace(/_/g, ' ')}" to it`);
@@ -1098,17 +1859,24 @@ export class SwarmService {
     const rel = this.released.get(droneId);
     const fliesMission = command === 'mission_start' || command === 'mission_resume' || (command === 'set_mode' && sent.params.mode === 'MISSION');
     if (rel && fliesMission) rel.stops = Math.max(rel.stops, sent.stops);
-    // A member flies it now: what the ended operation still owed it (its way home, the landing) is not sent.
-    if (rel) rel.owed = null;
+    // A member flies it now: what the ended operation still owed it (its way home, the landing, its
+    // way on from where it was paused) is not sent.
+    if (rel) {
+      rel.owed = null;
+      rel.resume = false;
+      rel.goingAt = null;
+    }
+    for (const o of [...this.ops.values()]) if (o.ways.has(droneId)) this.protect(o);
   }
 
   /**
    * True when both drones fly as one operation (the UTM monitor keeps them apart by the swarm's
    * separation, not the fleet's): members of the same running operation – or drones that left the
-   * same operation in the air (it was ended, or they left it) and still fly its mission, or are owed
-   * their way home by it: their holds are released, and their way home sent, only where that keeps
-   * them clear of where the others may go (see `releaseHold`). One a member flies since (any mode but
-   * MISSION – a pilot's, its own failsafe's) is on its own.
+   * same operation in the air (it was ended, or they left it) and still fly its mission (also one
+   * just set going by it that still says it holds: see `goingAt`), are still to be set going by it,
+   * or are owed their way home by it: their holds are released, they are set going, and their way
+   * home is sent, only where that keeps them clear of where the others may go (see `releaseHold`).
+   * One a member flies since (any mode but MISSION – a pilot's, its own failsafe's) is on its own.
    */
   sameOperation(a: string, b: string): boolean {
     const x = this.flownWith(a);
@@ -1121,8 +1889,11 @@ export class SwarmService {
     const m = op?.members.find((x) => x.droneId === droneId);
     if (op && m && !MEMBER_FINAL.has(m.state)) return op.ways;
     const rel = this.released.get(droneId);
-    if (rel && (rel.owed || this.deps.hub.droneState(droneId)?.telemetry?.mode === 'MISSION')) return rel.ways;
-    return null;
+    if (!rel) return null;
+    const mode = this.deps.hub.droneState(droneId)?.telemetry?.mode;
+    // Set going by it, still holding by what it says (from before it took that – see `goingAt`).
+    const going = rel.goingAt !== null && mode === 'HOLD' && Date.now() - rel.goingAt < MODE_GRACE_MS;
+    return rel.owed || rel.resume || going || mode === 'MISSION' ? rel.ways : null;
   }
 
   /** The running operation a drone belongs to (its mission is the operation's). */
@@ -1141,45 +1912,82 @@ export class SwarmService {
    * at its next sync point (an unlimited loiter), where the others wait for it (see `evaluate`); on
    * its way home the others wait for it at their next step (see `homewardNext`). It is sent nothing
    * until it is back (see `relinked`) – its own failsafe may still take it out (it leaves the
-   * operation then). Said once; the operator decides if it does not come back.
+   * operation then). Said once; the operator decides if it does not come back. Heard from again by
+   * the time its link counts as lost (`back`, see `command`), it is not said to be lost.
    */
-  private onLinkLost(droneId: string, silent = false): void {
+  private onLinkLost(droneId: string, silent = false, back = false): void {
     const op = this.opOf(droneId);
     const m = op?.members.find((x) => x.droneId === droneId);
     if (!op || !m || MEMBER_FINAL.has(m.state) || FINAL.has(op.state) || op.state === 'uploading' || op.state === 'ready') return;
     // Lost already (it went silent and its connection has closed since, or it is back and not
-    // judged yet): said once.
-    const again = m.linkLost;
+    // judged yet): said once – not said yet if it was heard from again by then (see
+    // `MemberRt.heardAgain`): lost again now, it is said to be.
+    const again = m.linkLost && !m.heardAgain;
     m.linkLost = true;
     m.linkBack = false;
     m.silent = silent;
-    if (!again) m.lostAt = Date.now();
     if (again) {
       this.changed(op);
       return;
     }
+    m.heardAgain = back;
+    // Heard from again already: what it said since then came through (see `onTelemetry`).
+    m.lostAt = back ? m.quietEnded : Date.now();
+    m.message = this.lostMessage(op, m);
+    // The others keep clear of where it may fly now – held, its own failsafe may fly it home.
+    this.protect(op);
+    if (back) {
+      this.changed(op);
+      return;
+    }
     const what = this.whileLost(op, m);
-    m.message = `${LINK_LOST} – ${what}`;
     this.deps.notifications.create(op.orgId, {
       level: 'warning',
       category: 'swarm',
       code: 'swarm_member_link_lost',
       droneId: m.droneId,
       title: 'Swarm drone lost its data link',
-      message: `${m.name} in "${op.name}": data link lost – ${what}. The others keep at least ${SWARM_MIN_SEPARATION_M} m from where it may fly; return all home, land all or end the operation if it does not come back.`,
+      message: `${m.name} in "${op.name}": data link lost – ${what}. ${this.keptClear(op, m)} ${UNTIL_LEFT_OUT}`,
       data: { swarmId: op.id },
     });
     this.changed(op);
   }
 
+  /** What the other members do to keep clear of where a member not flying with them may go (see `protect`), as said to the operator. */
+  private keptClear(op: SwarmRt, m: MemberRt): string {
+    const fs = op.ways.mayFailsafe(m.droneId);
+    const moved = op.members.filter((x) => x.aside?.by === m.droneId);
+    const yielded = op.members.filter((x) => x.yielding === m.droneId);
+    const stuck = op.members.filter((x) => x.stuck === m.droneId);
+    const done = [
+      moved.length ? `${names(moved)} ${moved.length === 1 ? 'was' : 'were'} moved out of ${fs ? 'its way home' : 'its way'}` : '',
+      yielded.length ? `${names(yielded)} ${yielded.length === 1 ? 'gives' : 'give'} way to it` : '',
+      stuck.length ? `${names(stuck)} could not be moved out of its way – take ${stuck.length === 1 ? 'it' : 'them'} over and fly ${stuck.length === 1 ? 'it' : 'them'} clear` : '',
+    ].filter(Boolean);
+    if (fs) {
+      return `Holding, its own failsafe may fly it home (a PX4 drone does after 10 s without its data link): ${done.length ? done.join('; ') : `none of the others is within ${SWARM_MIN_SEPARATION_M} m of its way home`}.`;
+    }
+    return `The others keep at least ${SWARM_MIN_SEPARATION_M} m from where it may fly${done.length ? ` – ${done.join('; ')}` : ''}.`;
+  }
+
   /**
-   * A command of the operation went unanswered while nothing new came from the member either – or
-   * nothing new came from it for `SILENT_MS` (see `checkSilent`): its data link counts as lost,
-   * though its connection has not closed (see `MemberRt.silent`).
+   * A command of the operation went unanswered while nothing new came from the member either (or
+   * for a while as it was on its way – see `quietSince`) – or nothing new came from it for
+   * `SILENT_MS` (see `checkSilent`): its data link counts as lost, though its connection has not
+   * closed (see `MemberRt.silent`). Heard from again by now (`back`), it is where it says it is: its
+   * way as before (see `SwarmWays.heard`).
    */
-  private lostSilently(droneId: string): void {
-    for (const g of this.groups) g.linkLost(droneId);
-    this.onLinkLost(droneId, true);
+  private lostSilently(droneId: string, back = false): void {
+    if (!back) for (const g of this.groups) g.linkLost(droneId);
+    this.onLinkLost(droneId, true, back);
+  }
+
+  /**
+   * Whether nothing new came from the member for `QUIET_MS` or more at some time since `t`: it is
+   * that quiet now, or it was heard from again after such a spell since (see `MemberRt.quietEnded`).
+   */
+  private quietSince(m: MemberRt, t: number): boolean {
+    return m.quietEnded > t || (this.deps.hub.quietFor(m.droneId) ?? 0) >= QUIET_MS;
   }
 
   /**
@@ -1190,12 +1998,28 @@ export class SwarmService {
    */
   private checkSilent(): void {
     const now = Date.now();
-    const quiet = (droneId: string) => (this.deps.hub.quietFor(droneId, now) ?? 0) >= SILENT_MS;
+    const quiet = (droneId: string) => this.deps.hub.quietFor(droneId, now) ?? 0;
     for (const op of [...this.ops.values()]) {
       if (op.state !== 'running' && op.state !== 'paused' && op.state !== 'returning') continue;
-      for (const m of op.members) if (!MEMBER_FINAL.has(m.state) && !this.linkDown(m) && quiet(m.droneId)) this.lostSilently(m.droneId);
+      for (const m of op.members) {
+        if (!this.deps.hub.isOnline(m.droneId)) continue;
+        const q = quiet(m.droneId);
+        // Quiet a while: the others keep clear of where its own failsafe may fly it home already –
+        // before its link counts as lost (see `QUIET_MS`).
+        if (q >= QUIET_MS) for (const g of this.groups) g.linkQuiet(m.droneId);
+        if (q < SILENT_MS) continue;
+        if (MEMBER_FINAL.has(m.state)) for (const g of this.groups) g.linkLost(m.droneId);
+        // (Heard from again after its link counted as lost, silent again before it was judged: said now.)
+        else if (!this.linkDown(m) || m.heardAgain) this.lostSilently(m.droneId);
+      }
+      // Members out of the way of those not flying with them as planned (and back once clear).
+      if (this.ops.get(op.id) === op) this.protect(op);
     }
-    for (const id of this.released.keys()) if (quiet(id)) for (const g of this.groups) g.linkLost(id);
+    for (const id of this.released.keys()) {
+      const q = quiet(id);
+      if (q >= QUIET_MS) for (const g of this.groups) g.linkQuiet(id);
+      if (q >= SILENT_MS) for (const g of this.groups) g.linkLost(id);
+    }
   }
 
   /**
@@ -1211,9 +2035,10 @@ export class SwarmService {
     m.linkLost = false;
     m.linkBack = false;
     m.silent = false;
+    m.heardAgain = false;
     const doubt = m.inDoubt;
     m.inDoubt = null;
-    if (m.message?.startsWith(LINK_LOST)) m.message = null;
+    if (m.message?.startsWith(LINK_LOST) || m.message?.startsWith(LINK_WAS_LOST)) m.message = null;
     if (m.state === 'returning') {
       const step = m.owed;
       this.setOwed(op, m, null);
@@ -1245,6 +2070,8 @@ export class SwarmService {
     if (doubt === 'mission_pause' && t.mode !== 'HOLD' && (m.state === 'paused' || m.state === 'waiting')) {
       m.state = 'flying';
       m.waitingAt = null;
+      // Nor does it give way (if that pause was to): it is judged again as it flies (see `protect`).
+      m.yielding = null;
     }
     // A resume it did not take (paused, it still holds where it is): the others went on – they wait
     // for it at their next sync point, the operator decides.
@@ -1311,17 +2138,20 @@ export class SwarmService {
     if (!active.length) return false;
     let changed = false;
     const inOp = new Set(active.map((m) => m.droneId));
-    // Its way on is clear of where the drones that left the operation may go (the members go on
-    // together as planned); held back, it is tried again a little later.
+    const outside = this.outsiders(op);
+    // Its way on is clear of where the drones that left the operation – or do not fly with the others
+    // as planned (see `outsiders`), or may have flown past it (see `MemberRt.passers`) – may go (the
+    // members go on together as planned); held back, it is tried again a little later.
     const clear = (ms: MemberRt[]): boolean => {
       if (op.state !== 'running') return true;
       if (Date.now() < op.gateUntil) return false;
       for (const m of ms) {
         const vol = op.ways.volume(m.droneId, 'resume', this.deps.hub.linkTiming(m.droneId));
-        const by = vol ? op.ways.blocker(vol, (id) => !inOp.has(id)) : null;
+        const passers = this.passersOf(op, m);
+        const by = vol ? op.ways.blockerOf(vol, (id) => !inOp.has(id) || (id !== m.droneId && outside.has(id)) || !!passers?.has(id)) : null;
         if (!by) continue;
         op.gateUntil = Date.now() + 250;
-        const text = `Holds at its sync point until its way on is at least ${SWARM_MIN_SEPARATION_M} m from where ${by} may go`;
+        const text = `Holds at its sync point until its way on is at least ${SWARM_MIN_SEPARATION_M} m from where ${by.name} may go${this.why(op, by, m)}`;
         if (m.deferred !== text) {
           m.deferred = text;
           m.message = text;
@@ -1348,7 +2178,8 @@ export class SwarmService {
     };
     const isHold = (m: MemberRt, ordinal: number) => m.holds.some((h) => h.ordinal === ordinal);
     const k = active[0]!.waitingAt;
-    if (k !== null && active.every((m) => m.state === 'waiting' && m.waitingAt === k) && active.every((m) => isHold(m, k))) {
+    // Every one there – none moved out of another's way (it goes back first, see `protect`).
+    if (k !== null && active.every((m) => m.state === 'waiting' && m.waitingAt === k && !m.aside) && active.every((m) => isHold(m, k))) {
       // Paused meanwhile: they wait for "Resume all" (they hold there by themselves).
       if (op.state === 'running' && !active.every((m) => this.reachable(m))) return false;
       if (!clear(active)) return changed;
@@ -1367,7 +2198,7 @@ export class SwarmService {
     }
     for (const m of active) {
       const w = m.waitingAt;
-      if (m.state !== 'waiting' || w === null) continue;
+      if (m.state !== 'waiting' || w === null || m.aside) continue;
       if (isHold(m, w)) {
         if (!active.some((x) => x.syncPassed > w + 1 || (x.syncPassed === w + 1 && x.waitingAt !== w))) continue;
         // The others have left it. It took its release there – it only took it back to its loiter
@@ -1423,6 +2254,10 @@ export class SwarmService {
     // Where any drone of it goes may clear what a member is owed (see `advance`).
     if (op && Date.now() - op.advancedAt >= ADVANCE_MS && op.members.some((x) => x.owed && !MEMBER_FINAL.has(x.state))) void this.advance(op);
     if (!op || !m || MEMBER_FINAL.has(m.state)) return;
+    // Heard from again after a quiet spell (see `quietSince`).
+    const heard = Date.now();
+    if (m.heardAt !== null && heard - m.heardAt >= QUIET_MS) m.quietEnded = heard;
+    m.heardAt = heard;
     m.inAir = t.inAir;
     if (t.inAir) m.airborne = true;
     if (op.state !== 'running' && op.state !== 'paused' && op.state !== 'returning') return;
@@ -1435,8 +2270,16 @@ export class SwarmService {
       // its wait is over) – whether it took it is then told by what it says.
       if (!m.linkBack || this.deps.hub.dataLate(droneId) || m.awaiting) return;
       this.relinked(op, m, t);
+      // Back: those moved out of where its own failsafe might have flown it go back once clear.
+      this.protect(op);
       this.changed(op);
       if (MEMBER_FINAL.has(m.state) || !this.ops.has(op.id)) return;
+    }
+    // Back where it was moved out of another's way from (see `protect`).
+    if (m.aside && this.asideDone(op, m, t)) {
+      this.unaside(op, m);
+      if (m.message?.startsWith(MOVED)) m.message = null;
+      this.changed(op);
     }
     // Members held for one that could not be reached (its data link lost, its data old): released
     // once every one can be.
@@ -1484,6 +2327,8 @@ export class SwarmService {
     if (Date.now() - m.commandAt < MODE_GRACE_MS) return;
     // Waiting drones hold in HOLD mode, or in MISSION mode at a loiter of their own.
     const expected = m.state === 'flying' ? ['MISSION', 'TAKEOFF'] : m.holds.some((h) => h.index === m.seq) ? ['HOLD', 'MISSION'] : ['HOLD'];
+    // Moved out of another's way, or back, by the operation (see `protect`): until it is set going.
+    if (m.guided) expected.push('GUIDED');
     // Mission finished (hold at the end) or returning by the mission's own RTL item.
     if (m.seq >= m.total && ['HOLD', 'RTL', 'LAND'].includes(t.mode)) return;
     if (m.state === 'flying' && (t.mode === 'RTL' || t.mode === 'LAND') && m.syncPassed >= m.syncTotal && m.seq >= m.total - 1) return;
@@ -1512,8 +2357,39 @@ export class SwarmService {
     }
     if (op.homeward === 'land') return;
     const home = m.home ?? t;
-    if (!m.homewardReady) m.homewardReady = op.homeward === 'climb' ? Math.abs(t.altRel - alt) < 1.5 : haversineDistance(t, home) < 3 && Math.abs(t.altRel - alt) < 1.5;
+    if (!m.homewardReady && !m.aside) m.homewardReady = op.homeward === 'climb' ? Math.abs(t.altRel - alt) < 1.5 : haversineDistance(t, home) < 3 && Math.abs(t.altRel - alt) < 1.5;
     this.homewardNext(op);
+    if (this.homewardWait(op)) this.changed(op);
+  }
+
+  /**
+   * On the way home: the operation's message names the members whose step is held up (their own
+   * messages say why), and those at the step already say whom they wait for. Returns whether that
+   * changed.
+   */
+  private homewardWait(op: SwarmRt): boolean {
+    if (op.state !== 'returning') return false;
+    const going = op.members.filter((x) => x.state === 'returning');
+    const base = op.homeward === 'climb' ? 'Climbing to separate return altitudes' : op.homeward === 'home' ? 'Flying home, each drone at its own altitude' : op.homeward === 'land' ? 'Landing' : 'Landing where they are';
+    const held = going.filter((x) => x.owed && (x.deferred || this.linkDown(x)));
+    const text = held.length ? `${base} – ${names(held)} ${held.length === 1 ? 'is' : 'are'} held up (see ${held.length === 1 ? 'its' : 'their'} message)` : base;
+    let changed = false;
+    if (op.message !== text && (op.message === null || op.message.startsWith(base))) {
+      op.message = text;
+      changed = true;
+    }
+    if (op.homeward !== 'climb' && op.homeward !== 'home') return changed;
+    const late = going.filter((x) => !x.homewardReady || x.owed);
+    for (const x of going) {
+      if (!x.homewardReady || x.owed) continue;
+      const wait = late.length ? `${op.homeward === 'climb' ? AT_RETURN_ALT : ABOVE_HOME} – waits for ${names(late)} before ${op.homeward === 'climb' ? 'flying home' : 'landing'}` : null;
+      const mine = x.message === null || x.message.startsWith(AT_RETURN_ALT) || x.message.startsWith(ABOVE_HOME);
+      if (mine && x.message !== wait) {
+        x.message = wait;
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   /** Starts the next step of "return all home" once every member still taking part is ready. */
@@ -1544,6 +2420,8 @@ export class SwarmService {
       this.prune();
       return;
     }
+    // Set going: it says so now (see `goingAt`).
+    if (rel.goingAt !== null && t.mode !== 'HOLD') rel.goingAt = null;
     // Ended on its way home, or owed the landing: told so once it can be (its data new) and that is
     // clear of where the other drones of its operation may go – tried again a second later. A
     // member's command since takes it over (see `onCommanded`).
@@ -1565,6 +2443,36 @@ export class SwarmService {
           this.released.delete(droneId);
           this.prune();
         }
+      });
+      return;
+    }
+    // Paused as the operation ended: set going once its way on is clear of where the other drones of
+    // its operation may go – tried again a little later – unless told to stop since (by a member: it
+    // stays where it is). Refused, it stays where it is as well.
+    if (rel.resume) {
+      if (this.deps.hub.stopsSentTo(droneId) !== rel.stops) {
+        rel.resume = false;
+        return;
+      }
+      // Its pause never taken (sent as its link was lost, it flew on with its mission – to its next
+      // hold): there is nothing to set going – its holds are released as the others' are (below).
+      if (!rel.pending && t.mode === 'MISSION' && !this.deps.hub.dataLate(droneId) && !this.deps.hub.stopUnanswered(droneId)) rel.resume = false;
+    }
+    if (rel.resume) {
+      if (rel.pending || Date.now() - rel.triedAt < 250 || t.mode !== 'HOLD' || this.deps.hub.dataLate(droneId) || this.deps.hub.stopUnanswered(droneId)) return;
+      rel.triedAt = Date.now();
+      const vol = rel.ways.volume(droneId, 'resume', this.deps.hub.linkTiming(droneId));
+      if (!vol || rel.ways.blocker(vol)) return;
+      rel.pending = true;
+      const token = rel.ways.sent(droneId, 'resume', vol.all);
+      void this.deps.hub.sendCommand(rel.orgId, droneId, rel.actor, 'mission_resume', {}, null, { audit: false, swarm: true }).then((r) => {
+        rel.pending = false;
+        rel.triedAt = Date.now();
+        const ok = r.result === 'accepted' || r.result === 'completed' || r.result === 'in_progress';
+        const refused = r.delivered && this.deps.hub.isOnline(droneId) && r.result !== 'timeout';
+        rel.ways.answered(droneId, token, ok ? true : !r.delivered || refused ? false : null);
+        if (ok || refused) rel.resume = false;
+        if (ok) rel.goingAt = Date.now();
       });
       return;
     }
@@ -1615,20 +2523,22 @@ export class SwarmService {
 
   /**
    * Remembers a member leaving its operation in the air, for its holds ahead to be released – or,
-   * ended on its way home or owed the landing (`owed`), to be told so (see `releaseHold`).
-   * `releasedAt`: the hold (item) it was released from as the operation ended.
+   * ended on its way home or owed the landing (`owed`), to be told so; paused (`resume`), to be set
+   * going (see `releaseHold`). `releasedAt`: the hold (item) it was released from as the operation
+   * ended.
    */
-  private release(op: SwarmRt, m: MemberRt, opts: { owed?: 'rtl' | 'land'; releasedAt?: number } = {}): void {
+  private release(op: SwarmRt, m: MemberRt, opts: ReleaseOpts = {}): void {
     // Entries of drones never heard of again do not pile up.
     for (const [id, r] of this.released) if (Date.now() - r.at > 12 * 3_600_000) this.released.delete(id);
     // In the air: by its telemetry, or – its link just lost, the connection gone – by the last of it.
     const inAir = this.deps.hub.droneState(m.droneId)?.telemetry?.inAir ?? m.inAir;
-    if (!inAir || (!opts.owed && !m.holds.some((h) => h.index >= m.seq))) return;
+    if (!inAir || (!opts.owed && !opts.resume && !opts.going && !m.holds.some((h) => h.index >= m.seq))) return;
     // A stop sent by a member since the operation's own last stop of it is not forgotten (`MemberRt.stops`).
     const stops = m.stops ?? this.deps.hub.stopsSentTo(m.droneId);
     const released = opts.releasedAt ?? null;
     this.released.set(m.droneId, {
       orgId: op.orgId,
+      swarmId: op.id,
       actor: op.actor,
       holds: m.holds,
       seq: m.seq,
@@ -1640,6 +2550,8 @@ export class SwarmService {
       stops,
       ways: op.ways,
       owed: opts.owed ?? null,
+      resume: opts.resume ?? false,
+      goingAt: opts.going ? Date.now() : null,
       triedAt: 0,
     });
   }
@@ -1650,13 +2562,19 @@ export class SwarmService {
     if (op && m) this.detach(op, m, reason);
   }
 
-  private detach(op: SwarmRt, m: MemberRt, reason: string): void {
+  /** Member `m` leaves its operation (`reason`: why, as said to the operator) – `leftOut`: left out by the operator (see `leaveOut`). */
+  private detach(op: SwarmRt, m: MemberRt, reason: string, leftOut = false): void {
     if (MEMBER_FINAL.has(m.state) || FINAL.has(op.state)) return;
     m.state = 'detached';
     m.waitingAt = null;
     m.message = reason;
+    m.yielding = null;
+    this.unaside(op, m);
+    m.stuck = null;
     this.setOwed(op, m, null);
     this.release(op, m);
+    // The others keep clear of where it may go now (see `protect`).
+    this.protect(op);
     if (op.state !== 'ready' && op.state !== 'uploading') {
       this.deps.notifications.create(op.orgId, {
         level: 'warning',
@@ -1664,7 +2582,8 @@ export class SwarmService {
         code: 'swarm_member_detached',
         droneId: m.droneId,
         title: 'Drone left the swarm',
-        message: `${m.name} left "${op.name}": ${reason}. The other drones continue without waiting for it.`,
+        // Left out: the others no longer keep clear of it either (the reason says so).
+        message: leftOut ? `${m.name} left "${op.name}": ${reason}.` : `${m.name} left "${op.name}": ${reason}. The others no longer wait for it. ${this.keptClear(op, m)}`,
         data: { swarmId: op.id },
       });
     }
@@ -1673,11 +2592,15 @@ export class SwarmService {
     this.changed(op);
   }
 
-  private finish(op: SwarmRt, state: SwarmState, message: string, rel?: ReadonlyMap<MemberRt, { owed?: 'rtl' | 'land'; releasedAt?: number }>): void {
+  private finish(op: SwarmRt, state: SwarmState, message: string, rel?: ReadonlyMap<MemberRt, ReleaseOpts>): void {
     op.state = state;
     op.message = message;
-    // Nothing is owed by the operation any more (an ended one's way home: see `releaseHold`).
-    for (const m of op.members) op.ways.owes(m.droneId, false);
+    // Nothing is owed by the operation any more (an ended one's way home: see `releaseHold`) – nor
+    // does any go back to its place.
+    for (const m of op.members) {
+      op.ways.owes(m.droneId, false);
+      op.ways.keepPlace(m.droneId, null);
+    }
     for (const m of op.members) if (!MEMBER_FINAL.has(m.state)) this.release(op, m, rel?.get(m));
     for (const m of op.members) if (this.byDrone.get(m.droneId) === op.id) this.byDrone.delete(m.droneId);
     this.ops.delete(op.id);

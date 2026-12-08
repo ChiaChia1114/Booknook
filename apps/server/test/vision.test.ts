@@ -277,6 +277,10 @@ describe('live AI vision: detection, tracking and follow-me', () => {
     await waitFor(() => (s.ctx.hub.telemetryOf(droneId)?.altRel ?? 0) > 12, 20_000);
     expect((await pc('POST', `${org}/drones/${droneId}/ai`, { enabled: true })).statusCode).toBe(200);
     const obj = await findPerson((params) => command('goto', params));
+    // Her own gotos (finding the person: one or more, as the people walk on) are audited.
+    const auditedGotos = () => s.ctx.db.all("SELECT 1 FROM audit_log WHERE user_id = ? AND action = 'drone.command' AND details LIKE '%\"goto\"%'", pia.userId).length;
+    const ownGotos = auditedGotos();
+    expect(ownGotos).toBeGreaterThanOrEqual(1);
     const rec = recordCommands(s.ctx);
     expect((await pc('POST', `${org}/drones/${droneId}/ai/follow`, { trackId: obj.trackId, altM: 14 })).statusCode).toBe(200);
     const sentFor = (since: number) => rec.log.filter((c) => c.userId === pia.userId && c.delivered && c.at > since);
@@ -285,7 +289,7 @@ describe('live AI vision: detection, tracking and follow-me', () => {
     });
     // Follow-me is audited when it starts, not for every steering command.
     expect(s.ctx.db.get("SELECT 1 FROM audit_log WHERE user_id = ? AND action = 'ai.follow.start'", pia.userId)).toBeTruthy();
-    expect(s.ctx.db.all("SELECT 1 FROM audit_log WHERE user_id = ? AND action = 'drone.command' AND details LIKE '%\"goto\"%'", pia.userId).length).toBeLessThanOrEqual(1);
+    expect(auditedGotos()).toBe(ownGotos);
 
     // Demoted while following: follow-me ends immediately and nothing more is sent in her name.
     await call('PATCH', `${org}/members/${pia.userId}`, { role: 'viewer' });

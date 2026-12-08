@@ -1652,6 +1652,18 @@ table.table {
 .leaflet-control-attribution a {
   color: #c8cdd5 !important;
 }
+/* What a map does not draw (beyond 85° north or south, where it ends). */
+.map-note {
+  background: rgba(14, 16, 20, 0.8);
+  color: #e8eaed;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  max-width: min(320px, 70vw);
+}
+.map-note[hidden] {
+  display: none;
+}
 .leaflet-tooltip {
   background: #1b1e24;
   color: #e8eaed;

@@ -9,6 +9,7 @@ import { useLive } from '../../state/live';
 import { AsyncButton, useReturnFocus, useToast } from '../ui';
 import { useLateNotice, useStillShown } from '../../hooks';
 import { LiveLinkNote, lateText } from '../LiveLink';
+import { commandQuestion } from '../../lib/swarm-member';
 
 export interface ConsoleEvent {
   t: number;
@@ -62,6 +63,7 @@ export function RepositionForm({
   onClose,
   onSystemEvent,
   returnFocus,
+  inSwarm,
 }: {
   drones: DroneView[];
   droneId: string;
@@ -73,6 +75,8 @@ export function RepositionForm({
   onSystemEvent(e: ConsoleEvent): void;
   /** Where the focus goes when the panel closes with it and the control that opened it is gone. */
   returnFocus?(): HTMLElement | null;
+  /** True when the drone flies in a running swarm operation (repositioned, it leaves it – asked first). */
+  inSwarm?(droneId: string): boolean;
 }) {
   const { client, live } = useLive();
   const self = useRef<HTMLDivElement>(null);
@@ -110,6 +114,7 @@ export function RepositionForm({
       toast('Enter a valid position', 'error');
       return;
     }
+    if (inSwarm?.(d.droneId) && !confirm(commandQuestion(d.name, 'goto', true, `Reposition ${d.name}?`)!)) return;
     const r = await client.command(d.droneId, 'goto', { lat, lon, alt: form.alt, speed: form.speed, ...(form.heading !== '' ? { yaw: ((Number(form.heading) % 360) + 360) % 360 } : {}) });
     const ok = r.result === 'accepted' || r.result === 'completed';
     notice(`${d.name}: reposition ${r.result}${r.message ? ` – ${r.message}` : ''}`, ok ? 'ok' : 'error');

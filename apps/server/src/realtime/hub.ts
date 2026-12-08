@@ -158,6 +158,8 @@ interface DroneConn extends DroneMeta {
   videoTimer: NodeJS.Timeout | null;
   /** When the latest telemetry sample was taken, in the cloud's clock. */
   telemetryAt: number | null;
+  /** When the latest telemetry sample arrived (see `onTelemetry`). */
+  heardAt: number | null;
   /**
    * The mission progress it told last on this connection – it tells it again every second while a
    * mission is loaded (see `mission_progress`): only a change is passed on. Its hello tells it too
@@ -414,6 +416,7 @@ export class Hub {
       videoSwitchedAt: 0,
       videoTimer: null,
       telemetryAt: null,
+      heardAt: null,
       progress: null,
       progressAt: null,
     };
@@ -720,6 +723,12 @@ export class Hub {
   private onTelemetry(conn: DroneConn, msg: Record<string, unknown>): void {
     const t = sanitizeTelemetry(msg);
     if (!t) return;
+    // Heard again after a while with probes still waiting: its round trip is measured anew at once –
+    // those sent meanwhile may have gone nowhere, and make it look as long as they have waited
+    // until a later one is answered (see `onDronePong`).
+    const heard = Date.now();
+    if (conn.heardAt !== null && heard - conn.heardAt >= DRONE_PROBE_MS && conn.probes.size) this.probeDrone(conn, heard);
+    conn.heardAt = heard;
     conn.telemetry = t;
     // A sample without its time (`t`) is taken as made by its arrival alone.
     conn.telemetryAt = this.cloudTime(conn, typeof msg.t === 'number' ? t.t : NaN);
@@ -1417,7 +1426,9 @@ export class Hub {
   /**
    * A probe every `DRONE_PROBE_MS`, whether the ones before were answered or not (at most
    * `MAX_DRONE_PROBES` waiting; one unanswered for `DRONE_PROBE_GIVE_UP_MS` is given up – the
-   * keepalive ends a dead link) – and none while the drone's downlink is busy (it is not made busier).
+   * keepalive ends a dead link – and so is one sent before one answered: see `onDronePong`), and one
+   * at once when its telemetry comes again after a while (see `onTelemetry`) – none while the
+   * drone's downlink is busy (it is not made busier).
    */
   private probeDrone(conn: DroneConn, now: number): void {
     if (!conn.helloReceived || conn.removed || conn.socket.bufferedAmount > DRONE_BACKLOG) return;
@@ -1446,7 +1457,10 @@ export class Hub {
     return Math.round(Math.min(recv - rtt, droneTime - ahead));
   }
 
-  /** The drone's round trip as last measured – at least as long as the oldest probe waiting for its answer. */
+  /**
+   * The drone's round trip as last measured – at least as long as the oldest probe waiting for its
+   * answer (sent after the last one answered: see `onDronePong`).
+   */
   private droneRtt(conn: DroneConn, now: number): number | null {
     if (conn.rtt === null) return null;
     let rtt = conn.rtt;
@@ -1459,6 +1473,10 @@ export class Hub {
     if (sentAt === undefined) return;
     const now = Date.now();
     conn.probes.delete(msg.id);
+    // Those sent before it, still waiting, went nowhere – the link keeps their order (a link
+    // computer may drop what it gets while its radio link is down): they no longer count as
+    // waiting, nor make its round trip look longer than this one shows (see `droneRtt`).
+    for (const [id, at] of conn.probes) if (at <= sentAt) conn.probes.delete(id);
     conn.rtt = now - sentAt;
     if (typeof msg.t === 'number') conn.clock.sample(sentAt, msg.t, now);
     else conn.clock.roundTrip(sentAt, now);

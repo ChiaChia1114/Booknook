@@ -307,6 +307,26 @@ export function stallDataLink(client: LinkClient, opts: { pongs?: boolean } = {}
   };
 }
 
+/**
+ * What a simulated drone tells of where it is in its mission goes nowhere – all else it says passes –
+ * until `back`.
+ */
+export function dropProgress(client: LinkClient): { back(): void } {
+  const ws = (client as unknown as { ws: { send(data: unknown, ...rest: unknown[]): void } }).ws;
+  const own = ws as unknown as Record<string, unknown>;
+  const send = ws.send;
+  const filter = (data: unknown, ...rest: unknown[]): void => {
+    if (typeof data === 'string' && data.includes('"type":"mission_progress"')) return;
+    send.call(ws, data, ...rest);
+  };
+  own.send = filter;
+  return {
+    back: () => {
+      if (own.send === filter) delete own.send;
+    },
+  };
+}
+
 /** Invites `member` into the admin's organisation and accepts the invitation as `member`. */
 export async function addMember(app: FastifyInstance, admin: Session, member: Session, role: string, orgId = admin.orgId): Promise<void> {
   const inv = await api(app, admin)('POST', `/api/v2/organisations/${orgId}/members`, { email: member.email, role });

@@ -17,6 +17,7 @@ import { CAMERA, FrameRenderer, VIDEO_PRESETS, cameraPose, visibleObjects } from
 import type { GroundImagery } from './imagery';
 import { SimWorld, worldAnchor } from './world';
 import { OnboardLogger } from './onboard-log';
+import { sendOnboardLog } from './log-upload';
 
 export interface LinkClientOptions {
   /** ws(s)://host/api/v2/link */
@@ -380,25 +381,10 @@ export class LinkClient {
     const buf = this.logger.build({ sysName: 'Athena FC', firmware: d.firmware, hardware: d.opts.model, serial: d.opts.serial || undefined, airframe: d.opts.airframe ?? null });
     this.logger.reset();
     const filename = `log_${new Date().toISOString().replace(/[:.]/g, '-')}.ulg`;
-    // Sent again while the cloud says so (503 with Retry-After: the flight it belongs to is still
-    // being imported) – a few times, as long as the client runs.
-    for (let attempt = 1; ; attempt++) {
-      try {
-        const res = await fetch(`${this.httpBase}/api/v2/link/logs`, {
-          method: 'POST',
-          headers: { authorization: `Bearer ${this.opts.key}`, 'content-type': 'application/octet-stream', 'x-filename': filename },
-          body: buf,
-        });
-        this.log(`on-board log uploaded: HTTP ${res.status}`);
-        const wait = Number(res.headers.get('retry-after'));
-        if (res.status !== 503 || !(wait > 0) || attempt >= 10 || this.stopped) return;
-        await new Promise((r) => setTimeout(r, Math.min(wait, 300) * 1000));
-        if (this.stopped) return;
-      } catch (err) {
-        this.log(`log upload failed: ${(err as Error).message}`);
-        return;
-      }
-    }
+    // Sent again while it may still be stored – the cloud asks for it later (503, Retry-After), or
+    // no answer came (the server restarting, the link gone) – a few times, as long as the client
+    // runs (see `sendOnboardLog`).
+    await sendOnboardLog({ base: this.httpBase, key: this.opts.key, filename, body: buf, stopped: () => this.stopped, log: (line) => this.log(line) });
   }
 
   private async updateFirmware(msg: Extract<LinkDownMessage, { type: 'firmware_update' }>): Promise<void> {

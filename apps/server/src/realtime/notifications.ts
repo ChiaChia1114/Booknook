@@ -99,6 +99,27 @@ export class NotificationService {
     return out;
   }
 
+  /**
+   * What a live condition says, changed while it goes on (how close two drones came so far): the
+   * notification keeps its id and time; pushed to the viewers and – a UTM alert – sent to the
+   * `utm.alert` webhook again, with `updated: true`. Null once it has ended (or is gone).
+   */
+  update(orgId: string, id: string, change: { message: string; data?: Record<string, unknown> | null }): NotificationDto | null {
+    const r = this.deps.db.run(
+      'UPDATE notifications SET message = ?, data = ? WHERE id = ? AND org_id = ? AND resolved_at IS NULL',
+      change.message.slice(0, 1000),
+      change.data ? JSON.stringify(change.data) : null,
+      id,
+      orgId,
+    );
+    if (!r.changes) return null;
+    const out = this.get(orgId, id);
+    if (!out) return null;
+    this.deps.hub.broadcast(orgId, { type: 'notification', notification: out });
+    if (UTM_CATEGORIES.has(out.category) && out.level !== 'info') this.deps.webhooks.emit(orgId, 'utm.alert', { notification: out, updated: true });
+    return out;
+  }
+
   /** Marks a live condition as ended and pushes the update. */
   resolve(orgId: string, id: string): NotificationDto | null {
     const r = this.deps.db.run('UPDATE notifications SET resolved_at = ? WHERE id = ? AND org_id = ? AND resolved_at IS NULL', nowIso(), id, orgId);

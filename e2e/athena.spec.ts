@@ -1351,6 +1351,9 @@ test.describe('Athena-sky end-to-end', () => {
   test('F9.8 drone swarm: formation preview, synchronised take-off, notifications and a common return', async ({ page, consoleErrors }) => {
     void consoleErrors;
     test.setTimeout(240_000);
+    // What the page sends on its live connections (a command from a drone's own tile goes there).
+    const sent: string[] = [];
+    page.on('websocket', (ws) => ws.on('framesent', (f) => sent.push(String(f.payload))));
     await login(page);
     await page.getByRole('link', { name: 'Real-Time Flights' }).click();
     await expect(page.getByTestId('video-stack').locator('.vtile')).toHaveCount(3);
@@ -1379,9 +1382,27 @@ test.describe('Athena-sky end-to-end', () => {
     // The take-off barrier: drones wait for the highest one, then all pass it.
     await expect(page.getByTestId('swarm-operation')).toContainText('waiting', { timeout: 60_000 });
     for (const name of ['Falcon-1', 'Falcon-2', 'Heron-3']) await expect(page.getByTestId(`swarm-sync-${name}`)).toHaveText(/^\s*[1-9]\/\d+\s*$/, { timeout: 60_000 });
+    // A command from a member's own tile says first that it takes the drone out of the operation,
+    // and what the others then do – not sent, it stays in the operation.
+    // (The question is answered in its listener: a dialog left open would hold the click.)
+    page.removeAllListeners('dialog');
+    const questions: string[] = [];
+    page.once('dialog', (d) => {
+      questions.push(d.message());
+      void d.dismiss();
+    });
+    await page.getByTestId('tile-Falcon-2').getByRole('button', { name: 'Hold Falcon-2' }).click();
+    await expect.poll(() => questions.length).toBe(1);
+    expect(questions[0]).toMatch(
+      /^Falcon-2 flies in a swarm operation\. A command from here takes it out of the operation: the others no longer wait for it, and keep clear of where it may fly – they hold, or are moved up or down, where their way comes within 10 m of it\.\n\nSend "(mission pause|hold)" to Falcon-2\?$/,
+    );
+    page.on('dialog', (d) => void d.accept());
     // Notification centre.
     await page.getByTestId('notification-bell').click();
     await expect(page.getByTestId('notification-panel')).toContainText('Swarm operation started');
+    // (By now – a round trip later – a command sent on dismissing would have been seen.)
+    expect(sent.filter((f) => f.includes('"type":"command"') && /"command":"(mission_pause|hold)"/.test(f))).toEqual([]);
+    await expect(page.getByTestId('swarm-member-Falcon-2')).not.toContainText('detached');
     await page.getByRole('button', { name: 'Mark all read' }).click();
     await expect(page.getByTestId('notification-bell')).toHaveAccessibleName('Notifications (0 unread)');
     // Escape closes the panel and gives the focus back to the bell.

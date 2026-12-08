@@ -73,9 +73,10 @@ export function NotificationBell() {
     void load();
   }, [reconnects, load]);
 
-  // Pushed notifications: toast the new ones, then refresh the list and unread count.
+  // Pushed notifications: toast the new ones, then refresh the list and unread count – also when
+  // one changes (resolved, or what it says: how close two drones came so far).
   const seen = useRef(new Set<string>());
-  const pushedKey = live.notifications.map((n) => `${n.id}:${n.resolvedAt ?? ''}`).join('|');
+  const pushedKey = live.notifications.map((n) => `${n.id}:${n.resolvedAt ?? ''}:${n.message}`).join('|');
   useEffect(() => {
     if (!pushedKey) return;
     for (const n of live.notifications) {

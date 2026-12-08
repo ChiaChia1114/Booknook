@@ -12,6 +12,7 @@ import { SwarmPanel, currentOperation, type PreviewRoute } from '../components/l
 import { useApi, useLateNotice } from '../hooks';
 import { modelOfAirframe, type DroneModel } from '../lib/models';
 import { liveTraffic, trafficColor, trafficLabel } from '../lib/traffic';
+import { commandQuestion, inSwarmOperation, swarmLeaveText } from '../lib/swarm-member';
 
 const Live3D = lazy(() => import('../components/Live3D'));
 const VIEW_KEY = 'athena.live.view';
@@ -108,8 +109,9 @@ function DroneCard({ d, manualActive, setManual, swarm }: { d: DroneView; manual
   const linkOff = !live.current;
   const stale = linkOff || d.late;
   const canCmd = live.canControl && d.online && !controlledByOther && !stale;
-  // A member of a running swarm operation flies its mission under the operation's control.
-  const inSwarm = !!swarm && swarm.state !== 'detached' && swarm.state !== 'done';
+  // A member of a running swarm operation flies its mission under the operation's control: flown
+  // from here, it leaves the operation (asked first).
+  const inSwarm = inSwarmOperation(swarm);
   const send = useMemo(() => (x: number, y: number, z: number, r: number) => client?.manual(d.droneId, x, y, z, r), [client, d.droneId]);
   const gamepad = useManualInput(manualActive && mine, send);
   // Manual control ends with the control of the drone, its flight or its link: to fly it by hand
@@ -131,7 +133,8 @@ function DroneCard({ d, manualActive, setManual, swarm }: { d: DroneView; manual
 
   const cmd = async (command: CommandName, params: CommandParams = {}, confirmText?: string) => {
     if (!client) return;
-    if (confirmText && !confirm(confirmText)) return;
+    const ask = commandQuestion(d.name, command, inSwarm, confirmText);
+    if (ask && !confirm(ask)) return;
     const r = await client.command(d.droneId, command, params);
     // (Naming the organisation it was sent in when another one is shown by then.)
     notice(`${d.name}: ${command} ${r.result}${r.message ? ` – ${r.message}` : ''}`, r.result === 'accepted' || r.result === 'completed' ? 'ok' : 'error');
@@ -287,12 +290,12 @@ function DroneCard({ d, manualActive, setManual, swarm }: { d: DroneView; manual
           {live.canControl && d.online && !stale && (
             <>
               {!mine && !controlledByOther && (
-                <button className="btn small" onClick={() => client?.control(d.droneId, 'request')}>
+                <button className="btn small" onClick={() => (!inSwarm || confirm(swarmLeaveText(d.name, 'Unless you run the operation (its last command was yours), taking control'))) && client?.control(d.droneId, 'request')}>
                   Take control
                 </button>
               )}
               {controlledByOther && can('drone.manage') && (
-                <button className="btn small danger" onClick={() => confirm(`Take over control from ${d.controller!.name}?`) && client?.control(d.droneId, 'force')}>
+                <button className="btn small danger" onClick={() => confirm(`${inSwarm ? `${swarmLeaveText(d.name, 'Unless you run the operation (its last command was yours), taking control')}\n\n` : ''}Take over control from ${d.controller!.name}?`) && client?.control(d.droneId, 'force')}>
                   Override
                 </button>
               )}
@@ -357,7 +360,13 @@ function DroneCard({ d, manualActive, setManual, swarm }: { d: DroneView; manual
                 Photo
               </button>
               <label className="row small" title="Keyboard: W/S forward/back, A/D left/right, ↑/↓ climb/descend, Q/E yaw. USB gamepads are supported.">
-                <input type="checkbox" checked={manualActive} disabled={!mine || !t?.inAir || stale} onChange={(e) => setManual(e.target.checked)} /> Manual control
+                <input
+                  type="checkbox"
+                  checked={manualActive}
+                  disabled={!mine || !t?.inAir || stale}
+                  onChange={(e) => (!e.target.checked || !inSwarm || confirm(swarmLeaveText(d.name, 'Flying it by hand'))) && setManual(e.target.checked)}
+                />{' '}
+                Manual control
                 {manualActive && (
                   <span className="muted row" style={{ gap: 4 }}>
                     {gamepad ? (
@@ -967,6 +976,7 @@ export function LivePage() {
             onClose={closeReposition}
             onSystemEvent={pushSystem}
             returnFocus={() => repositionButton.current}
+            inSwarm={(id) => inSwarmOperation(swarmOf(id))}
           />
         )}
 

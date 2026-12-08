@@ -15,6 +15,7 @@ import { useAuth, useOrgId } from '../../state/auth';
 import { useLive, useReconnects } from '../../state/live';
 import { BusyButton, ErrorBox, Loading, fmtDistance, fmtDuration, loadError, useReturnFocus, useToast } from '../ui';
 import { LiveLinkNote, lateLabel, lateText } from '../LiveLink';
+import { canLeaveOut } from '../../lib/swarm-member';
 import type { ConsoleEvent } from './ConsoleOverlays';
 
 export interface PreviewRoute {
@@ -94,11 +95,17 @@ export function SwarmPanel({
   // A member whose data link is lost (its drone offline) stays in the operation: it holds by itself
   // at its next sync point, where the others wait for it – resuming waits for it (the cloud refuses
   // it too); "Pause all", "Return all" and "Land all" reach it once it is back, and the others are
-  // paused, climb or land only where that keeps them at least 10 m from where it may fly.
+  // paused, climb or land only where that keeps them at least 10 m from where it may fly – those in
+  // the way of its own failsafe flying it home are moved out of it. Once the operator knows where it
+  // is, they can leave it out: the others then no longer wait for it.
   const offlineMember = (m: { droneId: string; state: string }): boolean => {
     const d = live.drones[m.droneId];
     return !!d && !d.online && !MEMBER_DONE.has(m.state);
   };
+  // A drone of the operation the others still wait for or keep clear of, its data link lost (or
+  // silent): it can be left out (one that left the operation as well – the others keep clear of it;
+  // after the operation ended, while the drones it released fly).
+  const leavable = (m: { droneId: string; state: string; message: string | null }): boolean => !!shownOp && canLeaveOut(shownOp, m, live.drones);
   const offlineNames = (shownOp?.members ?? []).filter(offlineMember).map((m) => m.name);
   const oneOffline = offlineNames.length === 1;
   // Why taking off or resuming is not offered now (null: it is).
@@ -210,7 +217,7 @@ export function SwarmPanel({
     const endText =
       shownOp.state === 'returning'
         ? 'Stop coordinating the drones? Each finishes its way home by itself (RTL), without waiting for the others – once that keeps it at least 10 m from where the others may still fly.'
-        : 'Stop coordinating the drones? They continue their missions on their own, without waiting for each other – one at a time where their ways come within 10 m of each other. To bring them home on separate altitudes, use Return all instead.';
+        : 'Stop coordinating the drones? They continue their missions on their own, without waiting for each other – paused ones too – one at a time where their ways come within 10 m of each other. To bring them home on separate altitudes, use Return all instead.';
     if (action === 'end' && !FINAL.has(shownOp.state) && shownOp.state !== 'ready' && !confirm(endText)) return;
     if (action === 'start' && !confirm(`Synchronised take-off of ${shownOp.members.map((m) => m.name).join(', ')}? They arm and take off together.`)) return;
     acting.current = true;
@@ -219,6 +226,27 @@ export function SwarmPanel({
       await api<SwarmDto>(`/api/v2/organisations/${orgId}/swarms/${shownOp.id}/actions`, { body: { action } });
     } catch (err) {
       notice(`Swarm operation "${shownOp.name}": ${ACTION_LABEL[action]} not done – ${errorMessage(err)}`, 'error');
+    } finally {
+      acting.current = false;
+      setBusy(null);
+    }
+  };
+  // Leaving out a drone whose data link is lost: asked first – the others stop keeping clear of it.
+  const leaveOut = async (m: { droneId: string; name: string }) => {
+    if (!shownOp || acting.current) return;
+    if (
+      !confirm(
+        `Leave ${m.name} out of "${shownOp.name}"? Only once you know where it is – landed, or out of the others' way: the others then no longer wait for it, nor keep at least 10 m from where it may fly, until it is heard from again.`,
+      )
+    )
+      return;
+    acting.current = true;
+    setBusy('leave');
+    try {
+      await api<SwarmDto>(`/api/v2/organisations/${orgId}/swarms/${shownOp.id}/members/${m.droneId}/leave`, { method: 'POST' });
+      notice(`Swarm operation "${shownOp.name}": ${m.name} left out – the others no longer wait for it`, 'ok');
+    } catch (err) {
+      notice(`Swarm operation "${shownOp.name}": ${m.name} not left out – ${errorMessage(err)}`, 'error');
     } finally {
       acting.current = false;
       setBusy(null);
@@ -268,9 +296,24 @@ export function SwarmPanel({
                   </span>
                 )}
                 {offlineMember(m) && (
-                  <span className="chip danger" data-testid={`swarm-nolink-${m.name}`} title="Its data link is lost: flying its mission it holds by itself at its next sync point, where the others wait for it – they keep at least 10 m from where it may fly">
+                  <span
+                    className="chip danger"
+                    data-testid={`swarm-nolink-${m.name}`}
+                    title="Its data link is lost: flying its mission it holds by itself at its next sync point, where the others wait for it. Holding, its own failsafe may fly it home: the others keep at least 10 m from that way – those in it are moved out of it, or said to be in its way. Once you know where it is, Leave out stops the others waiting for it."
+                  >
                     no data link
                   </span>
+                )}
+                {canControl && leavable(m) && (
+                  <button
+                    className="btn small ghost"
+                    data-testid={`swarm-leave-${m.name}`}
+                    disabled={!!busy}
+                    title="Only once you know where it is (landed, or out of the others' way): the others then no longer wait for it, nor keep clear of where it may fly"
+                    onClick={() => leaveOut(m)}
+                  >
+                    Leave out
+                  </button>
                 )}
                 {m.message && <div className="small muted swarm-msg">{m.message}</div>}
               </div>
@@ -319,7 +362,7 @@ export function SwarmPanel({
                   // A drone with no new data is not set moving yet: its climb waits until its data is new – it
                   // stays in the operation and the others wait for it at their next step home.
                   title={`Each drone climbs to its own return altitude – as soon as that keeps it at least 10 m from where the others may still fly – then all fly home and land together${lateMembers.length ? ` – ${lateMembers.map((d) => d.name).join(', ')}: no new data, ${lateMembers.length === 1 ? 'it climbs once its' : 'they climb once their'} data is new (the others wait for ${lateMembers.length === 1 ? 'it' : 'them'})` : ''}${
-                    offlineNames.length ? ` – ${offlineNames.join(', ')}: no data link, ${oneOffline ? 'it climbs' : 'they climb'} once back (the others wait for ${oneOffline ? 'it' : 'them'})` : ''
+                    offlineNames.length ? ` – ${offlineNames.join(', ')}: no data link, ${oneOffline ? 'it climbs' : 'they climb'} once back (the others wait for ${oneOffline ? 'it' : 'them'} – or until you leave ${oneOffline ? 'it' : 'them'} out)` : ''
                   }`}
                 >
                   <House /> Return all
@@ -330,7 +373,7 @@ export function SwarmPanel({
                   className="btn small"
                   busy={!!busy}
                   onClick={() => act('land')}
-                  title={`Every drone lands where it is – as soon as that keeps it at least 10 m from where the others may still fly${offlineNames.length ? ` – ${offlineNames.join(', ')}: no data link, told to land once back` : ''}`}
+                  title={`Every drone lands where it is – as soon as that keeps it at least 10 m from where the others may still fly${offlineNames.length ? ` – ${offlineNames.join(', ')}: no data link, told to land once back (the others keep clear of where ${oneOffline ? 'it' : 'they'} may fly – until you leave ${oneOffline ? 'it' : 'them'} out)` : ''}`}
                 >
                   <PlaneLanding /> Land all
                 </BusyButton>

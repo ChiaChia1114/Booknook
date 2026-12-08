@@ -4,6 +4,7 @@ export { CAMERA, FrameRenderer, VIDEO_PRESETS, cameraPose, projectPoint, targetB
 export { SimWorld, worldAnchor, ROAD_SPACING, type WorldTarget, type TargetKind } from './world';
 export { ULogWriter, SIM_FORMATS, NAV_STATE, eulerToQuat } from './ulog-writer';
 export { OnboardLogger } from './onboard-log';
+export { sendOnboardLog, type OnboardLogUpload, type OnboardLogResult } from './log-upload';
 export { simulateMission, type OfflineFlight, type OfflineOptions } from './offline';
 export { GroundImagery, urlTileSource, type ImageryFrame, type TileSource } from './imagery';
 export { startMockAuthority, type MockAuthority, type MockAuthorityOptions, type MockFlightPlan, type MockAuthorityStatus } from './mock-authority';

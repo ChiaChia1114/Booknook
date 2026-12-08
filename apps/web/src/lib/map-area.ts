@@ -112,6 +112,24 @@ export function worldCopies(points: [number, number][], closed = false): [number
   return out;
 }
 
+/** Latitudes beyond this are not on the 2D maps (Web Mercator, as Leaflet draws it): they end there. */
+export const MAP_MAX_LAT = 85.0511287798;
+
+/**
+ * Whether all of a shape lies beyond where the 2D maps end (north or south of `MAP_MAX_LAT`): drawn,
+ * it would be squeezed into a line along the map's edge – it is not drawn, and the map says so.
+ */
+export function beyondMap(points: readonly (readonly [number, number])[]): boolean {
+  return points.length > 0 && (points.every(([lat]) => lat > MAP_MAX_LAT) || points.every(([lat]) => lat < -MAP_MAX_LAT));
+}
+
+/**
+ * Circles reaching this far north or south are drawn as their own points (round a pole: the cap
+ * they hold – see `worldCopies`): Leaflet draws a circle as an ellipse of the scale at its centre,
+ * far off near a pole (one round a pole: a line round the world).
+ */
+export const CIRCLE_AS_POINTS_LAT = 80;
+
 /** The longitudes a circle (or, with no radius, a marker) is drawn at: its own – and, near ±180°, a turn the other way too (see `worldCopies`). */
 export function lonCopies(lat: number, lon: number, radiusM = 0): number[] {
   const dLon = radiusM / (111_000 * Math.max(0.01, Math.cos((Math.min(89, Math.abs(lat)) * Math.PI) / 180)));

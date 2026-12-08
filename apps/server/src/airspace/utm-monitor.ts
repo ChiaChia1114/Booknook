@@ -92,6 +92,31 @@ interface Condition {
   lastSeen: number;
 }
 
+/** A loss of separation between two drones while it lasts (see `checkSeparation`). */
+interface PairCondition extends Condition {
+  orgId: string;
+  /** The drone the alert is about and the other one, as first said. */
+  name: string;
+  otherId: string;
+  otherName: string;
+  /** The closest the two came so far (m, horizontally and vertically). */
+  closest: { h: number; v: number };
+  /** What the alert says now (see `tellClosest`): its message, the distance (3-D, m) and when it was said. */
+  said: string;
+  told: number;
+  toldAt: number;
+}
+
+/** What a loss of separation says: the closest the two came so far. */
+function separationSaid(c: Pick<PairCondition, 'name' | 'otherId' | 'otherName' | 'closest'>): { message: string; data: Record<string, unknown> } {
+  const h = Math.round(c.closest.h);
+  const v = Math.round(c.closest.v);
+  return {
+    message: `${c.name} and ${c.otherName} came ${h} m apart horizontally and ${v} m vertically.`,
+    data: { otherDroneId: c.otherId, otherName: c.otherName, horizontalM: h, verticalM: v },
+  };
+}
+
 interface Detected {
   key: string;
   level: NotificationLevel;
@@ -116,7 +141,7 @@ export class UtmMonitor {
   /** Active conditions by drone, then by condition key. */
   private readonly active = new Map<string, Map<string, Condition>>();
   /** Loss-of-separation conditions by pair key (sorted drone ids). */
-  private readonly pairs = new Map<string, Condition & { orgId: string }>();
+  private readonly pairs = new Map<string, PairCondition>();
   /**
    * Each organisation's approved authorisations around now and its altitude limit, and the approved
    * reservations of every operator around now: read again in the background (a slice at a time)
@@ -440,33 +465,34 @@ export class UtmMonitor {
       const c = this.pairs.get(key);
       if (closest) {
         if (c) {
+          // Closer than so far: said (see `tellClosest`).
           c.lastSeen = now;
+          if (Math.hypot(closest.h, closest.v) < Math.hypot(c.closest.h, c.closest.v)) c.closest = closest;
+          this.tellClosest(c, now);
           continue;
         }
-        const h = Math.round(closest.h);
-        const v = Math.round(closest.v);
-        const n = this.deps.notifications.create(orgId, {
-          level: 'warning',
-          category: 'separation',
-          code: 'loss_of_separation',
-          droneId,
-          title: 'Loss of separation',
-          message: `${name} and ${other.name} came ${h} m apart horizontally and ${v} m vertically.`,
-          data: { otherDroneId: other.droneId, otherName: other.name, horizontalM: h, verticalM: v },
+        const said = separationSaid({ name, otherId: other.droneId, otherName: other.name, closest });
+        const n = this.deps.notifications.create(orgId, { level: 'warning', category: 'separation', code: 'loss_of_separation', droneId, title: 'Loss of separation', ...said });
+        this.pairs.set(key, {
+          orgId,
+          notificationId: n.id,
+          lastSeen: now,
+          name,
+          otherId: other.droneId,
+          otherName: other.name,
+          closest,
+          said: said.message,
+          told: Math.hypot(closest.h, closest.v),
+          toldAt: now,
         });
-        this.pairs.set(key, { orgId, notificationId: n.id, lastSeen: now });
       } else if (c && now - c.lastSeen > this.clearAfterMs) {
-        this.deps.notifications.resolve(orgId, c.notificationId);
-        this.pairs.delete(key);
+        this.endPair(key, c, now);
       }
     }
     for (const [key, c] of this.pairs) {
       if (checked.has(key) || c.orgId !== orgId || !key.split('|').includes(droneId)) continue;
       // The other drone is no longer connected: not close now.
-      if (now - c.lastSeen > this.clearAfterMs) {
-        this.deps.notifications.resolve(orgId, c.notificationId);
-        this.pairs.delete(key);
-      }
+      if (now - c.lastSeen > this.clearAfterMs) this.endPair(key, c, now);
     }
   }
 
@@ -491,6 +517,29 @@ export class UtmMonitor {
     });
   }
 
+  /**
+   * A loss of separation says how close the two drones came so far: told again once they came a
+   * metre or more closer than it says – at most once a second (a pass gives a few updates, not one
+   * with every telemetry) – and, as it ends, whatever they came to since.
+   */
+  private tellClosest(c: PairCondition, now: number, ending = false): void {
+    const d = Math.hypot(c.closest.h, c.closest.v);
+    if (!ending && (d > c.told - 1 || now - c.toldAt < 1000)) return;
+    const said = separationSaid(c);
+    if (said.message === c.said) return;
+    c.said = said.message;
+    c.told = d;
+    c.toldAt = now;
+    this.deps.notifications.update(c.orgId, c.notificationId, said);
+  }
+
+  /** A loss of separation that ended: it says the closest they came, then it is resolved. */
+  private endPair(key: string, c: PairCondition, now: number): void {
+    this.tellClosest(c, now, true);
+    this.deps.notifications.resolve(c.orgId, c.notificationId);
+    this.pairs.delete(key);
+  }
+
   /** A drone that went offline cannot keep its conditions alive. */
   private clearDrone(orgId: string, droneId: string): void {
     const conds = this.active.get(droneId);
@@ -498,11 +547,6 @@ export class UtmMonitor {
     this.active.delete(droneId);
     this.lastCheck.delete(droneId);
     this.recent.delete(droneId);
-    for (const [key, c] of this.pairs) {
-      if (key.split('|').includes(droneId)) {
-        this.deps.notifications.resolve(c.orgId, c.notificationId);
-        this.pairs.delete(key);
-      }
-    }
+    for (const [key, c] of this.pairs) if (key.split('|').includes(droneId)) this.endPair(key, c, Date.now());
   }
 }

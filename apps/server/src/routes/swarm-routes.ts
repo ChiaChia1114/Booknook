@@ -110,6 +110,22 @@ export function registerSwarmRoutes(app: FastifyInstance, ctx: AppContext): void
     },
   );
 
+  const MemberParams = Type.Object({ orgId: Uuid, swarmId: Uuid, droneId: Uuid });
+  app.post<{ Params: Static<typeof MemberParams> }>(
+    '/api/v2/organisations/:orgId/swarms/:swarmId/members/:droneId/leave',
+    {
+      schema: {
+        ...tag,
+        summary: 'Leave out a drone whose data link is lost (you know where it is): the others no longer wait for it, nor keep clear of where it may fly, until it is heard from again',
+        params: MemberParams,
+      },
+    },
+    async (req) => {
+      const a = orgAccess(db, req, req.params.orgId, 'drone.control');
+      return swarms.leaveOut(a.orgId, req.params.swarmId, { id: a.userId, name: a.userName, role: a.role }, req.params.droneId);
+    },
+  );
+
   // --- Notification centre ------------------------------------------------------------------
 
   app.get<{ Params: Static<typeof OrgParams>; Querystring: Static<typeof NotificationQuery> }>(

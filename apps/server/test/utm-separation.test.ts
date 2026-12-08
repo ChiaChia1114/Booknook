@@ -18,6 +18,7 @@ function setup(sameSwarm = false) {
   const latest = new Map<string, Telemetry>();
   const created: { droneId?: string | null; code: string; message: string; data: unknown }[] = [];
   const resolved: string[] = [];
+  const updated: { id: string; message: string; data: unknown; at: number }[] = [];
   // Only the drones connected now are looked at (nothing is read with an update).
   const hub = {
     events,
@@ -30,6 +31,7 @@ function setup(sameSwarm = false) {
       return { id: `n${created.length}` };
     },
     resolve: (_org: string, id: string) => void resolved.push(id),
+    update: (_org: string, id: string, change: { message: string; data: unknown }) => void updated.push({ id, ...change, at: Date.now() }),
   } as unknown as NotificationService;
   // Only the separation check runs (zones are checked at most once per "interval").
   new UtmMonitor({ db: {} as Db, hub, airspace: {} as AirspaceService, notifications, sameSwarm: () => sameSwarm }, { intervalMs: Number.MAX_SAFE_INTEGER, clearAfterMs: 10_000 });
@@ -38,7 +40,7 @@ function setup(sameSwarm = false) {
     latest.set(droneId, t);
     events.emit('telemetry', 'org', droneId, t);
   };
-  return { report, created, resolved, disconnect: (droneId: string) => latest.delete(droneId) };
+  return { report, created, resolved, updated, disconnect: (droneId: string) => latest.delete(droneId) };
 }
 
 describe('loss of separation between telemetry updates', () => {
@@ -61,6 +63,64 @@ describe('loss of separation between telemetry updates', () => {
     expect(sep).toHaveLength(1);
     expect(sep[0]!.data).toMatchObject({ horizontalM: 2, verticalM: 0 });
     expect(sep[0]!.message).toMatch(/came 2 m apart horizontally and 0 m vertically/);
+  });
+
+  it('says how close the two came so far while it lasts: again a metre or more closer, at most once a second – and as it ends', () => {
+    const { report, created, updated, resolved } = setup();
+    const a = destinationPoint(HOME, 0, 2);
+    const t0 = Date.now();
+    // B comes 2 m nearer every half second, from 25 m to 1 m away – then goes off the same way.
+    const ds = [25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31];
+    for (const d of ds) {
+      report('a', a, 40);
+      report('b', destinationPoint(a, 90, d), 40);
+      vi.advanceTimersByTime(500);
+    }
+    const sep = created.filter((n) => n.code === 'loss_of_separation');
+    expect(sep).toHaveLength(1);
+    // Said as they first came within 20 m – B's update a moment after A's: about B and A.
+    expect(sep[0]!.message).toBe('B and A came 19 m apart horizontally and 0 m vertically.');
+    // Closer by a metre or more: said again – a second after it was last said (with A's update then,
+    // as close as B came by its update before), not with every update.
+    const said = updated.map((u) => [u.message, (u.at - t0) / 1000]);
+    expect(said).toEqual([
+      ['B and A came 17 m apart horizontally and 0 m vertically.', 2.5],
+      ['B and A came 13 m apart horizontally and 0 m vertically.', 3.5],
+      ['B and A came 9 m apart horizontally and 0 m vertically.', 4.5],
+      ['B and A came 5 m apart horizontally and 0 m vertically.', 5.5],
+      ['B and A came 1 m apart horizontally and 0 m vertically.', 6.5],
+    ]);
+    expect(updated.at(-1)!.data).toEqual({ otherDroneId: 'a', otherName: 'A', horizontalM: 1, verticalM: 0 });
+    expect(updated.every((u) => u.id === 'n1')).toBe(true);
+    expect(resolved).toEqual([]);
+    // Apart again for the usual wait: it ends – saying the closest they came.
+    for (let k = 0; k < 24; k++) {
+      report('a', a, 40);
+      report('b', destinationPoint(a, 90, 31), 40);
+      vi.advanceTimersByTime(500);
+    }
+    expect(resolved).toEqual(['n1']);
+    expect(updated).toHaveLength(5);
+  });
+
+  it('says the closest they came as it ends, also when that was within the last second', () => {
+    const { report, updated, resolved, disconnect } = setup();
+    const a = destinationPoint(HOME, 0, 2);
+    // 19 m, then 12 m a quarter of a second later (not said yet: within a second of the first) – then B
+    // is gone: the alert ends, saying 12 m.
+    report('a', a, 40);
+    report('b', destinationPoint(a, 90, 25), 40);
+    vi.advanceTimersByTime(250);
+    report('a', a, 40);
+    report('b', destinationPoint(a, 90, 19), 40);
+    vi.advanceTimersByTime(250);
+    report('b', destinationPoint(a, 90, 12), 40);
+    expect(updated).toEqual([]);
+    disconnect('b');
+    vi.advanceTimersByTime(10_500);
+    report('a', a, 40);
+    expect(updated.map((u) => u.message)).toEqual(['B and A came 12 m apart horizontally and 0 m vertically.']);
+    expect(resolved).toEqual(['n1']);
   });
 
   it('reports two drones that passed each other on the antimeridian between two updates', () => {

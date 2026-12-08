@@ -10,8 +10,10 @@ import { isChunkLoadError, reloadForUpdate } from '../src/lib/update';
 import { calendarBounds, customProblem, daysIncluded, periodProblem, plausibleDay, shiftDay } from '../src/lib/period';
 import { requestOutcome } from '../src/lib/authorization';
 import { liveCounts } from '../src/lib/live-counts';
-import { areaAround, bboxParam, capOutline, fitAcross, holds, lonCopies, worldCopies, type MapBounds } from '../src/lib/map-area';
+import { canLeaveOut, commandQuestion, inSwarmOperation, leftOut, swarmLeaveText } from '../src/lib/swarm-member';
+import { CIRCLE_AS_POINTS_LAT, MAP_MAX_LAT, areaAround, bboxParam, beyondMap, capOutline, fitAcross, holds, lonCopies, worldCopies, type MapBounds } from '../src/lib/map-area';
 import type { AuthorizationDto } from '@athena-sky/shared';
+import { circlePolygon } from '@athena-sky/shared';
 import { VISIBLE_NAME_PATTERN, cleanName, hasVisibleText, invisibleCodePoints } from '@athena-sky/shared';
 
 describe('after signing in', () => {
@@ -188,6 +190,59 @@ describe('the top bar\'s count of the live drones', () => {
   });
 });
 
+describe('a command to a drone flying in a swarm operation', () => {
+  it('counts a member of an operation not over yet – not one that left it or is done with it', () => {
+    expect(inSwarmOperation(null)).toBe(false);
+    expect(inSwarmOperation(undefined)).toBe(false);
+    for (const state of ['uploaded', 'flying', 'waiting', 'paused', 'returning']) expect(inSwarmOperation({ label: 'slot 2', state })).toBe(true);
+    for (const state of ['detached', 'done']) expect(inSwarmOperation({ label: 'slot 2', state })).toBe(false);
+  });
+
+  it('says first that the command takes it out of the operation and what the others then do – a photo, or a drone not in one, is sent as before', () => {
+    const leave = 'Falcon-2 flies in a swarm operation. A command from here takes it out of the operation: the others no longer wait for it, and keep clear of where it may fly – they hold, or are moved up or down, where their way comes within 10 m of it.';
+    expect(swarmLeaveText('Falcon-2')).toBe(leave);
+    expect(swarmLeaveText('Falcon-2', 'Flying it by hand')).toBe(leave.replace('A command from here', 'Flying it by hand'));
+    expect(commandQuestion('Falcon-2', 'mission_pause', true)).toBe(`${leave}\n\nSend "mission pause" to Falcon-2?`);
+    expect(commandQuestion('Falcon-2', 'rtl', true, 'Return Falcon-2 home?')).toBe(`${leave}\n\nReturn Falcon-2 home?`);
+    expect(commandQuestion('Falcon-2', 'camera_photo', true)).toBeNull();
+    expect(commandQuestion('Falcon-2', 'camera_photo', true, 'Take a photo?')).toBe('Take a photo?');
+    expect(commandQuestion('Falcon-2', 'hold', false)).toBeNull();
+    expect(commandQuestion('Falcon-2', 'land', false, 'Land Falcon-2?')).toBe('Land Falcon-2?');
+  });
+
+  it('offers to leave out a member whose data link is lost while the others wait for it – not one left out already, done, or after its operation ended with none of its drones in the air', () => {
+    const up = { online: true, telemetry: { inAir: true } };
+    const down = { online: true, telemetry: { inAir: false } };
+    const off = { online: false, telemetry: { inAir: true } };
+    const lost = 'Data link lost – it is paused once it is back – until then it flies on to its next sync point and holds there';
+    const member = (droneId: string, state: string, message: string | null) => ({ droneId, state, message });
+    const op = (state: string) => ({ state, members: [{ droneId: 'a' }, { droneId: 'b' }, { droneId: 'c' }] });
+    // Running: offline, or said to have lost its link (its connection open but silent).
+    expect(canLeaveOut(op('running'), member('a', 'paused', lost), { a: up, b: up, c: up })).toBe(true);
+    expect(canLeaveOut(op('running'), member('a', 'flying', null), { a: off, b: up, c: up })).toBe(true);
+    expect(canLeaveOut(op('running'), member('a', 'flying', null), { a: up, b: up, c: up })).toBe(false);
+    // One that left the operation, offline: the others keep clear of it – not by its old message.
+    expect(canLeaveOut(op('paused'), member('a', 'detached', 'Held by Ada Pilot'), { a: off, b: up, c: up })).toBe(true);
+    expect(canLeaveOut(op('paused'), member('a', 'detached', lost), { a: up, b: up, c: up })).toBe(false);
+    // Done with it, never uploaded to, or left out already (by its message): none waits for it.
+    expect(canLeaveOut(op('returning'), member('a', 'done', lost), { a: off, b: up, c: up })).toBe(false);
+    expect(canLeaveOut(op('ready'), member('a', 'upload_failed', null), { a: off, b: down, c: down })).toBe(false);
+    const left = 'Left out by Ada Owner: no data link – the others no longer wait for it, nor keep clear of where it may fly';
+    expect(canLeaveOut(op('running'), member('a', 'detached', left), { a: off, b: up, c: up })).toBe(false);
+    const leftAfter = `${lost} – left out by Ada Owner: the others no longer keep clear of where it may fly`;
+    expect(canLeaveOut(op('aborted'), member('a', 'paused', leftAfter), { a: off, b: up, c: up })).toBe(false);
+    // Ended: while another of its drones is in the air – once all of them are down, none waits for it.
+    expect(canLeaveOut(op('aborted'), member('a', 'paused', lost), { a: up, b: up, c: down })).toBe(true);
+    expect(canLeaveOut(op('completed'), member('a', 'flying', null), { a: off, b: down, c: up })).toBe(true);
+    expect(canLeaveOut(op('aborted'), member('a', 'paused', lost), { a: up, b: down, c: down })).toBe(false);
+    expect(canLeaveOut(op('failed'), member('a', 'flying', null), { a: off, b: down })).toBe(false);
+    expect(leftOut(left)).toBe(true);
+    expect(leftOut(leftAfter)).toBe(true);
+    expect(leftOut(lost)).toBe(false);
+    expect(leftOut(null)).toBe(false);
+  });
+});
+
 describe('the area of the safety map asked for around the view', () => {
   const NUMBER = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*$/i;
   const onGrid = (v: number, span: number) => {
@@ -315,6 +370,28 @@ describe('places near the antimeridian on the maps', () => {
     expect(fitAcross([[-15, -179.5]])).toEqual([[-15, -179.5]]);
     expect(fitAcross([[25, 121], [-15, -179]])).toEqual([[25, 121], [-15, -179]]);
     expect(fitAcross([[-15, 179], [-15, 178]])).toEqual([[-15, 179], [-15, 178]]);
+  });
+
+  it('a place wholly beyond where the 2D maps end (85°) is not drawn; a circle near a pole is drawn as its own points – round the pole, the cap it holds', () => {
+    // The round-60 review's: a 300 m cylinder at -89.999° – Leaflet drew it as a line round the world.
+    const ring = (lat: number, lon: number, r: number) => circlePolygon({ lat, lon }, r, 96).map((q): [number, number] => [q.lat, q.lon]);
+    const polar = ring(-89.999, 0, 300);
+    expect(capOutline(polar)).not.toBeNull();
+    expect(beyondMap(polar)).toBe(true);
+    expect(beyondMap(polar.map(([lat, lon]) => [-lat, lon]))).toBe(true);
+    // Partly on the map: drawn (what lies beyond is along the map's edge); north and south together: drawn.
+    expect(beyondMap([[-89.9, 0], [-84, 120]])).toBe(false);
+    expect(beyondMap([[86, 0], [-86, 0]])).toBe(false);
+    expect(beyondMap([[MAP_MAX_LAT, 0]])).toBe(false);
+    expect(beyondMap([])).toBe(false);
+    // A circle round the north pole from 84° (1000 km): its points go round it – closed round it.
+    const big = ring(84, 30, 1_000_000);
+    expect(84 + 1_000_000 / 111_195).toBeGreaterThan(CIRCLE_AS_POINTS_LAT);
+    expect(capOutline(big)).not.toBeNull();
+    expect(beyondMap(big)).toBe(false);
+    expect(worldCopies(big, true)[0]!.slice(-2).map(([lat]) => lat)).toEqual([90, 90]);
+    // One near a pole that does not hold it: not closed round it.
+    expect(capOutline(ring(82, 30, 100_000))).toBeNull();
   });
 });
 

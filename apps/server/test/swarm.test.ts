@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { destinationPoint, haversineDistance, lonSpan, missionPath, newItemId, normalizeLon, spanRefusal, type MissionPlan, type SwarmDto } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
-import { addMember, api, cutDataLink, recordCommands, signup, stallDataLink, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
+import { addMember, api, cutDataLink, dropProgress, recordCommands, signup, stallDataLink, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 
@@ -76,6 +76,10 @@ const standing = () =>
 const backWhereTheyStarted = (start: Map<string, { lat: number; lon: number }>) => {
   for (const d of drones) expect(haversineDistance(s.ctx.hub.droneState(d.id)!.telemetry!, start.get(d.id)!), d.name).toBeLessThan(5);
 };
+type Drone = (typeof drones)[number];
+/** A member's message as its link counts as lost, a pause sent to it unanswered: heard from again by then (not judged yet) – and not. */
+const HEARD_AGAIN = 'Its data link was lost for a while – heard again, it is paused once it has told where it is in its mission';
+const LOST_PAUSE = 'Data link lost – it is paused once it is back – until then it flies on to its next sync point and holds there';
 /** The drone loiters at a hold of its swarm mission (an unlimited loiter), in MISSION mode. */
 const atHold = (d: (typeof drones)[number]) => {
   const it = d.sim.mission?.items[d.sim.missionIndex];
@@ -283,7 +287,7 @@ describe('swarm operations', () => {
       await waitFor(() => (rec.log.slice(from).filter((c) => c.droneId !== late.id && c.command === 'goto').length === 2 ? true : null), 10_000);
       await new Promise((r) => setTimeout(r, 1500));
       expect(rec.log.slice(from).filter((c) => c.droneId === late.id)).toEqual([]);
-      expect(swarmUpdates(op.id).at(-1)!.message).toBe('Climbing to separate return altitudes');
+      expect(swarmUpdates(op.id).at(-1)!.message).toBe(`Climbing to separate return altitudes – ${late.name} is held up (see its message)`);
       hub.dataLate = real;
       const done = await finalState(op.id);
       expect(done.state).toBe('completed');
@@ -520,7 +524,17 @@ describe('swarm operations', () => {
     const before = audited();
     expect((await call('POST', `${org}/swarms/${ready.id}/actions`, { action: 'pause' })).statusCode).toBe(409);
     expect(audited()).toBe(before);
-    expect((await call('POST', `${org}/swarms/${ready.id}/actions`, { action: 'end' })).statusCode).toBe(200);
+    // Ended before take-off while one is off its data link: on the ground, it has nothing to go on
+    // with once back – none is said to.
+    const off = drones[2]!;
+    const link = cutLink(off);
+    await waitFor(() => (s.ctx.hub.droneState(off.id)?.online ? null : true), 10_000);
+    const endedReady = await call('POST', `${org}/swarms/${ready.id}/actions`, { action: 'end' });
+    expect(endedReady.statusCode).toBe(200);
+    expect(endedReady.json()).toMatchObject({ state: 'aborted', message: 'Ended by Olivia Owner' });
+    expect((endedReady.json() as SwarmDto).members.map((m) => m.message)).toEqual([null, null, null]);
+    link.back();
+    await waitFor(() => (s.ctx.hub.droneState(off.id)?.online && s.ctx.hub.droneState(off.id)?.telemetry ? true : null), 20_000);
   }, 150_000);
 
   it('lets a member that left the operation in the air fly through its holds; refused commands keep it in', async () => {
@@ -563,7 +577,7 @@ describe('swarm operations', () => {
       expect(lost.members.find((m) => m.droneId === b.id)).toMatchObject({ state: 'flying', message: 'Data link lost – it holds by itself at its next sync point, where the others wait for it' });
       const note = await viewer.wait((m) => m.type === 'notification' && m.notification.code === 'swarm_member_link_lost' && m.notification.droneId === b.id);
       expect(note.notification.message).toBe(
-        `Swarm-2 in "Link lost in the air": data link lost – it holds by itself at its next sync point, where the others wait for it. The others keep at least 10 m from where it may fly; return all home, land all or end the operation if it does not come back.`,
+        `Swarm-2 in "Link lost in the air": data link lost – it holds by itself at its next sync point, where the others wait for it. The others keep at least 10 m from where it may fly. If it does not come back, the others go on waiting for it – after Return all at their next step home, after Land all or End wherever their way would come within 10 m of where it may go: once you know where it is (landed, or out of their way), leave it out and they no longer wait for it.`,
       );
       // … it holds at its next sync point, and the others wait for it at theirs: none is released.
       await waitFor(() => (atHold(b) && swarmUpdates(op.id).at(-1)!.members.every((m) => m.droneId === b.id || m.state === 'waiting') ? true : null), 30_000);
@@ -575,7 +589,7 @@ describe('swarm operations', () => {
       expect((await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'pause' })).json().state).toBe('paused');
       const refused = await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'resume' });
       expect(refused.statusCode).toBe(409);
-      expect(refused.json().message).toBe('Swarm-2 has no data link – resuming waits for it');
+      expect(refused.json().message).toBe('Swarm-2 has no data link – resuming waits for it; once you know where it is, leave it out (or return all home, land all, end the operation)');
       // Back: it is judged by what it says (at its hold) – paused like the others; resumed, all are
       // released together.
       link.back();
@@ -627,7 +641,7 @@ describe('swarm operations', () => {
       // Said once, as its message says it (its pause was on its way as its link counted as lost).
       const note = await viewer.wait((m) => m.type === 'notification' && m.notification.code === 'swarm_member_link_lost' && m.notification.data?.swarmId === id);
       expect(note.notification.message).toBe(
-        `Swarm-2 in "Silent link": data link lost – it is paused once it is back – until then it flies on to its next sync point and holds there. The others keep at least 10 m from where it may fly; return all home, land all or end the operation if it does not come back.`,
+        `Swarm-2 in "Silent link": data link lost – it is paused once it is back – until then it flies on to its next sync point and holds there. The others keep at least 10 m from where it may fly. If it does not come back, the others go on waiting for it – after Return all at their next step home, after Land all or End wherever their way would come within 10 m of where it may go: once you know where it is (landed, or out of their way), leave it out and they no longer wait for it.`,
       );
       // (Its pause, sent at once, unanswered: 10 s after it was sent.)
       const sent = () => rec.log.filter((c) => c.droneId === b.id && c.command === 'mission_pause');
@@ -636,7 +650,7 @@ describe('swarm operations', () => {
       expect(sent()[0]!.at - asked).toBeLessThan(1000);
       const refused = await call('POST', `${org}/swarms/${id}/actions`, { action: 'resume' });
       expect(refused.statusCode).toBe(409);
-      expect(refused.json().message).toBe('Swarm-2 has no data link – resuming waits for it');
+      expect(refused.json().message).toBe('Swarm-2 has no data link – resuming waits for it; once you know where it is, leave it out (or return all home, land all, end the operation)');
       // Meanwhile it flew on to its next sync point: where it is in its mission is not known here.
       await waitFor(() => (atHold(b) ? true : null), 20_000);
       const member = () => runtime(id).members.find((m) => m.droneId === b.id)!;
@@ -774,7 +788,20 @@ describe('swarm operations', () => {
     const link = cutLink(b);
     await waitFor(() => swarmUpdates(op.id).find((u) => u.members.find((m) => m.droneId === b.id)?.message?.startsWith('Data link lost')), 10_000);
     // Ended while its link is lost: it goes on by itself once it is back – through the holds ahead.
-    expect((await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'end' })).json().message).toBe('Ended by Olivia Owner – Swarm-2 has no data link and goes on by itself once back');
+    const ended: SwarmDto = (await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'end' })).json();
+    expect(ended.message).toBe('Ended by Olivia Owner – Swarm-2 has no data link and goes on by itself once back');
+    // What each says from now on: the lost one what it does until and once it is back; the others fly
+    // on, nothing waited for.
+    expect(ended.members.map((m) => [m.name, m.message])).toEqual([
+      ['Swarm-1', null],
+      [
+        'Swarm-2',
+        expect.stringMatching(
+          /^Data link lost – (it flies on to its next sync point and holds there|it holds by itself at its sync point); once it is back it goes on with its mission, once its way on is at least 10 m from where the others may go$/,
+        ),
+      ],
+      ['Swarm-3', null],
+    ]);
     // Unreachable, it flies on to a hold of the operation and waits there.
     await waitFor(() => (atHold(b) ? true : null), 60_000);
     const hub = s.ctx.hub;
@@ -800,6 +827,68 @@ describe('swarm operations', () => {
       hub.dataLate = real;
       b.sim.handleCommand = handle;
       rec.restore();
+    }
+    await landed();
+    backWhereTheyStarted(start);
+  }, 180_000);
+
+  it('ended while paused, the pauses of two members lost on the way – one with no data link, one heard again but not judged yet: each goes on with its mission by itself (the one with no data link once back), through the holds ahead', async () => {
+    const start = standing();
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    // A long first leg (600 m, flown in a few seconds at ten times the speed): they are on it as the
+    // operation is paused.
+    const far = destinationPoint(HOME, 0, 600);
+    const plan: MissionPlan = {
+      ...basePlan(),
+      items: [
+        { id: newItemId(), type: 'takeoff', alt: 12 },
+        { id: newItemId(), type: 'waypoint', ...far, alt: 12 },
+        { id: newItemId(), type: 'waypoint', ...destinationPoint(far, 90, 80), alt: 12 },
+        { id: newItemId(), type: 'rtl' },
+      ],
+    };
+    const longLeg = (await call('POST', `${org}/missions`, { name: 'Long first leg', plan })).json().id;
+    const op: SwarmDto = (await call('POST', `${org}/swarms`, body({ name: 'Pauses lost, then ended', missionId: longLeg }))).json();
+    expect((await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' })).statusCode).toBe(200);
+    const [, b, c] = drones as [Drone, Drone, Drone];
+    const north = (d: Drone) => (d.sim.telemetry().lat - HOME.lat) * 111_320;
+    const member = (d: Drone) => swarmUpdates(op.id).at(-1)!.members.find((m) => m.droneId === d.id)!;
+    await waitFor(() => (drones.every((d) => member(d).state === 'flying' && north(d) > 60 && north(d) < 300) ? true : null), 60_000, 10);
+    // Their links go silent (their connections open) as the operation is paused: their pauses go
+    // nowhere – they fly on with their missions, to the holds ahead.
+    const lost = stallLink(b);
+    const heard = stallLink(c);
+    const stalledAt = Date.now();
+    const pausing = call('POST', `${org}/swarms/${op.id}/actions`, { action: 'pause' });
+    // One is heard again before its pause times out – where it is in its mission (told every second)
+    // still going nowhere.
+    await new Promise((r) => setTimeout(r, Math.max(0, stalledAt + 6000 - Date.now())));
+    heard.back();
+    const progress = dropProgress(c.client);
+    try {
+      const paused = await pausing;
+      expect(paused.statusCode, paused.body).toBe(200);
+      await waitFor(() => (member(b).message === LOST_PAUSE && member(c).message === HEARD_AGAIN ? true : null), 10_000);
+      expect([member(b).state, member(c).state]).toEqual(['paused', 'paused']);
+      const rec = recordCommands(s.ctx);
+      try {
+        const ended = await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'end' });
+        expect(ended.json().message).toBe(`Ended by Olivia Owner – ${b.name} has no data link and goes on by itself once back – ${c.name} goes on by itself once its way on is at least 10 m from where the others may go`);
+        progress.back();
+        // The one heard again flies on to the hold ahead of it, where it is released as the others are.
+        await waitFor(() => (rec.log.some((x) => x.droneId === c.id && x.command === 'mission_resume') ? true : null), 30_000);
+        // The one with no data link holds at the hold ahead of it …
+        await waitFor(() => (atHold(b) ? true : null), 30_000);
+        await new Promise((r) => setTimeout(r, 1000));
+        expect(rec.log.filter((x) => x.droneId === b.id)).toEqual([]);
+        // … until it is back: on it goes.
+        lost.back();
+        await waitFor(() => (rec.log.some((x) => x.droneId === b.id && x.command === 'mission_resume') ? true : null), 20_000);
+      } finally {
+        rec.restore();
+      }
+    } finally {
+      progress.back();
     }
     await landed();
     backWhereTheyStarted(start);
@@ -940,7 +1029,9 @@ describe('real-time UTM monitoring and the notification centre', () => {
 
   it('reports approach, infringement and the end of an infringement of a restricted area', async () => {
     const d = drones[0]!;
-    const center = destinationPoint(d.home, 0, 120);
+    // Measured from where it stands (a test that failed half way may have landed it away from its home – see afterEach).
+    const stand = { ...s.ctx.hub.droneState(d.id)!.telemetry! };
+    const center = destinationPoint(stand, 0, 120);
     const zone = await call('POST', `/api/v2/organisations/${owner.orgId}/airspace/zones`, { name: 'Test helipad', type: 'restricted', geometry: { kind: 'circle', center, radiusM: 30 }, floorM: 0, ceilingM: 150 });
     expect(zone.statusCode).toBe(201);
     expect((await cmd(d.id, 'takeoff', { alt: 15 })).result).toBe('accepted');
@@ -951,7 +1042,7 @@ describe('real-time UTM monitoring and the notification centre', () => {
     const inside = await note('zone_infringement', d.id);
     expect(inside.notification).toMatchObject({ level: 'critical', category: 'airspace', title: 'Inside restricted area' });
     // Leaving the zone resolves the infringement.
-    await cmd(d.id, 'goto', { ...d.home, alt: 15 });
+    await cmd(d.id, 'goto', { lat: stand.lat, lon: stand.lon, alt: 15 });
     const resolved = await viewer.wait((m) => m.type === 'notification' && m.notification.id === inside.notification.id && m.notification.resolvedAt, 30_000);
     expect(resolved.notification.resolvedAt).toBeTruthy();
   }, 60_000);

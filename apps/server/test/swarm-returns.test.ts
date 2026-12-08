@@ -374,7 +374,8 @@ describe('swarm ways home', () => {
       await waitFor(() => swarmUpdates(op.id).find((u) => u.members.find((m) => m.droneId === b.id)?.message?.startsWith('Data link lost')), 10_000);
       const before = taken.get(b.id)!.length;
       const ret: SwarmDto = (await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'rtl' })).json();
-      expect(ret).toMatchObject({ state: 'returning', message: 'Climbing to separate return altitudes' });
+      // Held up: it, its data link lost.
+      expect(ret).toMatchObject({ state: 'returning', message: 'Climbing to separate return altitudes – Row-2 is held up (see its message)' });
       expect(ret.members.find((m) => m.droneId === b.id)).toMatchObject({
         state: 'returning',
         message: 'Data link lost – it is sent on its way home once it is back – the others wait for it at their next step home',
@@ -384,7 +385,7 @@ describe('swarm ways home', () => {
       const rt = (s.ctx.swarms as unknown as { ops: Map<string, { members: { droneId: string; homewardReady: boolean }[] }> }).ops.get(op.id)!;
       await waitFor(() => (atHold(b) && rt.members.every((m) => m.droneId === b.id || m.homewardReady) ? true : null), 60_000);
       await new Promise((r) => setTimeout(r, 1500));
-      expect(swarmUpdates(op.id).at(-1)!.message).toBe('Climbing to separate return altitudes');
+      expect(swarmUpdates(op.id).at(-1)!.message).toBe('Climbing to separate return altitudes – Row-2 is held up (see its message)');
       expect(taken.get(b.id)!.length).toBe(before);
       // Back: sent its climb; once it is at its return altitude all fly home, then land together.
       link.back();
@@ -478,7 +479,7 @@ describe('swarm ways home', () => {
       const notes = () => viewer.messages.filter((m) => m.type === 'notification' && m.notification.code === 'swarm_member_link_lost' && m.notification.data?.swarmId === op.id);
       await waitFor(() => notes()[0], 5_000);
       expect(notes().map((m) => m.notification.message)).toEqual([
-        `Row-2 in "Land all, silent": data link lost – it is told to land once it is back, unless it has landed by then. The others keep at least 10 m from where it may fly; return all home, land all or end the operation if it does not come back.`,
+        `Row-2 in "Land all, silent": data link lost – it is told to land once it is back, unless it has landed by then. The others keep at least 10 m from where it may fly. If it does not come back, the others go on waiting for it – after Return all at their next step home, after Land all or End wherever their way would come within 10 m of where it may go: once you know where it is (landed, or out of their way), leave it out and they no longer wait for it.`,
       ]);
       // The others land where they are; it holds at its next sync point – the operation is not over.
       await waitFor(() => (drones.every((d) => d.id === b.id || !s.ctx.hub.droneState(d.id)?.telemetry?.armed) && atHold(b) ? true : null), 90_000);

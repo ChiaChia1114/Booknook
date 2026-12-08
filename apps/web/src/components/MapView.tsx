@@ -6,7 +6,8 @@ import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { ESRI_IMAGERY_URL, SERVER_IMAGERY_URL, clientConfig } from '../lib/client-config';
-import { capOutline, fitAcross, lonCopies, worldCopies, type MapBounds } from '../lib/map-area';
+import { circlePolygon } from '@athena-sky/shared';
+import { CIRCLE_AS_POINTS_LAT, MAP_MAX_LAT, beyondMap, capOutline, fitAcross, lonCopies, worldCopies, type MapBounds } from '../lib/map-area';
 import { useAuth } from '../state/auth';
 
 /**
@@ -163,6 +164,8 @@ export function MapView(props: MapViewProps) {
     });
   }, [me]);
   const layer = useRef<L.LayerGroup | null>(null);
+  /** Says what is not drawn: what lies beyond where the map ends (see `beyondMap`). */
+  const note = useRef<HTMLDivElement | null>(null);
   const fitted = useRef<string | null>(null);
   const onClick = useRef(props.onClick);
   onClick.current = props.onClick;
@@ -184,6 +187,16 @@ export function MapView(props: MapViewProps) {
     if (me) void clientConfig().then((c) => c.imagery && satellite.current?.setUrl(SERVER_IMAGERY_URL));
     L.control.layers({ Map: base, Satellite: satellite.current }, undefined, { position: 'topright' }).addTo(m);
     L.control.scale({ imperial: false }).addTo(m);
+    const beyond = new L.Control({ position: 'bottomleft' });
+    beyond.onAdd = () => {
+      const div = L.DomUtil.create('div', 'map-note');
+      div.setAttribute('role', 'note');
+      div.dataset.testid = 'map-beyond';
+      div.hidden = true;
+      note.current = div;
+      return div;
+    };
+    beyond.addTo(m);
     layer.current = L.layerGroup().addTo(m);
     // Where it is on the Earth – its longitude from -180° to 180° – wherever round the world the map was panned.
     m.on('click', (e: L.LeafletMouseEvent) => {
@@ -231,9 +244,14 @@ export function MapView(props: MapViewProps) {
         ).addTo(g);
       }
     }
+    // What lies wholly beyond where the map ends (85° north or south) is not drawn: said on the map.
+    let beyond = 0;
     // Lines and areas across the antimeridian drawn across it (see `worldCopies`).
-    for (const p of props.polygons ?? []) {
-      if (p.points.length < 3) continue;
+    const area = (p: MapPolygon) => {
+      if (beyondMap(p.points)) {
+        beyond++;
+        return;
+      }
       const style = { color: p.color ?? '#f59e0b', weight: 2, dashArray: p.dashed ? '6 6' : undefined };
       // An area round a pole: closed round it (the cap it holds), outlined along its own edges only.
       const cap = capOutline(p.points);
@@ -243,8 +261,14 @@ export function MapView(props: MapViewProps) {
         poly.addTo(g);
       }
       if (cap) for (const points of worldCopies(cap)) L.polyline(points, { ...style, interactive: false }).addTo(g);
-    }
+    };
+    for (const p of props.polygons ?? []) if (p.points.length >= 3) area(p);
     for (const c of props.circles ?? []) {
+      // Near a pole: drawn as its own points (see `CIRCLE_AS_POINTS_LAT`).
+      if (Math.abs(c.lat) + c.radiusM / 111_195 > CIRCLE_AS_POINTS_LAT) {
+        area({ id: c.id, points: circlePolygon({ lat: c.lat, lon: c.lon }, c.radiusM, 96).map((q): [number, number] => [q.lat, q.lon]), color: c.color, fillOpacity: c.fillOpacity, label: c.label });
+        continue;
+      }
       for (const lon of lonCopies(c.lat, c.lon, c.radiusM)) {
         const circle = L.circle([c.lat, lon], { radius: c.radiusM, color: c.color ?? '#f59e0b', weight: 2, fillOpacity: c.fillOpacity ?? 0.15 });
         if (c.label) circle.bindTooltip(textContent(c.label));
@@ -253,6 +277,10 @@ export function MapView(props: MapViewProps) {
     }
     for (const l of props.lines ?? []) {
       if (l.points.length < 2) continue;
+      if (beyondMap(l.points)) {
+        beyond++;
+        continue;
+      }
       for (const points of worldCopies(l.points)) {
         const line = L.polyline(points, {
           color: l.color ?? '#38bdf8',
@@ -266,6 +294,10 @@ export function MapView(props: MapViewProps) {
       }
     }
     for (const mk of props.markers ?? []) {
+      if (Math.abs(mk.lat) > MAP_MAX_LAT) {
+        beyond++;
+        continue;
+      }
       const color = mk.color ?? '#38bdf8';
       for (const lon of lonCopies(mk.lat, mk.lon)) {
         const marker =
@@ -282,6 +314,10 @@ export function MapView(props: MapViewProps) {
         // Named for assistive technology (the tooltip shows on hover only).
         if (mk.label) marker.getElement()?.setAttribute('aria-label', mk.label);
       }
+    }
+    if (note.current) {
+      note.current.hidden = beyond === 0;
+      note.current.textContent = beyond ? `Not shown: ${beyond === 1 ? 'one place lies' : `${beyond} places lie`} beyond ${Math.floor(MAP_MAX_LAT)}° north or south, where this map ends.` : '';
     }
   }, [props.markers, props.lines, props.polygons, props.circles, props.heat]);
 

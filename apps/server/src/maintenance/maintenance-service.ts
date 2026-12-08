@@ -464,7 +464,10 @@ export class MaintenanceService {
       const dto = this.taskDto(t, usage);
       const status = dto.due.status === 'ok' ? null : dto.due.status;
       if (status === t.notified_status) continue;
-      db.run('UPDATE maintenance_tasks SET notified_status = ? WHERE id = ?', status, t.id);
+      // Read before this check yielded: another one (the hourly check and one after a flight run at
+      // the same time) may have told it since – told once, by the check that changes it first; this
+      // one leaves it then (what changed since, the next check tells).
+      if (db.run('UPDATE maintenance_tasks SET notified_status = ? WHERE id = ? AND notified_status IS ?', status, t.id, t.notified_status).changes !== 1) continue;
       if (!status) continue;
       const left =
         dto.due.status === 'overdue'

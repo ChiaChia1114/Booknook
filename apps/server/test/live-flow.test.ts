@@ -251,6 +251,8 @@ async function rawDrone(
 ) {
   let skew = opts.skew ?? 0;
   let uplink = opts.uplink ?? 0;
+  let dropping = false;
+  let pongs = 0;
   const created = await api(s.app, owner)('POST', `/api/v2/organisations/${owner.orgId}/drones`, { name, model: 'X4' });
   const id = created.json().id as string;
   const ws = new WebSocket(`${s.wsBase}/api/v2/link`, { headers: { authorization: `Bearer ${created.json().linkKey}` } });
@@ -274,7 +276,10 @@ async function rawDrone(
       out({ type: 'hello', firmware: 'raw 1.0', capabilities: { video: true, manualControl: true }, ...(opts.helloTime === false ? {} : { t: clock() }) });
       if (opts.uplinkAfterHello !== undefined) uplink = opts.uplinkAfterHello;
     }
-    if (msg.type === 'ping') out({ type: 'pong', id: msg.id, ...(opts.pongTime === false ? {} : { t: clock() }) });
+    if (msg.type === 'ping' && !dropping) {
+      out({ type: 'pong', id: msg.id, ...(opts.pongTime === false ? {} : { t: clock() }) });
+      pongs++;
+    }
     if (msg.type === 'command' && opts.answer) out({ type: 'ack', id: msg.id, result: 'accepted' });
   });
   await new Promise<void>((r) => ws.once('open', () => r()));
@@ -287,10 +292,20 @@ async function rawDrone(
     stopTelemetry() {
       sending = false;
     },
+    /** Its telemetry comes again. */
+    resumeTelemetry() {
+      sending = true;
+    },
     /** Sets its clock `ms` off the cloud's from now on. */
     setSkew(ms: number) {
       skew = ms;
     },
+    /** The probes it gets from now on go nowhere (as a link computer drops what it gets while its radio link is down) – or are answered again. */
+    dropPings(on: boolean) {
+      dropping = on;
+    },
+    /** How many probes it answered. */
+    pongs: () => pongs,
     stop() {
       clearInterval(pump);
       ws.close();
@@ -391,6 +406,47 @@ describe('Live link: a drone with a slow uplink', () => {
       delivered: false,
       message: 'Timeless has not told its time yet – how old its data is is not known – what it is doing is not known: takeoff not sent',
     });
+    d.stop();
+  });
+
+  it('probes that went nowhere while its link was down do not make its round trip look longer once a later one is answered', async () => {
+    const d = await rawDrone('Dropping');
+    await waitFor(() => d.pongs() >= 1 && (s.ctx.hub.linkTiming(d.id)?.rttMs ?? Infinity) < 1000, 10_000);
+    // Its link computer drops the cloud's probes for a while (its telemetry still comes): each one
+    // waiting makes its round trip look at least as long as it has waited.
+    d.dropPings(true);
+    const sent = d.got.ping ?? 0;
+    await waitFor(() => (d.got.ping ?? 0) >= sent + 3, 10_000);
+    await sleep(500);
+    expect(s.ctx.hub.linkTiming(d.id)!.rttMs).toBeGreaterThan(4000);
+    // Then it answers the next one at once: those sent before it went nowhere (the link keeps
+    // their order) – its round trip is this one's.
+    d.dropPings(false);
+    const answered = d.pongs();
+    await waitFor(() => d.pongs() > answered, 10_000);
+    await sleep(200);
+    expect(s.ctx.hub.linkTiming(d.id)!.rttMs).toBeLessThan(1000);
+    d.stop();
+  });
+
+  it('heard again after nothing came from it for a while, its round trip is measured anew at once', async () => {
+    const d = await rawDrone('Resuming');
+    await waitFor(() => d.pongs() >= 1 && (s.ctx.hub.linkTiming(d.id)?.rttMs ?? Infinity) < 1000, 10_000);
+    // Its radio link is down: nothing comes from it, the probes it gets go nowhere.
+    d.stopTelemetry();
+    d.dropPings(true);
+    const sent = d.got.ping ?? 0;
+    await waitFor(() => (d.got.ping ?? 0) >= sent + 2, 10_000, 10);
+    // Back just after one more went nowhere – the next is 2 s away: it is probed at once, as its
+    // telemetry comes again, and its round trip is that probe's.
+    const got = d.got.ping!;
+    await waitFor(() => ((d.got.ping ?? 0) > got ? true : null), 10_000, 10);
+    const answered = d.pongs();
+    d.dropPings(false);
+    d.resumeTelemetry();
+    await waitFor(() => (d.pongs() > answered ? true : null), 1200, 10);
+    await sleep(50);
+    expect(s.ctx.hub.linkTiming(d.id)!.rttMs).toBeLessThan(1000);
     d.stop();
   });
 });
@@ -659,10 +715,18 @@ describe('Live link: no viewer can load a drone\'s link', () => {
 
   it('tells a viewer when the cloud\'s latest telemetry of the drones it asks about was taken', async () => {
     const v = await viewer();
+    // The cloud's latest sample as the viewer asks and as the answer is read: the answer is one of
+    // them (or one in between) – timed by the cloud's own record, not by when the test gets to read
+    // the answer (a busy machine may take a while to).
+    const before = s.ctx.hub.droneState(droneId)!.telemetryAt!;
     v.send({ type: 'ping', id: 'about', t: Date.now(), late: [droneId, 'not-a-drone'] });
     const pong = await v.wait((m) => m.type === 'pong' && m.id === 'about');
+    const after = s.ctx.hub.droneState(droneId)!.telemetryAt!;
     expect(Object.keys(pong.dataAt)).toEqual([droneId]);
-    expect(Math.abs(pong.dataAt[droneId] - (Date.now() - AGE_MS))).toBeLessThan(500);
+    expect(pong.dataAt[droneId]).toBeGreaterThanOrEqual(before - 100);
+    expect(pong.dataAt[droneId]).toBeLessThanOrEqual(after + 100);
+    // That is when it was taken: two seconds before it arrived (as the drone stamps its samples).
+    expect(Math.abs(after - (Date.now() - AGE_MS))).toBeLessThan(1000);
     v.close();
   });
 });
