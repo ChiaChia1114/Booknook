@@ -9,8 +9,7 @@ import { parseJson } from '../db/database';
 import { audit } from '../lib/audit';
 import { randomToken, sha256Hex } from '../lib/crypto';
 import { HttpError, badRequest, conflict, forbidden, notFound } from '../lib/errors';
-import { deleteFlightsInBatches, dronesInFlight, storedFilesOf } from '../flights/cleanup';
-import { deleteInBatches } from '../db/batches';
+import { clearOrganisationInBatches, dronesInFlight, storedFilesOf } from '../flights/cleanup';
 import { afterWhere, skipSteps, type IndexedList } from '../lib/keyset';
 import { runSliced } from '../lib/slice';
 import { nowIso, uuid } from '../lib/util';
@@ -42,26 +41,6 @@ const FleetBody = Type.Object({
 const FleetPatch = Type.Partial(FleetBody);
 
 const tag = { tags: ['organisations'] };
-/**
- * The tables of an organisation that can be large, deleted a batch at a time before the organisation
- * itself (each found by an index leading with `org_id` – see migration 26): those that refer to the
- * others first, so that deleting those finds nothing left to clear or delete. (Its flights go first –
- * see deleteFlightsInBatches – and its webhook deliveries by their webhook.)
- */
-const ORG_TABLES_IN_BATCHES = [
-  'notifications',
-  'audit_log',
-  'authorizations',
-  'schedules',
-  'swarm_operations',
-  'maintenance_records',
-  'maintenance_tasks',
-  'firmware_updates',
-  'airspace_zones',
-  'missions',
-  'drones',
-  'fleets',
-] as const;
 const LOCATE_TABLES = { drones: 'drones', flights: 'flights', missions: 'missions' } as const;
 const LocateParams = Type.Object({
   kind: Type.Union([Type.Literal('drones'), Type.Literal('flights'), Type.Literal('missions')]),
@@ -172,15 +151,11 @@ export function registerOrgRoutes(app: FastifyInstance, ctx: AppContext): void {
       // The links of its drones closed and refused meanwhile: none can take off while its flights are deleted.
       if (!hub.retire({ orgId: a.orgId })) throw new HttpError(409, 'organisation_being_deleted', 'The organisation is being deleted already');
       try {
-        // Its flights a batch at a time, the event loop getting turns in between (see
-        // deleteFlightsInBatches), and so the rest of what can be large – the organisation then quick to delete.
+        // Its flights a batch at a time, the event loop getting turns in between, and so the rest of
+        // what can be large (see clearOrganisationInBatches) – the organisation then quick to delete.
         const droneIds = () => db.all<{ id: string }>('SELECT id FROM drones WHERE org_id = ?', a.orgId).map((r) => r.id);
         const drones = new Set(droneIds());
-        await deleteFlightsInBatches(db, ctx.storage, { orgId: a.orgId });
-        for (const { id } of db.all<{ id: string }>('SELECT id FROM webhooks WHERE org_id = ?', a.orgId)) {
-          await deleteInBatches(db, 'webhook_deliveries', 'webhook_id = ?', [id]);
-        }
-        for (const table of ORG_TABLES_IN_BATCHES) await deleteInBatches(db, table, 'org_id = ?', [a.orgId]);
+        await clearOrganisationInBatches(db, ctx.storage, a.orgId);
         // Its zones and authorisations are gone: what was read of them is forgotten.
         ctx.airspace.invalidate(a.orgId);
         ctx.utm.invalidate(a.orgId);

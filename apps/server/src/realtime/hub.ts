@@ -158,6 +158,14 @@ interface DroneConn extends DroneMeta {
   videoTimer: NodeJS.Timeout | null;
   /** When the latest telemetry sample was taken, in the cloud's clock. */
   telemetryAt: number | null;
+  /**
+   * The mission progress it told last on this connection – it tells it again every second while a
+   * mission is loaded (see `mission_progress`): only a change is passed on. Its hello tells it too
+   * (see `restoreMission`). Null until it tells one, and once another mission is loaded.
+   */
+  progress: { seq: number; total: number } | null;
+  /** When it told its mission progress last – changed or not (see `progressAt`). */
+  progressAt: number | null;
 }
 
 interface ViewerConn {
@@ -406,6 +414,8 @@ export class Hub {
       videoSwitchedAt: 0,
       videoTimer: null,
       telemetryAt: null,
+      progress: null,
+      progressAt: null,
     };
     this.drones.set(meta.droneId, conn);
     let connected = this.orgDrones.get(conn.orgId);
@@ -503,6 +513,10 @@ export class Hub {
         const seq = Number(msg.seq);
         const total = Number(msg.total);
         if (!Number.isFinite(seq) || !Number.isFinite(total)) return;
+        conn.progressAt = Date.now();
+        // Told again every second (one lost on the way is told again): only a change is passed on.
+        if (conn.progress && conn.progress.seq === seq && conn.progress.total === total) return;
+        conn.progress = { seq, total };
         if (conn.mission) {
           conn.mission.seq = seq;
           conn.mission.total = total;
@@ -608,7 +622,9 @@ export class Hub {
     if (r && !id) return; // malformed report: keep what is known
     const seq = r && Number.isFinite(Number(r.seq)) ? Number(r.seq) : null;
     if (conn.mission && (!id || conn.mission.missionId === id)) {
-      // Where it got to while the link was lost (its progress messages went nowhere).
+      // Where it got to while the link was lost (its progress messages went nowhere) – told: the
+      // same told again is no change (see `mission_progress`).
+      if (seq !== null) conn.progress = { seq, total: conn.mission.total };
       if (seq !== null && seq !== conn.mission.seq) {
         conn.mission.seq = seq;
         this.fire('progress', conn.orgId, conn.droneId, seq, conn.mission.total);
@@ -629,8 +645,12 @@ export class Hub {
         airspaceAccepted: row.airspace_accepted === 1,
       };
       conn.missionRunning = row.running === 1;
-      // Where it got to while the link was lost (its progress messages went nowhere).
-      if (seq !== null) this.fire('progress', conn.orgId, conn.droneId, seq, row.total);
+      // Where it got to while the link was lost (its progress messages went nowhere) – told: the
+      // same told again is no change (see `mission_progress`).
+      if (seq !== null) {
+        conn.progress = { seq, total: row.total };
+        this.fire('progress', conn.orgId, conn.droneId, seq, row.total);
+      }
       return;
     }
     conn.mission = null;
@@ -977,6 +997,38 @@ export class Hub {
   }
 
   /**
+   * When the drone told its mission progress last, by the clock here – changed or not: it tells it
+   * every second while a mission is loaded (null: not on this connection).
+   */
+  progressAt(droneId: string): number | null {
+    return this.drones.get(droneId)?.progressAt ?? null;
+  }
+
+  /**
+   * How old the drone's latest telemetry is (ms, in the cloud's clock, never less than it is – see
+   * `cloudTime`) and its round trip as last measured (ms, at least as long as a probe still waiting
+   * for its answer); null while it is offline or has sent no telemetry. A command sent now reaches
+   * it within about the round trip: how far it gets meanwhile is what the swarm's clearance checks
+   * allow for.
+   */
+  linkTiming(droneId: string, now = Date.now()): { ageMs: number; rttMs: number } | null {
+    const conn = this.drones.get(droneId);
+    if (!conn || conn.telemetryAt === null) return null;
+    return { ageMs: Math.max(0, now - conn.telemetryAt), rttMs: this.droneRtt(conn, now) ?? 0 };
+  }
+
+  /**
+   * For how long nothing new has come from the drone (ms, in the cloud's clock, never less than it
+   * is – see `cloudTime`): since its latest telemetry – none on this connection yet, since the
+   * connection was accepted. Null while it is offline.
+   */
+  quietFor(droneId: string, now = Date.now()): number | null {
+    const conn = this.drones.get(droneId);
+    if (!conn) return null;
+    return Math.max(0, now - (conn.telemetryAt ?? conn.acceptedAt));
+  }
+
+  /**
    * Sends a command on behalf of a user. Enforces permission and the control lock.
    * Resolves with the drone's first acknowledgement (or timeout).
    */
@@ -1271,6 +1323,8 @@ export class Hub {
               airspaceAccepted: mission.airspaceAccepted === true,
             };
             conn.missionRunning = false;
+            // Its progress is this mission's from now on: the first it tells is passed on.
+            conn.progress = null;
             this.saveLoadedMission(conn);
             this.broadcastStatus(conn);
           }

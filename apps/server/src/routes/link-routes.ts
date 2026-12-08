@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { Readable } from 'node:stream';
 import type { AppContext } from '../context';
 import { sha256Hex } from '../lib/crypto';
-import { badRequest, refuseWhileDeleted, unauthorized } from '../lib/errors';
+import { badRequest, refuseWhileDeleted, unauthorized, unavailable } from '../lib/errors';
 import { nowIso, safeFilename, uuid } from '../lib/util';
 import { LogFormatError, normalizeLogSteps } from '../flights/ingest';
 import { ULogError } from '../flights/ulog';
@@ -16,6 +16,9 @@ import { runSliced } from '../lib/slice';
  * POST /api/v2/link/logs – post-flight sync of the on-board log (raw .ulg/.csv body).
  * The log is attached to the matching live flight, or becomes a new flight record.
  */
+
+/** When a drone is told to send its log again: the flight it belongs to is still being imported (s). */
+export const LOG_RETRY_S = 30;
 export async function registerLinkRoutes(app: FastifyInstance, ctx: AppContext): Promise<void> {
   const { db, storage, config } = ctx;
   await app.register(async (sub) => {
@@ -53,16 +56,25 @@ export async function registerLinkRoutes(app: FastifyInstance, ctx: AppContext):
         // The flight this log belongs to, when already recorded (live, or from another log of it).
         // A log without its own time base (dated to end now) belongs to the live flight that has
         // just ended (±2 min) – the drone syncs it after landing.
-        const known = log.absoluteTime
+        const match = log.absoluteTime
           ? sameFlightAs(db, drone.id, log.startedAt, log.endedAt)
-          : (db.get<{ id: string }>(
-              `SELECT id FROM flights WHERE drone_id = ? AND source = 'live'
+          : (db.get<{ id: string; processing: 0 | 1 }>(
+              `SELECT id, status = 'processing' AS processing FROM flights WHERE drone_id = ? AND source = 'live'
                  AND started_at <= ? AND COALESCE(ended_at, ?) >= ? ORDER BY started_at DESC LIMIT 1`,
               drone.id,
               new Date(log.endedAt + 120_000).toISOString(),
               nowIso(),
               new Date(log.startedAt - 120_000).toISOString(),
-            )?.id ?? null);
+            ) ?? null);
+        // The log of that flight is still being imported (uploaded on the web, say): this one is not
+        // acknowledged before that is in – the import may yet be cut short, its flight removed. The
+        // drone sends it again later (503 with Retry-After); nothing of it is kept meanwhile.
+        if (match?.processing) {
+          storage.remove(stored.storagePath);
+          reply.header('retry-after', String(LOG_RETRY_S));
+          throw unavailable('The flight of this log is still being imported – send it again later');
+        }
+        const known = match?.id ?? null;
         const file = { kind, filename, size: stored.size, sha256: stored.sha256, storagePath: stored.storagePath, uploadedBy: null };
         if (known) {
           const dup = db.tx(() => {

@@ -10,6 +10,7 @@ export * from './airframes';
 export * from './simulate';
 export * from './planning';
 export * from './swarm';
+export * from './clearance';
 export * from './deviation';
 export * from './predict';
 export * from './vision';

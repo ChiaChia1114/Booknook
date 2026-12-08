@@ -339,3 +339,188 @@ describe('control lock across reconnections', () => {
     }
   });
 });
+
+describe('mission progress told again every second', () => {
+  it('passes on only a change – what its hello told is no change; the first of another mission always is', async () => {
+    const WebSocket = (await import('ws')).default;
+    const call = api(s.app, owner);
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const created = (await call('POST', `${org}/drones`, { name: 'Progress', model: 'X4' })).json();
+    const id = created.id as string;
+    const here = destinationPoint(HOME, 180, 300);
+    const plan = (east: number) => {
+      const wp = destinationPoint(here, 90, east);
+      return { items: [{ type: 'takeoff', alt: 6 }, { type: 'waypoint', lat: wp.lat, lon: wp.lon, alt: 6 }, { type: 'land' }], rallyPoints: [], defaultSpeed: 8, defaultAlt: 6 };
+    };
+    const v = new Viewer(`${s.wsBase}/api/v2/live?org=${owner.orgId}`, { cookie: owner.cookie, origin: s.baseUrl });
+    await v.opened;
+    const told = () => v.messages.filter((m) => m.type === 'mission_progress' && m.droneId === id).map((m) => `${m.seq}/${m.total}`);
+    // What the cloud's own services hear of it (the swarm operations).
+    const heard: string[] = [];
+    const onProgress = (_orgId: string, droneId: string, seq: number, total: number) => {
+      if (droneId === id) heard.push(`${seq}/${total}`);
+    };
+    s.ctx.hub.events.on('progress', onProgress);
+    // A drone of its own: the mission it has on board, as its hello says it.
+    let onBoard: { id: string; seq: number; total: number } | undefined;
+    const uploaded: string[] = [];
+    const connect = async () => {
+      const ws = new WebSocket(`${s.wsBase}/api/v2/link`, { headers: { authorization: `Bearer ${created.linkKey}` } });
+      const send = (m: object) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(m));
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) return;
+        const m = JSON.parse(data.toString());
+        if (m.type === 'welcome') send({ type: 'hello', firmware: 'raw 1.0', capabilities: {}, ...(onBoard ? { mission: onBoard } : {}) });
+        if (m.type === 'ping') send({ type: 'pong', id: m.id, t: Date.now() });
+        if (m.type === 'mission_upload') {
+          uploaded.push(m.missionId);
+          send({ type: 'mission_ack', id: m.id, result: 'accepted' });
+        }
+      });
+      await new Promise((r) => ws.once('open', r));
+      const pump = setInterval(
+        () =>
+          send({
+            type: 'telemetry',
+            t: Date.now(),
+            lat: here.lat,
+            lon: here.lon,
+            altMsl: 10,
+            altRel: 0,
+            heading: 0,
+            groundSpeed: 0,
+            climbRate: 0,
+            roll: 0,
+            pitch: 0,
+            yaw: 0,
+            battery: { pct: 90, voltage: 16 },
+            gps: { fix: 3, satellites: 12 },
+            mode: 'HOLD',
+            armed: false,
+            inAir: false,
+          }),
+        100,
+      );
+      await waitFor(() => s.ctx.hub.telemetryOf(id));
+      /** Tells its progress (as every second) – once the cloud has heard it. */
+      const progress = async (seq: number, total: number) => {
+        const before = s.ctx.hub.progressAt(id) ?? 0;
+        await new Promise((r) => setTimeout(r, 5));
+        send({ type: 'mission_progress', seq, total });
+        await waitFor(() => ((s.ctx.hub.progressAt(id) ?? 0) > before ? true : null), 5_000);
+      };
+      return {
+        progress,
+        close: () => {
+          clearInterval(pump);
+          ws.close();
+        },
+      };
+    };
+    const upload = async (east: number) => {
+      const mission = (await call('POST', `${org}/missions`, { name: `Hop ${east} m`, plan: plan(east) })).json();
+      const up = await call('POST', `${org}/missions/${mission.id}/upload`, { droneId: id });
+      expect(up.json(), up.body).toMatchObject({ result: 'accepted' });
+      return mission.id as string;
+    };
+    let link = await connect();
+    try {
+      await upload(30);
+      // Told again every second: passed on once – each change once.
+      await link.progress(0, 3);
+      await link.progress(0, 3);
+      await link.progress(0, 3);
+      await link.progress(1, 3);
+      await link.progress(1, 3);
+      expect(told()).toEqual(['0/3', '1/3']);
+      expect(heard).toEqual(['0/3', '1/3']);
+      // Another mission: the first it tells is passed on, the same as the last of the one before.
+      const second = await upload(40);
+      await link.progress(1, 3);
+      await link.progress(1, 3);
+      expect(told()).toEqual(['0/3', '1/3', '1/3']);
+      expect(heard).toEqual(['0/3', '1/3', '1/3']);
+      // Back on a new connection, its hello telling where it got to meanwhile: heard once – what it
+      // tells again then is no change; the next is.
+      link.close();
+      await waitFor(() => (s.ctx.hub.isOnline(id) ? null : true));
+      onBoard = { id: second, seq: 2, total: 3 };
+      link = await connect();
+      await waitFor(() => (heard.length === 4 ? true : null));
+      expect(heard.at(-1)).toBe('2/3');
+      await link.progress(2, 3);
+      await link.progress(2, 3);
+      expect(s.ctx.hub.droneState(id)?.mission).toMatchObject({ missionId: second, seq: 2, total: 3 });
+      // A newer connection taking over from this one (as after a hand-over), its hello telling the
+      // same: no change – nor is what it tells again then.
+      const helloed = new Promise<void>((r) => {
+        const on = (_orgId: string, droneId: string) => {
+          if (droneId !== id) return;
+          s.ctx.hub.events.off('hello', on);
+          r();
+        };
+        s.ctx.hub.events.on('hello', on);
+      });
+      const old = link;
+      link = await connect();
+      await helloed;
+      old.close();
+      await link.progress(2, 3);
+      expect(heard).toEqual(['0/3', '1/3', '1/3', '2/3']);
+      expect(told()).toEqual(['0/3', '1/3', '1/3']);
+      await link.progress(3, 3);
+      expect(heard).toEqual(['0/3', '1/3', '1/3', '2/3', '3/3']);
+      expect(told()).toEqual(['0/3', '1/3', '1/3', '3/3']);
+      expect(uploaded).toHaveLength(2);
+    } finally {
+      s.ctx.hub.events.off('progress', onProgress);
+      link.close();
+      v.close();
+    }
+  });
+
+  it('the reference client tells it again every second while a mission is loaded – never what it told late of a mission replaced since', async () => {
+    const call = api(s.app, owner);
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const created = (await call('POST', `${org}/drones`, { name: 'Progress again', model: 'X4' })).json();
+    const id = created.id as string;
+    const here = destinationPoint(HOME, 200, 300);
+    const sim = new VirtualDrone({ home: here, groundAltMsl: 10, seed: 13 });
+    const link = new LinkClient({ url: `${s.wsBase}/api/v2/link`, key: created.linkKey, drone: sim, timeScale: 4 });
+    // A slow link: what it says of its mission arrives 1.5 s after it said it.
+    link.progressDelayMs = 1500;
+    link.start();
+    const told = () => viewer.messages.filter((m) => m.type === 'mission_progress' && m.droneId === id).map((m) => `${m.seq}/${m.total}`);
+    const upload = async (east: number) => {
+      const wp = destinationPoint(here, 90, east);
+      const plan = { items: [{ type: 'takeoff', alt: 6 }, { type: 'waypoint', lat: wp.lat, lon: wp.lon, alt: 6 }, { type: 'land' }], rallyPoints: [], defaultSpeed: 8, defaultAlt: 6 };
+      const mission = (await call('POST', `${org}/missions`, { name: `Again ${east} m`, plan })).json();
+      const up = await call('POST', `${org}/missions/${mission.id}/upload`, { droneId: id });
+      expect(up.json(), up.body).toMatchObject({ result: 'accepted' });
+      return mission.id as string;
+    };
+    try {
+      await waitFor(() => s.ctx.hub.telemetryOf(id));
+      await upload(30);
+      // Where it got to, as its flight controller says it: told – and told again every second,
+      // passed on once.
+      sim.listener.missionProgress!(1, 3);
+      const heardAt: number[] = [];
+      await waitFor(() => {
+        const at = s.ctx.hub.progressAt(id);
+        if (at !== null && at !== heardAt.at(-1)) heardAt.push(at);
+        return heardAt.length >= 3 ? true : null;
+      }, 10_000);
+      expect(told()).toEqual(['1/3']);
+      // Another mission, loaded while what it said of the one before is still on its way: that is
+      // not sent – nor told again.
+      sim.listener.missionProgress!(2, 3);
+      const second = await upload(40);
+      await new Promise((r) => setTimeout(r, 3000));
+      expect(told()).toEqual(['1/3']);
+      expect(s.ctx.hub.droneState(id)?.mission).toMatchObject({ missionId: second, seq: 0, total: 3 });
+    } finally {
+      await link.stop();
+    }
+  });
+});

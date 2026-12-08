@@ -27,12 +27,19 @@ export interface TestServer {
 /** The indexes migration 26 creates – dropped to make a database as it was before it. */
 const MIGRATION_26_INDEXES = [...(MIGRATIONS[25] as string).matchAll(/CREATE INDEX (\w+)/g)].map((m) => m[1]!);
 
+/** Makes the database as it was before migration 35: without the tasks done once at a start (`startup_tasks`). */
+export function undoMigration35(db: Db): void {
+  db.run('DROP TABLE startup_tasks');
+}
+
 /**
- * Makes the database as it was before migration 30: notifications without the indexes of the
- * unresolved ones and of a category, a drone's by the drone alone; a flight's images by the flight
- * alone; an organisation's firmware updates by the organisation alone (and a drone's not by time).
+ * Makes the database as it was before migration 30 (and those after it): notifications without the
+ * indexes of the unresolved ones and of a category, a drone's by the drone alone; a flight's images
+ * by the flight alone; an organisation's firmware updates by the organisation alone (and a drone's
+ * not by time).
  */
 export function undoMigration30(db: Db): void {
+  undoMigration35(db);
   db.run('DROP INDEX notifications_unresolved');
   db.run('DROP INDEX notifications_org_category');
   db.run('DROP INDEX notifications_drone');
@@ -262,6 +269,40 @@ export function cutDataLink(client: LinkClient): { back(): void } {
       link.stopped = false;
       link.backoffMs = 1000;
       link.connect();
+    },
+  };
+}
+
+/**
+ * A simulated drone's data link goes silent – out of radio range: nothing passes either way (no
+ * telemetry, no answers, no pongs) while its connection stays open; the cloud can tell only from
+ * the silence (its keepalive closes the connection after 15–30 s, and the drone does not connect
+ * again until `back`). The drone notices too (its data-link failsafe). `back` ends the silence –
+ * over the same connection while that is open. `pongs`: the drone's link computer still answers
+ * the cloud's keepalive pings while nothing of the drone passes either way (its flight controller
+ * cut off from it, say) – its connection is not closed.
+ */
+export function stallDataLink(client: LinkClient, opts: { pongs?: boolean } = {}): { back(): void } {
+  const link = client as unknown as { stopped: boolean; backoffMs: number; ws: WebSocket | null; connect(): void; opts: { drone: { setLink(up: boolean): void } } };
+  const ws = link.ws!;
+  const own = ws as unknown as Record<string, unknown>;
+  const emit = ws.emit;
+  link.stopped = true;
+  own.send = () => {};
+  if (!opts.pongs) own.pong = () => {};
+  own.emit = function (this: WebSocket, event: string, ...args: unknown[]) {
+    return event === 'message' || (event === 'ping' && !opts.pongs) ? false : emit.call(this, event, ...args);
+  };
+  link.opts.drone.setLink(false);
+  return {
+    back: () => {
+      delete own.send;
+      if (!opts.pongs) delete own.pong;
+      delete own.emit;
+      link.stopped = false;
+      link.backoffMs = 1000;
+      if (ws.readyState === WebSocket.OPEN) link.opts.drone.setLink(true);
+      else link.connect();
     },
   };
 }

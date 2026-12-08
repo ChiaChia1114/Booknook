@@ -57,6 +57,10 @@ export class LinkClient {
    * moved on – after its answer to the command that moved it on (the protocol does not order them).
    */
   progressDelayMs = 0;
+  /** Where it is in its mission as last told (told again every second while a mission is loaded, see `aux`). */
+  private progress: { seq: number; total: number } | null = null;
+  /** Missions loaded so far: progress told late (`progressDelayMs`) of one replaced since is not sent. */
+  private loads = 0;
   private ws: WebSocket | null = null;
   private physics: ReturnType<typeof setInterval> | null = null;
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
@@ -85,11 +89,8 @@ export class LinkClient {
         this.logger.event(this.opts.drone.now, e.level, e.message);
       },
       missionProgress: (seq, total) => {
-        if (this.progressDelayMs <= 0) return this.send({ type: 'mission_progress', seq, total });
-        const ws = this.ws;
-        setTimeout(() => {
-          if (this.ws === ws) this.send({ type: 'mission_progress', seq, total });
-        }, this.progressDelayMs);
+        this.progress = { seq, total };
+        this.tellProgress(seq, total);
       },
       photo: (p) => {
         this.send({ type: 'payload', kind: 'photo', data: { seq: p.seq, lat: p.lat, lon: p.lon, altMsl: p.altMsl } });
@@ -101,6 +102,19 @@ export class LinkClient {
 
   private log(msg: string): void {
     this.opts.log?.(msg);
+  }
+
+  /**
+   * Tells the cloud where it is in its mission – `progressDelayMs` later, in the order told (never
+   * once another connection or mission has replaced the one it was told on or for).
+   */
+  private tellProgress(seq: number, total: number): void {
+    if (this.progressDelayMs <= 0) return this.send({ type: 'mission_progress', seq, total });
+    const ws = this.ws;
+    const loads = this.loads;
+    setTimeout(() => {
+      if (this.ws === ws && this.loads === loads) this.send({ type: 'mission_progress', seq, total });
+    }, this.progressDelayMs);
   }
 
   get httpBase(): string {
@@ -234,6 +248,11 @@ export class LinkClient {
         return;
       case 'mission_upload': {
         const r = drone.loadMission(msg.missionId, msg.plan);
+        if (r.result === 'accepted') {
+          // Another mission: where it got to in the one before is not told again.
+          this.loads++;
+          this.progress = null;
+        }
         this.send({ type: 'mission_ack', id: msg.id, result: r.result, message: r.message });
         return;
       }
@@ -300,6 +319,10 @@ export class LinkClient {
   private aux(): void {
     const drone = this.opts.drone;
     const now = Date.now();
+    // Where it is in its mission, again every second while one is loaded (as a flight controller
+    // streams it): told while its link was silent – a radio link drops what it cannot carry – it
+    // went nowhere; told again, the cloud has it.
+    if (this.progress && drone.mission) this.tellProgress(this.progress.seq, this.progress.total);
     if (this.opts.adsb) {
       if (drone.inAir && !this.traffic && now - this.lastTrafficAt > 90_000) {
         this.lastTrafficAt = now;
@@ -356,19 +379,25 @@ export class LinkClient {
     const d = this.opts.drone;
     const buf = this.logger.build({ sysName: 'Athena FC', firmware: d.firmware, hardware: d.opts.model, serial: d.opts.serial || undefined, airframe: d.opts.airframe ?? null });
     this.logger.reset();
-    try {
-      const res = await fetch(`${this.httpBase}/api/v2/link/logs`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${this.opts.key}`,
-          'content-type': 'application/octet-stream',
-          'x-filename': `log_${new Date().toISOString().replace(/[:.]/g, '-')}.ulg`,
-        },
-        body: buf,
-      });
-      this.log(`on-board log uploaded: HTTP ${res.status}`);
-    } catch (err) {
-      this.log(`log upload failed: ${(err as Error).message}`);
+    const filename = `log_${new Date().toISOString().replace(/[:.]/g, '-')}.ulg`;
+    // Sent again while the cloud says so (503 with Retry-After: the flight it belongs to is still
+    // being imported) – a few times, as long as the client runs.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const res = await fetch(`${this.httpBase}/api/v2/link/logs`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${this.opts.key}`, 'content-type': 'application/octet-stream', 'x-filename': filename },
+          body: buf,
+        });
+        this.log(`on-board log uploaded: HTTP ${res.status}`);
+        const wait = Number(res.headers.get('retry-after'));
+        if (res.status !== 503 || !(wait > 0) || attempt >= 10 || this.stopped) return;
+        await new Promise((r) => setTimeout(r, Math.min(wait, 300) * 1000));
+        if (this.stopped) return;
+      } catch (err) {
+        this.log(`log upload failed: ${(err as Error).message}`);
+        return;
+      }
     }
   }
 

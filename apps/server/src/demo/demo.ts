@@ -5,7 +5,7 @@
  *
  *   Login: demo@athena-sky.local / athena-demo
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -29,6 +29,7 @@ import { insertLogSteps } from '../flights/flight-service';
 import { runAtOnce } from '../lib/slice';
 import { computeTotals } from '../flights/ingest';
 import { finalizeFlight } from '../flights/finalize';
+import { clearOrganisationInBatches, storedFilesOf } from '../flights/cleanup';
 import { airframeById, type FlightSampleDto } from '@athena-sky/shared';
 
 export const DEMO_EMAIL = 'demo@athena-sky.local';
@@ -36,6 +37,20 @@ export const DEMO_PASSWORD = 'athena-demo';
 /** Dajia Riverside Park, Taipei – open riverside area used as the demo base. */
 export const DEMO_HOME: LatLon = { lat: 25.0732, lon: 121.5355 };
 const GROUND_ALT = 8;
+/** The demo's users – the first its owner. */
+const DEMO_USERS = [
+  { email: DEMO_EMAIL, name: 'Demo Pilot', role: 'owner' },
+  { email: 'maya@athena-sky.local', name: 'Maya Lin (Mission Manager)', role: 'manager' },
+  { email: 'pia@athena-sky.local', name: 'Pia Chen (Pilot)', role: 'pilot' },
+  { email: 'owen@athena-sky.local', name: 'Owen Wu (Observer)', role: 'viewer' },
+] as const;
+/**
+ * The row of `startup_tasks` kept while the demo is seeded. The seeding – its users, organisation,
+ * drones, 30 days of flights with their logs, then the rest – is many statements and files, not one
+ * transaction: one cut short (the server stopped in the middle of it) is found by this row at the
+ * next start in demo mode, what it had written is removed and the demo seeded again from the start.
+ */
+const SEEDING_TASK = 'demo_seeding';
 
 interface DemoDrone {
   id: string;
@@ -128,7 +143,8 @@ export async function seedDemo(ctx: Pick<AppContext, 'db' | 'config' | 'webhooks
   const { db, config } = ctx;
   const keysFile = join(config.dataDir, 'demo-keys.json');
   const existing = db.get<{ id: string }>('SELECT id FROM users WHERE email = ?', DEMO_EMAIL);
-  if (existing) {
+  if (existing && db.get('SELECT 1 FROM startup_tasks WHERE name = ?', SEEDING_TASK)) await removePartialDemo(ctx, existing.id, keysFile);
+  else if (existing) {
     const org = db.get<{ org_id: string }>("SELECT org_id FROM memberships WHERE user_id = ? AND role = 'owner'", existing.id);
     let saved: DemoDrone[] = existsSync(keysFile) ? (JSON.parse(readFileSync(keysFile, 'utf8')) as DemoDrone[]) : [];
     saved = saved.filter((d) => db.get('SELECT 1 FROM drones WHERE id = ? AND link_key_hash = ?', d.id, sha256Hex(d.key)));
@@ -145,14 +161,10 @@ export async function seedDemo(ctx: Pick<AppContext, 'db' | 'config' | 'webhooks
     return saved.map((d) => ({ ...d, airframe: db.get<{ airframe_id: string | null }>('SELECT airframe_id FROM drones WHERE id = ?', d.id)?.airframe_id ?? '' }));
   }
 
+  db.run('INSERT OR REPLACE INTO startup_tasks (name, created_at) VALUES (?, ?)', SEEDING_TASK, nowIso());
   ctx.log.info('seeding demo data…');
   const pw = await hashPassword(DEMO_PASSWORD);
-  const users = [
-    { email: DEMO_EMAIL, name: 'Demo Pilot', role: 'owner' },
-    { email: 'maya@athena-sky.local', name: 'Maya Lin (Mission Manager)', role: 'manager' },
-    { email: 'pia@athena-sky.local', name: 'Pia Chen (Pilot)', role: 'pilot' },
-    { email: 'owen@athena-sky.local', name: 'Owen Wu (Observer)', role: 'viewer' },
-  ].map((u) => ({ ...u, id: uuid() }));
+  const users = DEMO_USERS.map((u) => ({ ...u, id: uuid() }));
   for (const u of users) db.run('INSERT INTO users (id, email, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)', u.id, u.email, u.name, pw, nowIso());
   const orgId = createOrganisation(db, 'Athena Demo Operations', users[0]!.id);
   for (const u of users.slice(1)) db.run('INSERT INTO memberships (org_id, user_id, role, pilot_license, created_at) VALUES (?, ?, ?, ?, ?)', orgId, u.id, u.role, u.role === 'pilot' ? 'CAA-TW-A1-0421' : null, nowIso());
@@ -407,8 +419,30 @@ export async function seedDemo(ctx: Pick<AppContext, 'db' | 'config' | 'webhooks
       uuid(), orgId, drones[0].id, 'Replaced propeller set after a hard landing', at, users[0]!.id, u.hours, u.flights, 'One blade chipped; all four replaced and balanced.', at,
     );
   }
+  db.run('DELETE FROM startup_tasks WHERE name = ?', SEEDING_TASK);
   ctx.log.info({ flights: flightNo }, 'demo data seeded');
   return drones;
+}
+
+/**
+ * Removes what a demo seeding cut short had written (see `SEEDING_TASK`): the organisations its
+ * owner owns – their data a batch at a time, then their files on disk – the demo's users and the
+ * file of its drones' keys. Cut short itself, it is done again at the next start (the row is kept
+ * until a seeding ends).
+ */
+async function removePartialDemo(ctx: Pick<AppContext, 'db' | 'storage' | 'airspace' | 'log'>, ownerId: string, keysFile: string): Promise<void> {
+  const { db } = ctx;
+  const orgs = db.all<{ org_id: string }>("SELECT org_id FROM memberships WHERE user_id = ? AND role = 'owner'", ownerId).map((r) => r.org_id);
+  for (const orgId of orgs) {
+    await clearOrganisationInBatches(db, ctx.storage, orgId);
+    const files = storedFilesOf(db, { orgId });
+    db.run('DELETE FROM organisations WHERE id = ?', orgId);
+    ctx.airspace.invalidate(orgId);
+    for (const f of files) ctx.storage.remove(f);
+  }
+  db.run(`DELETE FROM users WHERE email IN (${DEMO_USERS.map(() => '?').join(', ')})`, ...DEMO_USERS.map((u) => u.email));
+  rmSync(keysFile, { force: true });
+  ctx.log.warn({ organisations: orgs.length }, 'removed the demo data of a seeding cut short – seeding it again');
 }
 
 export async function startDemo(ctx: AppContext, linkUrl: string): Promise<() => Promise<void>> {

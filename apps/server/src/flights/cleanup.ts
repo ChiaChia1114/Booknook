@@ -1,4 +1,5 @@
 import type { Db } from '../db/database';
+import { deleteInBatches } from '../db/batches';
 import { pacer } from '../lib/slice';
 
 /** Who owns the data being deleted: one drone (its flights), or a whole organisation. */
@@ -96,4 +97,39 @@ export async function deleteFlightsInBatches(db: Db, storage: { remove(path: str
     for (const f of files) storage.remove(f.p);
     await pace();
   }
+}
+
+/**
+ * The tables of an organisation that can be large, deleted a batch at a time before the organisation
+ * itself (each found by an index leading with `org_id` – see migration 26): those that refer to the
+ * others first, so that deleting those finds nothing left to clear or delete. (Its flights go first –
+ * see deleteFlightsInBatches – and its webhook deliveries by their webhook.)
+ */
+export const ORG_TABLES_IN_BATCHES = [
+  'notifications',
+  'audit_log',
+  'authorizations',
+  'schedules',
+  'swarm_operations',
+  'maintenance_records',
+  'maintenance_tasks',
+  'firmware_updates',
+  'airspace_zones',
+  'missions',
+  'drones',
+  'fleets',
+] as const;
+
+/**
+ * Deletes what an organisation has that can be large, a batch at a time with the event loop getting
+ * turns in between: its flights (see `deleteFlightsInBatches`), its webhook deliveries, then the
+ * tables of `ORG_TABLES_IN_BATCHES` – the organisation itself then quick to delete (by the caller,
+ * with the files of what was added meanwhile: see `storedFilesOf`).
+ */
+export async function clearOrganisationInBatches(db: Db, storage: { remove(path: string): void }, orgId: string): Promise<void> {
+  await deleteFlightsInBatches(db, storage, { orgId });
+  for (const { id } of db.all<{ id: string }>('SELECT id FROM webhooks WHERE org_id = ?', orgId)) {
+    await deleteInBatches(db, 'webhook_deliveries', 'webhook_id = ?', [id]);
+  }
+  for (const table of ORG_TABLES_IN_BATCHES) await deleteInBatches(db, table, 'org_id = ?', [orgId]);
 }

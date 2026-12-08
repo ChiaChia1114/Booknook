@@ -25,7 +25,7 @@ import { isoInstant } from '../src/lib/util';
 import { AUTH_SELECT } from '../src/airspace/airspace-service';
 import { Db, type Param } from '../src/db/database';
 import { createHash, randomUUID } from 'node:crypto';
-import { addMember, api, cookieHeader, multipart, signup, startServer, undoMigration26, undoMigration28, Viewer, waitFor, type Session, type TestServer } from './helpers';
+import { addMember, api, cookieHeader, multipart, signup, startServer, undoMigration26, undoMigration28, undoMigration35, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 25.0732, lon: 121.5355 };
 // 1×1 transparent PNG
@@ -222,6 +222,52 @@ describe('files a stopped server left being written are removed at the next star
     } finally {
       if (firstUp) await first.close();
       await again?.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('files an earlier release left partly written in their place are removed once after upgrading (round-59 review, polish 1)', () => {
+  it('removes those no row refers to at the first start after the upgrade, and keeps every file a row refers to', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'athena-legacy-'));
+    const servers: TestServer[] = [];
+    try {
+      const first = await startServer({ dataDir });
+      servers.push(first);
+      const me = await signup(first.app);
+      const drone = (await api(first.app, me)('POST', `/api/v2/organisations/${me.orgId}/drones`, { name: 'Legacy' })).json().id as string;
+      const mp = multipart({ droneId: drone }, [{ field: 'file', filename: 'kept.csv', content: Buffer.from(csvFlight(120, 1000, 'time(s)', (ms) => String(ms / 1000))) }]);
+      const r = await first.app.inject({
+        method: 'POST',
+        url: `/api/v2/organisations/${me.orgId}/flights/upload`,
+        headers: { cookie: me.cookie, 'x-csrf-token': me.csrf, 'content-type': mp.contentType },
+        payload: mp.body,
+      });
+      expect(r.statusCode).toBe(201);
+      const kept = first.ctx.db.get<{ storage_path: string }>('SELECT storage_path FROM flight_files WHERE flight_id = ?', r.json().id)!.storage_path;
+      // As before migration 35 – an earlier release, which wrote uploads in their place: stopped in
+      // the middle of a firmware package and of a log, it left the parts written there.
+      undoMigration35(first.ctx.db);
+      first.ctx.db.run('UPDATE schema_version SET version = 34');
+      await first.close();
+      servers.length = 0;
+      const partLog = randomUUID();
+      writeFileSync(join(dataDir, 'files', 'logs', partLog), Buffer.alloc(2_000_000, 3));
+      writeFileSync(join(dataDir, 'files', 'firmware', randomUUID()), Buffer.alloc(1_000_000, 4));
+      const upgraded = await startServer({ dataDir });
+      servers.push(upgraded);
+      expect(readdirSync(join(dataDir, 'files', 'logs'))).toEqual([kept.split('/')[1]]);
+      expect(readdirSync(join(dataDir, 'files', 'firmware'))).toEqual([]);
+      expect(upgraded.ctx.db.all('SELECT * FROM startup_tasks')).toEqual([]);
+      // Done once: not at every start (this release leaves nothing in place that no row refers to).
+      await upgraded.close();
+      servers.length = 0;
+      writeFileSync(join(dataDir, 'files', 'payload', 'later'), 'x');
+      servers.push(await startServer({ dataDir }));
+      expect(readdirSync(join(dataDir, 'files', 'payload'))).toEqual(['later']);
+      expect(readdirSync(join(dataDir, 'files', 'logs'))).toEqual([kept.split('/')[1]]);
+    } finally {
+      for (const x of servers) await x.close();
       rmSync(dataDir, { recursive: true, force: true });
     }
   });

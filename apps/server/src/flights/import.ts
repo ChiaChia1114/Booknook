@@ -5,7 +5,8 @@
  * (status `processing`, the file's checksum taken), then its samples and events a transaction of
  * a few hundred rows at a time, and the flight becomes `completed` once all of them are in. A
  * flight still `processing` when the server starts again was cut short: it is removed, with its
- * file, so the log can be imported again.
+ * file, so the log can be imported again. Nothing else is added to a flight before it is in (another
+ * log of it, images – see `sameFlightAs` and the image upload): what was acknowledged stays.
  */
 import type { Db } from '../db/database';
 import type { FileStorage } from '../lib/storage';
@@ -119,6 +120,7 @@ export async function importFlight(
     // Nothing of a partial import is kept – the log can be imported again.
     const gone = !db.get('SELECT 1 FROM flights WHERE id = ?', flightId);
     await clearFlightRows(db, [flightId]);
+    // Its own log is all it has: nothing else is added to a flight being imported.
     db.run('DELETE FROM flights WHERE id = ?', flightId);
     storage.remove(file.storagePath);
     throw gone ? new ImportGoneError() : err;
@@ -126,13 +128,24 @@ export async function importFlight(
   return flightId;
 }
 
+/**
+ * The files on disk of a flight's rows: its logs and payload images (those of a flight imported
+ * under an earlier release, which took them while it was – see `discardInterruptedImports`).
+ */
+function filesOf(db: Db, flightId: string): string[] {
+  return [
+    ...db.all<{ p: string }>('SELECT storage_path AS p FROM flight_files WHERE flight_id = ?', flightId),
+    ...db.all<{ p: string }>('SELECT storage_path AS p FROM payload_images WHERE flight_id = ?', flightId),
+  ].map((r) => r.p);
+}
+
 /** Removes the flights whose import was cut short (the server stopped meanwhile), with their files. */
 export function discardInterruptedImports(db: Db, storage: FileStorage): number {
   const rows = db.all<{ id: string }>("SELECT id FROM flights WHERE status = 'processing'");
   for (const { id } of rows) {
-    const files = db.all<{ storage_path: string }>('SELECT storage_path FROM flight_files WHERE flight_id = ?', id);
+    const files = filesOf(db, id);
     db.run('DELETE FROM flights WHERE id = ?', id);
-    for (const f of files) storage.remove(f.storage_path);
+    for (const p of files) storage.remove(p);
   }
   return rows.length;
 }

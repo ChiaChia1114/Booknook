@@ -973,6 +973,15 @@ CREATE INDEX schedules_drone ON schedules(drone_id, planned_at, id, org_id);
   // wider wherever that changes it: those of the authorisations requested or approved are worked
   // out again, as by migration 32.
   (db) => reboxWide(db),
+  // 35: earlier releases wrote an upload in its place as it came – a server stopped in the middle of
+  // one left the part written there, which no row refers to (this release writes it below
+  // `incoming/`, swept at every start). A task done once at the next start: the files in their
+  // place that no row refers to removed (see `runStartupTasks`). (The table also marks a demo
+  // seeding under way, one cut short then done again: see `SEEDING_TASK` in demo/demo.ts.)
+  (db) => {
+    db.exec('CREATE TABLE startup_tasks (name TEXT PRIMARY KEY, created_at TEXT NOT NULL)');
+    db.run("INSERT INTO startup_tasks (name, created_at) VALUES ('sweep_placed_files', ?)", new Date().toISOString());
+  },
 ];
 
 /**

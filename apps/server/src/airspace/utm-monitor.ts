@@ -139,7 +139,7 @@ export class UtmMonitor {
       hub: Hub;
       airspace: AirspaceService;
       notifications: NotificationService;
-      /** True when both drones belong to the same running swarm operation. */
+      /** True when both drones fly as one swarm operation (see `SwarmService.sameOperation`). */
       sameSwarm?: (a: string, b: string) => boolean;
     },
     opts: UtmMonitorOptions = {},

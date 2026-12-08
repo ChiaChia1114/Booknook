@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { destinationPoint, haversineDistance, newItemId, type MissionPlan, type SwarmDto } from '@athena-sky/shared';
 import { LinkClient, VirtualDrone } from '@athena-sky/simulator';
-import { api, cutDataLink, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
+import { api, cutDataLink, signup, stallDataLink, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
 const HOME = { lat: 47.3977, lon: 8.5456 };
 const at = (east: number, north: number) => destinationPoint(destinationPoint(HOME, 90, east), 0, north);
@@ -439,6 +439,62 @@ describe('swarm ways home', () => {
       await landed();
       expect(taken.get(b.id)!.slice(before)).toEqual(['land']);
       expect(haversineDistance(s.ctx.hub.droneState(b.id)!.telemetry!, held)).toBeLessThan(3);
+    } finally {
+      tracks.stop();
+    }
+    const closest = tracks.closest();
+    expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(8);
+  }, 240_000);
+
+  it('"Land all" as the link of a member goes silent (its connection open): its landing unanswered, its data link counts as lost – said as its message says it – it lands once it is back', async () => {
+    const org = `/api/v2/organisations/${owner.orgId}`;
+    const op: SwarmDto = (await call('POST', `${org}/swarms`, { missionId, droneIds: drones.map((d) => d.id), options, name: 'Land all, silent' })).json();
+    const tracks = trueTracks();
+    try {
+      await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'start' });
+      await waitFor(() => swarmUpdates(op.id).find((u) => u.members.every((m) => m.syncPassed >= 3 && m.state === 'flying')), 60_000);
+      const b = drones[1]!;
+      const before = taken.get(b.id)!.length;
+      // Silent from now on – its link computer still answers the cloud's keepalive – while its data
+      // is still new: its landing is sent, and goes nowhere. (How long it has been silent is not
+      // counted here – that alone makes it lost after 10 s, see swarm-clearance.test: its landing
+      // unanswered is what tells.)
+      const hub = s.ctx.hub;
+      const quietFor = hub.quietFor.bind(hub);
+      hub.quietFor = (droneId: string, now?: number) => (droneId === b.id ? 0 : quietFor(droneId, now));
+      const link = stallDataLink(b.client, { pongs: true });
+      const lost = 'Data link lost – it is told to land once it is back, unless it has landed by then';
+      try {
+        expect(s.ctx.hub.dataLate(b.id)).toBeNull();
+        const landing = await call('POST', `${org}/swarms/${op.id}/actions`, { action: 'land' });
+        expect(landing.statusCode, landing.body).toBe(200);
+        // Unanswered: its data link counts as lost – its landing owed until it is back.
+        await waitFor(() => (swarmUpdates(op.id).at(-1)!.members.find((m) => m.droneId === b.id)!.message === lost ? true : null), 20_000);
+      } finally {
+        hub.quietFor = quietFor;
+      }
+      expect(s.ctx.hub.isOnline(b.id)).toBe(true);
+      // Said once, as its message says it (its landing was on its way as its link counted as lost).
+      const notes = () => viewer.messages.filter((m) => m.type === 'notification' && m.notification.code === 'swarm_member_link_lost' && m.notification.data?.swarmId === op.id);
+      await waitFor(() => notes()[0], 5_000);
+      expect(notes().map((m) => m.notification.message)).toEqual([
+        `Row-2 in "Land all, silent": data link lost – it is told to land once it is back, unless it has landed by then. The others keep at least 10 m from where it may fly; return all home, land all or end the operation if it does not come back.`,
+      ]);
+      // The others land where they are; it holds at its next sync point – the operation is not over.
+      await waitFor(() => (drones.every((d) => d.id === b.id || !s.ctx.hub.droneState(d.id)?.telemetry?.armed) && atHold(b) ? true : null), 90_000);
+      await new Promise((r) => setTimeout(r, 1000));
+      expect(swarmUpdates(op.id).at(-1)!.state).toBe('returning');
+      expect(taken.get(b.id)!.length).toBe(before);
+      // Back: told to land, where it is.
+      const held = { lat: b.sim.lat, lon: b.sim.lon };
+      link.back();
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(done.members.map((m) => m.state)).toEqual(['done', 'done', 'done']);
+      await landed();
+      expect(taken.get(b.id)!.slice(before)).toEqual(['land']);
+      expect(haversineDistance(s.ctx.hub.droneState(b.id)!.telemetry!, held)).toBeLessThan(3);
+      expect(notes()).toHaveLength(1);
     } finally {
       tracks.stop();
     }

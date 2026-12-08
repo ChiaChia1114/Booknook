@@ -167,6 +167,25 @@ export class FileStorage {
     return { removed, adopted };
   }
 
+  /**
+   * The files in their place that no row refers to (`referenced`: the paths rows of the category
+   * refer to) removed: what an earlier release left of an upload it was writing in its place when
+   * it stopped (see migration 35). Returns how many.
+   */
+  sweepPlaced(referenced: (category: StorageCategory) => Set<string>): number {
+    let removed = 0;
+    for (const c of CATEGORIES) {
+      const keep = referenced(c);
+      for (const name of readdirSync(join(this.root, c))) {
+        const rel = join(c, name);
+        if (keep.has(rel)) continue;
+        rmSync(this.abs(rel), { recursive: true, force: true });
+        removed++;
+      }
+    }
+    return removed;
+  }
+
   async saveBuffer(category: StorageCategory, data: Buffer): Promise<StoredFile> {
     const { Readable } = await import('node:stream');
     return this.save(category, Readable.from([data]), Number.MAX_SAFE_INTEGER);

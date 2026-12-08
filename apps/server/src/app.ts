@@ -1,4 +1,4 @@
-import Fastify, { LogController, type FastifyError, type FastifyInstance, type FastifyRequest } from 'fastify';
+import Fastify, { LogController, type FastifyBaseLogger, type FastifyError, type FastifyInstance, type FastifyRequest } from 'fastify';
 import { cleanName, zonedDayKey } from '@athena-sky/shared';
 import cookie from '@fastify/cookie';
 import multipart from '@fastify/multipart';
@@ -11,7 +11,7 @@ import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config';
 import type { AppContext } from './context';
-import { openDb } from './db/database';
+import { openDb, type Db } from './db/database';
 import { authHook } from './auth/auth';
 import { HttpError, badRequest } from './lib/errors';
 import { createMailer } from './lib/mailer';
@@ -134,6 +134,17 @@ function ownerOf(req: FastifyRequest): string {
 /** The table whose rows refer to the stored files of each kind. */
 const FILE_TABLES: Record<StorageCategory, string> = { logs: 'flight_files', payload: 'payload_images', firmware: 'firmware_packages' };
 
+/**
+ * Tasks a migration left for the next start, each done once (see `startup_tasks`): the files an
+ * earlier release left in their place, partly written, removed (migration 35).
+ */
+function runStartupTasks(db: Db, storage: FileStorage, log: FastifyBaseLogger): void {
+  if (!db.get("SELECT 1 FROM startup_tasks WHERE name = 'sweep_placed_files'")) return;
+  const removed = storage.sweepPlaced((category) => new Set(db.all<{ p: string }>(`SELECT storage_path AS p FROM ${FILE_TABLES[category]}`).map((r) => r.p)));
+  db.run("DELETE FROM startup_tasks WHERE name = 'sweep_placed_files'");
+  if (removed) log.warn({ files: removed }, 'removed files an earlier release left partly written');
+}
+
 function isFile(path: string): boolean {
   try {
     return statSync(path).isFile();
@@ -162,6 +173,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   // removed, unless a row refers to them (stopped right after its commit: moved to their place).
   const swept = ctx.storage.sweep((category, path) => !!db.get(`SELECT 1 FROM ${FILE_TABLES[category]} WHERE storage_path = ? LIMIT 1`, path));
   if (swept.removed) app.log.warn({ files: swept.removed }, 'removed files whose upload was interrupted');
+  runStartupTasks(db, ctx.storage, app.log);
   // Logs whose import the last run did not finish: removed, so they can be uploaded again.
   const interrupted = discardInterruptedImports(db, ctx.storage);
   if (interrupted) app.log.warn({ flights: interrupted }, 'removed flights whose log import was interrupted');
@@ -237,7 +249,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     { db, hub: ctx.hub, airspace: ctx.airspace, notifications: ctx.notifications, sameSwarm: (a, b) => ctx.swarms.sameOperation(a, b) },
     opts.utm,
   );
-  ctx.swarms = new SwarmService({ db, hub: ctx.hub, notifications: ctx.notifications, webhooks: ctx.webhooks, airspace: ctx.airspace, planner: ctx.planner });
+  ctx.swarms = new SwarmService({ db, hub: ctx.hub, notifications: ctx.notifications, webhooks: ctx.webhooks, airspace: ctx.airspace, planner: ctx.planner, log: app.log });
   const ua = config.utmAuthority;
   const authority = opts.authority !== undefined ? opts.authority : ua ? new HttpFlightAuthority({ name: ua.name, url: ua.url, key: ua.key, fetchImpl: opts.fetchImpl }) : null;
   ctx.authority = new AuthorityService(
@@ -451,6 +463,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   app.setNotFoundHandler((req, reply) => reply.code(404).send({ error: 'not_found', message: `Route ${req.method} ${req.url.split('?')[0]} not found` }));
 
   app.addHook('onClose', async () => {
+    ctx.swarms.shutdown();
     ctx.hub.shutdown();
     ctx.vision.shutdown();
     ctx.planner.shutdown();

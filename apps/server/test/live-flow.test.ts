@@ -504,8 +504,10 @@ describe('Live link: no viewer can load a drone\'s link', () => {
   });
 
   it('a drone with no new data – none yet, or none for a while – is sent nothing that sets it moving; stopping it still goes through', async () => {
+    const connecting = Date.now();
     const d = await rawDrone('Silent', { answer: true, telemetry: false });
     await waitFor(() => s.ctx.hub.droneState(d.id)?.online, 10_000);
+    const online = Date.now();
     const v = await viewer();
     const send = async (command: string, requestId: string) => {
       v.send({ type: 'command', droneId: d.id, requestId, command, params: command === 'takeoff' ? { alt: 10 } : {} });
@@ -519,7 +521,15 @@ describe('Live link: no viewer can load a drone\'s link', () => {
     expect(viaApi.statusCode).toBe(409);
     expect(viaApi.json().message).toBe('Silent has sent no telemetry yet – what it is doing is not known: takeoff not sent');
     expect(d.got.command).toBe(1);
+    // Nothing new from it since it connected (what a swarm operation goes by, see `Hub.quietFor`).
+    await sleep(100);
+    const now = Date.now();
+    const quiet = s.ctx.hub.quietFor(d.id, now)!;
+    expect(quiet).toBeGreaterThanOrEqual(now - online);
+    expect(quiet).toBeLessThanOrEqual(now - connecting);
     d.stop();
+    await waitFor(() => (s.ctx.hub.isOnline(d.id) ? null : true), 5_000);
+    expect(s.ctx.hub.quietFor(d.id)).toBeNull();
     // Its telemetry stops: once it is older than 5 s, the same.
     const q = await rawDrone('Quiet', { answer: true });
     await waitFor(() => s.ctx.hub.droneState(q.id)?.telemetry, 10_000);
@@ -540,6 +550,8 @@ describe('Live link: no viewer can load a drone\'s link', () => {
       expect((await v.wait((m) => m.type === 'ack' && m.requestId === requestId, 5000)).result).toBe('accepted');
     }
     expect(s.ctx.hub.dataLate(q.id)).toMatch(/^has sent nothing new for \d+ s$/);
+    // Never taken for newer than it is.
+    expect(s.ctx.hub.quietFor(q.id)).toBeGreaterThanOrEqual(5600);
     q.stop();
     v.close();
   });

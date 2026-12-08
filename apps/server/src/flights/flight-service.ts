@@ -684,12 +684,14 @@ export function* recentAlertsSteps(db: Db, orgId: string, from: string, to: stri
 /**
  * The flight a log of the drone belongs to, if one is already recorded (live over the link, or
  * from another log of it): the log's middle falls within the flight (±30 s of clock skew), or
- * they overlap by at least half of the shorter one. Consecutive flights stay apart.
+ * they overlap by at least half of the shorter one. Consecutive flights stay apart. `processing`:
+ * that flight's own log is still being imported – nothing is added to it until it is in (an import
+ * cut short removes its flight; see import.ts).
  */
-export function sameFlightAs(db: Db, droneId: string, startMs: number, endMs: number): string | null {
+export function sameFlightAs(db: Db, droneId: string, startMs: number, endMs: number): { id: string; processing: boolean } | null {
   const mid = (startMs + endMs) / 2;
-  const rows = db.all<{ id: string; started_at: string; ended_at: string | null }>(
-    `SELECT id, started_at, ended_at FROM flights WHERE drone_id = ? AND started_at <= ? AND COALESCE(ended_at, ?) >= ? ORDER BY started_at DESC`,
+  const rows = db.all<{ id: string; started_at: string; ended_at: string | null; status: string }>(
+    `SELECT id, started_at, ended_at, status FROM flights WHERE drone_id = ? AND started_at <= ? AND COALESCE(ended_at, ?) >= ? ORDER BY started_at DESC`,
     droneId,
     new Date(endMs + 120_000).toISOString(),
     nowIso(),
@@ -699,7 +701,7 @@ export function sameFlightAs(db: Db, droneId: string, startMs: number, endMs: nu
     const fs = Date.parse(r.started_at);
     const fe = r.ended_at ? Date.parse(r.ended_at) : Date.now();
     const overlap = Math.min(fe, endMs) - Math.max(fs, startMs);
-    if ((mid >= fs - 30_000 && mid <= fe + 30_000) || overlap >= 0.5 * Math.max(1, Math.min(fe - fs, endMs - startMs))) return r.id;
+    if ((mid >= fs - 30_000 && mid <= fe + 30_000) || overlap >= 0.5 * Math.max(1, Math.min(fe - fs, endMs - startMs))) return { id: r.id, processing: r.status === 'processing' };
   }
   return null;
 }

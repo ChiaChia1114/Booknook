@@ -11,7 +11,7 @@ import { destinationPoint, normalizeLon, type AuthGeometry, type LatLon } from '
 import { authBox, storedAuthBox } from '../src/airspace/auth-box';
 import { MAP_MAX_POINTS, MAP_MAX_RESERVATIONS, publicReservationJson } from '../src/airspace/public-map';
 import { publicReservationDto } from '../src/airspace/airspace-service';
-import { api, blockedWhile, signup, startServer, undoMigration28, type TestServer } from './helpers';
+import { api, blockedWhile, signup, startServer, undoMigration28, undoMigration35, type TestServer } from './helpers';
 
 let s: TestServer;
 beforeAll(async () => {
@@ -499,6 +499,7 @@ describe('the public safety map', () => {
         expect(lons(t, 'WRAP-GONE').min_lon).toBeCloseTo(-179.8009, 4);
         expect(lons(t, 'WRAP-POLE')).toEqual({ min_lon: -180, max_lon: 180 });
       };
+      undoMigration35(first.ctx.db);
       first.ctx.db.run('UPDATE schema_version SET version = 30');
       await first.close();
       // From a release before migration 31.
@@ -512,6 +513,7 @@ describe('the public safety map', () => {
         second.ctx.db.run("UPDATE authorizations SET status = 'pending' WHERE reference = 'WRAP-PEND'");
         // As the release with migration 31 left them: those given every longitude worked out again, not the others.
         asEarlier(second, (ref) => ref !== 'WRAP-180' && ref !== 'WRAP-POLE');
+        undoMigration35(second.ctx.db);
         second.ctx.db.run('UPDATE schema_version SET version = 31');
       } finally {
         await second.close();
@@ -565,6 +567,7 @@ describe('the public safety map', () => {
       expect(await refs(first, '104,-85,106,-84')).toEqual(['FAR-NEAR', 'POLE-EAST', 'POLE-WEST']);
       expect(await refs(first, '170,-85,172,-84')).toEqual(['POLE-EAST']);
       expect(await refs(first, '-101,-85,-99,-84')).toEqual(['POLE-EAST', 'POLE-WEST']);
+      undoMigration35(first.ctx.db);
       first.ctx.db.run('UPDATE schema_version SET version = 33');
       await first.close();
       const second = await startServer({ dataDir });

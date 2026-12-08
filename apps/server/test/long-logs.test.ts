@@ -3,7 +3,7 @@
  * stalls the server – live telemetry, video and commands of every organisation go on meanwhile.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { destinationPoint, newItemId, type FlightSampleDto, type MissionPlan } from '@athena-sky/shared';
@@ -370,6 +370,17 @@ describe('long logs and long flights', () => {
         stored.storagePath,
         new Date().toISOString(),
       );
+      // An image of it (an earlier release took images while the log was imported): removed with it.
+      const image = await a.ctx.storage.saveBuffer('payload', Buffer.from('image'));
+      a.ctx.storage.adopt(image.storagePath);
+      a.ctx.db.run(
+        "INSERT INTO payload_images (id, flight_id, org_id, filename, storage_path, size, mime, created_at) VALUES (?, ?, ?, 'a.jpg', ?, 5, 'image/jpeg', ?)",
+        '00000000-0000-4000-8000-00000000aa04',
+        flightId,
+        v.orgId,
+        image.storagePath,
+        new Date().toISOString(),
+      );
       // Meanwhile it is shown as importing, and cannot be deleted or analysed.
       const f = (await api(a.app, v)('GET', `/api/v2/organisations/${v.orgId}/flights/${flightId}`)).json();
       expect(f.status).toBe('processing');
@@ -380,12 +391,68 @@ describe('long logs and long flights', () => {
       try {
         expect(b.ctx.db.get('SELECT 1 FROM flights WHERE id = ?', flightId)).toBeUndefined();
         expect(existsSync(b.ctx.storage.abs(stored.storagePath))).toBe(false);
+        expect(existsSync(b.ctx.storage.abs(image.storagePath))).toBe(false);
       } finally {
         await b.close();
       }
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it('acknowledges no other log of a flight whose own log is still being imported, and takes no images for it – an import cut short takes nothing acknowledged with it', async () => {
+    const created = (await api(s.app, u)('POST', `${org}/drones`, { name: 'Overlap', model: 'X4' })).json();
+    const droneId = created.id as string;
+    const t0 = Date.now() - 3_600_000;
+    // A flight whose log is being imported (one uploaded on the web, say).
+    const flightId = '00000000-0000-4000-8000-00000000ab01';
+    s.ctx.db.run(
+      `INSERT INTO flights (id, org_id, drone_id, source, status, started_at, ended_at, created_at) VALUES (?, ?, ?, 'upload', 'processing', ?, ?, ?)`,
+      flightId,
+      u.orgId,
+      droneId,
+      new Date(t0).toISOString(),
+      new Date(t0 + 600_000).toISOString(),
+      new Date().toISOString(),
+    );
+    // The drone syncs its own log of the same flight.
+    const rows = ['time,latitude,longitude,altitude_rel'];
+    for (let i = 0; i <= 600; i += 5) rows.push(`${new Date(t0 + i * 1000).toISOString()},${HOME.lat},${HOME.lon},30`);
+    const content = Buffer.from(rows.join('\n'));
+    const onDisk = () => readdirSync(s.ctx.storage.abs('logs')).length + readdirSync(s.ctx.storage.abs(join('incoming', 'logs'))).length;
+    const before = onDisk();
+    const sync = () =>
+      s.app.inject({
+        method: 'POST',
+        url: '/api/v2/link/logs',
+        headers: { authorization: `Bearer ${created.linkKey}`, 'content-type': 'application/octet-stream', 'x-filename': 'onboard.csv' },
+        payload: content,
+      });
+    const later = await sync();
+    // Not acknowledged: to be sent again (the import may yet be cut short) – nothing of it kept.
+    expect(later.statusCode, later.body).toBe(503);
+    expect(later.headers['retry-after']).toBe('30');
+    expect(s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM flight_files WHERE flight_id = ?', flightId)!.n).toBe(0);
+    expect(s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM flights WHERE drone_id = ?', droneId)!.n).toBe(1);
+    expect(onDisk()).toBe(before);
+    // Uploaded on the web: refused too, nothing kept.
+    const mp = multipart({ droneId }, [{ field: 'file', filename: 'same.csv', content }]);
+    const web = await s.app.inject({ method: 'POST', url: `${org}/flights/upload`, headers: { cookie: u.cookie, 'x-csrf-token': u.csrf, 'content-type': mp.contentType }, payload: mp.body });
+    expect(web.statusCode, web.body).toBe(409);
+    expect(web.json().message).toBe('The flight of this log is still being imported – upload it again once it is');
+    expect(onDisk()).toBe(before);
+    // No images either – a JPEG taken during the flight.
+    const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]);
+    const img = multipart({ capturedAt: new Date(t0 + 300_000).toISOString() }, [{ field: 'files', filename: 'IMG_0001.jpg', content: jpg, type: 'image/jpeg' }]);
+    const images = await s.app.inject({ method: 'POST', url: `${org}/flights/${flightId}/images`, headers: { cookie: u.cookie, 'x-csrf-token': u.csrf, 'content-type': img.contentType }, payload: img.body });
+    expect(images.statusCode, images.body).toBe(409);
+    expect(images.json().message).toBe('The log of this flight is still being imported – add the images once it is');
+    expect(s.ctx.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM payload_images WHERE flight_id = ?', flightId)!.n).toBe(0);
+    // Imported: the drone's log, sent again, is the flight's.
+    s.ctx.db.run("UPDATE flights SET status = 'completed' WHERE id = ?", flightId);
+    const again = await sync();
+    expect(again.statusCode, again.body).toBe(201);
+    expect(again.json()).toEqual({ flightId, attached: true, duplicate: false });
   });
 });
 

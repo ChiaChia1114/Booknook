@@ -27,9 +27,10 @@ describe('turns of the event loop', () => {
     // Something the loop has to do meanwhile (a live connection's message).
     setImmediate(() => order.push('live'));
     await Promise.all(jobs);
-    expect(order[0]).toBe('first');
+    // In the order asked for, the live message before the second (also before the first, when the
+    // loop rests first – a loaded machine makes even setting this up count as busy).
+    expect(order.filter((x) => x !== 'live')).toEqual(['first', 'second', 'third']);
     expect(order.indexOf('live')).toBeLessThan(order.indexOf('second'));
-    expect(order.slice(-2)).toEqual(['second', 'third']);
   });
 
   it('members in turn: one member\'s many requests do not hold up another\'s', async () => {

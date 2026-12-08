@@ -393,7 +393,10 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
         refuse();
         // The log of a flight already recorded (live over the link, or from another of its logs) is
         // attached to it – as when the drone syncs it – rather than counted as a second flight.
-        const known = log.absoluteTime ? sameFlightAs(db, drone.id, log.startedAt, log.endedAt) : null;
+        const match = log.absoluteTime ? sameFlightAs(db, drone.id, log.startedAt, log.endedAt) : null;
+        // Not to a flight whose own log is still being imported: its import may yet be cut short.
+        if (match?.processing) throw conflict('The flight of this log is still being imported – upload it again once it is', { flightId: match.id });
+        const known = match?.id ?? null;
         if (known) {
           db.tx(() => {
             const again = db.get<{ flight_id: string }>('SELECT flight_id FROM flight_files WHERE org_id = ? AND sha256 = ?', a.orgId, file.stored.sha256);
@@ -628,6 +631,8 @@ export function registerFlightRoutes(app: FastifyInstance, ctx: AppContext): voi
     async (req, reply) => {
       const a = orgAccess(db, req, req.params.orgId, 'flight.upload');
       const flight = loadFlight(a.orgId, req.params.flightId);
+      // Not while its log is being imported: an import cut short removes the flight (see import.ts).
+      if (flight.status === 'processing') throw conflict('The log of this flight is still being imported – add the images once it is');
       // Nothing is added to a drone – or an organisation – being deleted (see refuseWhileDeleted).
       refuseWhileDeleted(ctx.hub, { orgId: a.orgId, droneId: flight.droneId }, { org: 'no images can be added to it', drone: 'no images can be added to its flights' });
       const { fields, files } = await readMultipart(req, storage, 'payload', 50 * 1_048_576, 50);
