@@ -1275,7 +1275,7 @@ export class SwarmService {
       if (by && vol) {
         // Told to stop already (it does not say so yet): the rest waits until it has.
         if (step !== 'pause' && op.ways.stopping(m.droneId)) continue;
-        const nearer = op.ways.nearerOnward(vol, timing);
+        const nearer = op.ways.nearerOnward(m.droneId, timing);
         if (!nearer) {
           changed = this.defer(op, m, step, by, t.mode) || changed;
           continue;
@@ -1301,13 +1301,13 @@ export class SwarmService {
 
   /**
    * A member held back from its climb or its landing that would fly on nearer to where `nearer` may have
-   * stopped is stopped where it is – once that is clear, or no worse than stopping later – and sent its
-   * step from there once that is clear (see `advance`). Returns whether that changed anything.
+   * stopped is stopped where it is, and sent its step from there once that is clear (see `advance`).
+   * Returns whether that changed anything.
    */
   private stopShort(op: SwarmRt, m: MemberRt, step: Owed, by: { id: string; name: string }, nearer: string, mode: string, timing: LinkTiming | null): boolean {
     const kind = mode === 'MISSION' ? 'pause' : 'hold';
     const vol = op.ways.volume(m.droneId, kind, timing);
-    if (!vol || (op.ways.blockerOf(vol) && !op.ways.nearerOnward(vol, timing))) return this.defer(op, m, step, by, mode);
+    if (!vol) return false;
     m.heldBy = by.id;
     this.holdBack(
       m,
@@ -1638,7 +1638,7 @@ export class SwarmService {
         const loiter = m.state === 'waiting' && m.holds.some((h) => h.ordinal === m.waitingAt);
         const to = { lat: t.lat, lon: t.lon, alt: a.from };
         const target: Target | undefined = loiter ? undefined : { to };
-        const vol = op.ways.volume(m.droneId, loiter ? 'resume' : 'goto', timing, 0, target);
+        const vol = op.ways.volume(m.droneId, loiter ? 'resume' : 'goto', timing, target);
         if (!vol || op.ways.blocker(vol)) continue;
         a.back = true;
         m.message = `${MOVED} back: ${loiter ? 'to its sync point' : `to ${Math.round(a.from)} m, where it was paused`} – its place is clear again`;
@@ -1667,7 +1667,7 @@ export class SwarmService {
     const vol = op.ways.volume(m.droneId, 'pause', timing);
     if (!vol) return false;
     const stop = op.ways.blockerOf(vol);
-    if (stop && !op.ways.nearerOnward(vol, timing)) {
+    if (stop && !op.ways.nearerOnward(m.droneId, timing)) {
       return this.holdBack(
         m,
         `${GIVES_WAY} ${by.name} once it can stop: its way on comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go${this.why(op, by)}, stopping now within ${SWARM_MIN_SEPARATION_M} m of where ${stop.name} may go – it flies on until then`,
@@ -1702,7 +1702,7 @@ export class SwarmService {
     const vol = op.ways.volume(m.droneId, 'hold', timing);
     if (!vol) return false;
     const stop = op.ways.blockerOf(vol);
-    if (stop && !op.ways.nearerOnward(vol, timing)) {
+    if (stop && !op.ways.nearerOnward(m.droneId, timing)) {
       return this.holdBack(
         m,
         `${GIVES_WAY} ${by.name} once it can stop: its way comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go${this.why(op, by)}, stopping now within ${SWARM_MIN_SEPARATION_M} m of where ${stop.name} may go – it flies on until then`,
@@ -1727,7 +1727,7 @@ export class SwarmService {
    * clear. Said to the operator. Returns whether that changed anything.
    */
   private moveAside(op: SwarmRt, m: MemberRt, z: number, by: { id: string; name: string }, t: Telemetry, timing: LinkTiming | null): boolean {
-    const vol = op.ways.volume(m.droneId, 'climb', timing, 0, { alt: z });
+    const vol = op.ways.volume(m.droneId, 'climb', timing, { alt: z });
     if (!vol) return false;
     const up = z > t.altRel;
     const homeward = m.state === 'returning';
@@ -1874,7 +1874,7 @@ export class SwarmService {
       const timing = this.deps.hub.linkTiming(droneId);
       for (const g of this.groups) {
         if (!g.has(droneId)) continue;
-        const vol = g.volume(droneId, kind, timing, 0, to ? { to } : undefined);
+        const vol = g.volume(droneId, kind, timing, to ? { to } : undefined);
         g.answered(droneId, g.sent(droneId, kind, vol?.all ?? [], to), true);
       }
     }

@@ -176,10 +176,9 @@ function fly(c: Case): { toldAt: (number | null)[]; nearestM: number; plannedM: 
       }
       const vol = ways.volume(d.id, c.told, timing)!;
       if (ways.blockerOf(vol, undefined, now)) {
-        if (ways.stopping(d.id) || !ways.nearerOnward(vol, timing)) continue;
+        if (ways.stopping(d.id) || !ways.nearerOnward(d.id, timing, undefined, now)) continue;
         if (c.told !== 'pause') {
-          const stop = ways.volume(d.id, 'pause', timing)!;
-          if (!ways.blockerOf(stop, undefined, now) || ways.nearerOnward(stop, timing)) send(d, 'pause', stop.all, () => takes(d, 'HOLD', { ...d.p }));
+          send(d, 'pause', ways.volume(d.id, 'pause', timing)!.all, () => takes(d, 'HOLD', { ...d.p }));
           continue;
         }
       }

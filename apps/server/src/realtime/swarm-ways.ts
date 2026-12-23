@@ -127,11 +127,16 @@ const TIME_STEPS = 24;
 const TRIM_STEP_M = 1;
 /** Recent positions a drone's speed over ground is measured from (ms). */
 const SPEED_WINDOW_MS = 1000;
-/** How much longer a drone may fly on before a command held back is tried again (s; see `nearerOnward`). */
+/** How much longer a drone flies on before a command held back is tried again, at most (s; see `nearerOnward`). */
 const DEFER_S = 1;
 /** Less nearer than this is as near (m; see `nearerOnward`). */
 const NEARER_M = 0.5;
+/** What two drones do is followed this far on, in these steps (s; see `approach`). */
+const COURSE_S = 12;
+const COURSE_STEP_S = 0.25;
 
+/** By when a command sent now reaches a drone (s from now). */
+const reachS = (timing: LinkTiming | null): number => (timing?.rttMs ?? 0) / 1000 + SEND_S;
 /** How far a drone at a speed (m/s) goes on when it is told to stop (m). */
 const brakeM = (speed: number): number => speed + 1;
 /** How far before a point of its way a drone at a speed starts to slow down for it (m). */
@@ -155,6 +160,8 @@ const ALT_STEP_M = 1;
 const HOLD_REACH_M = 0.5 + brakeM(0.5) + 0.5;
 /** A drone goes up or down on the spot when where it is sent is within this far of it from above (m; see `column`). */
 const SPOT_M = 1.5;
+/** How long after it was heard its speed still tells where a drone flying on is (ms; see `fliesOff`). */
+const PACE_KNOWN_MS = 3000;
 /** A drone on the spot moves no faster than this over ground (m/s). */
 const SPOT_MS = 1;
 /** A drone in HOLD that kept within this far of one place (m) for this long (ms) has stopped there for good (see `Body.anchor`). */
@@ -203,6 +210,18 @@ const wall = (pts: readonly P3[], z: number): Capsule[] => pts.map((p) => ({ a: 
 
 /** Lines from each point to `to`. */
 const fan = (pts: readonly P3[], to: P3): Capsule[] => pts.map((p) => ({ a: p, b: to, r: SIDE_M }));
+
+/** How near two drones get by what they do in the next `COURSE_S` (m), and when they first get within `SWARM_MIN_SEPARATION_M` (s; Infinity: never). */
+function approach(a: (t: number) => P3, b: (t: number) => P3): { d: number; t: number } {
+  let d = Infinity;
+  let first = Infinity;
+  for (let t = 0; t <= COURSE_S; t += COURSE_STEP_S) {
+    const x = p3Distance(a(t), b(t));
+    if (x < SWARM_MIN_SEPARATION_M && first === Infinity) first = t;
+    d = Math.min(d, x);
+  }
+  return { d, t: first };
+}
 
 interface Fix {
   p: P3;
@@ -329,11 +348,11 @@ export interface Volume {
   readonly all: Capsule[];
   /** Where it can be once it has got `arc` metres along its stretch, and what it does from there (null: all of it at once). */
   readonly upTo: ((arc: number) => Capsule[]) | null;
-  /** Length of its stretch (m), how fast it gets along it at most (m/s, by the clock here) and by when it has surely stopped (s from now). */
+  /** Length of its stretch (m; from where it said it was), how fast it gets along it at most (m/s, by the clock here) and by when it has surely stopped (s from now). */
   readonly length: number;
   readonly speed: number;
   readonly time: number;
-  /** How old what the drone said is (s): `time` counts from then. */
+  /** How old what the drone said is (s): it has flown on along its stretch since. */
   readonly age: number;
   /**
    * Where it holds once the command is done, with no further command – its climb's top, above its
@@ -726,7 +745,7 @@ export class SwarmWays {
       const r = !held && f.mode === 'MISSION' ? this.routeAhead(b, false) : null;
       const at = held ? null : r ? (r.toHold ? r.pts[r.pts.length - 1]! : null) : f.mode === 'GUIDED' && b.goto && p3Distance(f.p, b.goto) > 1 ? b.goto : null;
       if (at) out = [{ a: at, b: atAlt(at, b.returnAlt), r: OWED_CLIMB_R }];
-      else if (!r) out = this.volumeOf(b, 'climb', null, 0)?.all.map((c) => ({ ...c, r: c.r + REST_DRIFT_M })) ?? null;
+      else if (!r) out = this.volumeOf(b, 'climb', null)?.all.map((c) => ({ ...c, r: c.r + REST_DRIFT_M })) ?? null;
     }
     b.owed = out;
     return out;
@@ -747,33 +766,22 @@ export class SwarmWays {
     return Math.max(0, Math.min(KEEPS * f.low * (Math.max(0, t) + Math.max(0, now - f.at) / 1000), room));
   }
 
-  /**
-   * Where a drone may stop, or go off its way on: all of its way – unless it flies on along the
-   * operation's mission, where only a command it may be taking that stops it counts.
-   */
-  private resting(b: Body): Capsule[] {
-    const f = b.fix;
-    if (!f) return [];
-    if (f.inAir && f.mode === 'MISSION' && this.routeAhead(b, false)) return b.sent && STOPS.has(b.sent.kind) ? b.sent.vol : [];
-    return this.way(b);
-  }
-
   // =======================================================================================
   // Commands
   // =======================================================================================
 
   /**
    * Where a command sent now takes the drone (null: nothing is known of it). `timing`: how old what
-   * it said is and its link's round trip – it flies on that long (and the sending, and `laterS`)
-   * before it takes it. `target`: where it is sent, when not where the plan has it – a climb to
+   * it said is and its link's round trip – it flies on that long (and the sending) before it takes it.
+   * `target`: where it is sent, when not where the plan has it – a climb to
    * another altitude than its return altitude, a reposition (`goto`).
    */
-  volume(droneId: string, kind: Maneuver, timing: LinkTiming | null, laterS = 0, target?: Target): Volume | null {
+  volume(droneId: string, kind: Maneuver, timing: LinkTiming | null, target?: Target): Volume | null {
     const b = this.bodies.get(droneId);
-    return b ? this.volumeOf(b, kind, timing, laterS, target) : null;
+    return b ? this.volumeOf(b, kind, timing, target) : null;
   }
 
-  private volumeOf(b: Body, kind: Maneuver, timing: LinkTiming | null, laterS: number, target?: Target): Volume | null {
+  private volumeOf(b: Body, kind: Maneuver, timing: LinkTiming | null, target?: Target): Volume | null {
     const f = b.fix;
     if (!f) return null;
     const droneId = b.id;
@@ -782,14 +790,17 @@ export class SwarmWays {
     const pace = f.speed >= 1 ? f.up / f.speed : 1;
     const speed = Math.max(f.up, own * pace, 0.5);
     const age = (timing?.ageMs ?? 0) / 1000;
-    const latS = age + (timing?.rttMs ?? 0) / 1000 + SEND_S + laterS;
+    /** By when the command reaches it (s from now). */
+    const latS = reachS(timing);
     const brake = brakeM(own);
     const ahead = (f.inAir ? this.line(b) : null) ?? [f.p];
-    const { before: P, after } = splitPath(ahead, speed * latS + SIDE_M);
+    const { before: P, after } = splitPath(ahead, speed * (age + latS) + SIDE_M);
     const L = P[P.length - 1]!;
     const dir = (P.length > 1 ? unit(sub(L, P[P.length - 2]!)) : null) ?? f.dir;
-    const E1 = dir ? [L, add(L, times(dir, brake))] : null;
-    const E2 = splitPath(after, brake).before;
+    // Near the end of its way – its next hold, or where it was sent – it has slowed down for that: told to stop, it gets hardly past it.
+    const goesOn = ahead.length > 1 ? Math.min(brake, pathLength(after) + REST_DRIFT_M) : brake;
+    const E1 = dir ? [L, add(L, times(dir, goesOn))] : null;
+    const E2 = splitPath(after, goesOn).before;
     const lenP = pathLength(P);
     const fixed: Capsule[] = [];
     if (f.mode === 'HOLD' && b.anchor) fixed.push(...pathCapsules([b.anchor, f.p], LINE_R));
@@ -802,7 +813,7 @@ export class SwarmWays {
       }
       return out;
     };
-    const length = lenP + brake;
+    const length = lenP + goesOn;
     // A release goes on past the hold it is at – one away from it (moved out of another's way) goes back to it first.
     const route = kind === 'resume' || kind === 'start' ? this.routeAhead(b, kind === 'resume' && !this.awayFromHold(b)) : null;
     const climbTo = target?.alt ?? b.returnAlt ?? f.p.z;
@@ -921,9 +932,8 @@ export class SwarmWays {
   private blocking(vol: Volume, among: ((droneId: string) => boolean) | undefined, now: number): Body | null {
     // The volume as far as it gets by the end of each step: the same against every drone.
     const steps: Capsule[][] = [];
-    const span = Math.max(0, vol.time - vol.age);
     const upTo = (k: number): Capsule[] =>
-      (steps[k] ??= k < TIME_STEPS && vol.upTo ? vol.upTo(Math.min(vol.length, vol.speed * (vol.age + ((k + 1) * span) / TIME_STEPS))) : vol.all);
+      (steps[k] ??= k < TIME_STEPS && vol.upTo ? vol.upTo(Math.min(vol.length, vol.speed * (vol.age + ((k + 1) * vol.time) / TIME_STEPS))) : vol.all);
     // Holding where it is: the lines of where it stops (see `besideHeld`).
     const self = this.bodies.get(vol.droneId);
     const here = self && this.holding(vol.droneId) ? vol.stop.map((c) => ({ ...c, r: 0 })) : null;
@@ -943,9 +953,9 @@ export class SwarmWays {
       // Clear of all of its way: clear at every moment.
       if (capsulesDistance(vol.all, this.way(b), SWARM_MIN_SEPARATION_M) >= SWARM_MIN_SEPARATION_M) continue;
       if (here && self && this.besideHeld(b, self, vol.then, here)) continue;
-      if (!vol.upTo || this.surelyOn(b, span, now) <= 0) return b;
+      if (!vol.upTo || this.surelyOn(b, vol.time, now) <= 0) return b;
       for (let k = 0; k <= TIME_STEPS; k++) {
-        if (capsulesDistance(upTo(k), this.way(b, this.surelyOn(b, (k * span) / TIME_STEPS, now)), SWARM_MIN_SEPARATION_M) >= SWARM_MIN_SEPARATION_M) continue;
+        if (capsulesDistance(upTo(k), this.way(b, this.surelyOn(b, (k * vol.time) / TIME_STEPS, now)), SWARM_MIN_SEPARATION_M) >= SWARM_MIN_SEPARATION_M) continue;
         if (self && this.fliesOff(b, self, vol, now)) continue next;
         return b;
       }
@@ -1090,13 +1100,15 @@ export class SwarmWays {
    * is left of `b`'s way once it has flown on past, with where a command on its way to it takes it, is
    * as far from all of the command as of any (it does not come by there later). How fast `b` may be at
    * least does not matter here: should it slow down or stop, flying on behind it is the nearer of the two.
+   * Heard from a while ago (`PACE_KNOWN_MS`) – its data link lost, say – `b` may as well be behind the
+   * drone by now: no longer known to fly off from it.
    */
   private fliesOff(b: Body, self: Body, vol: Volume, now: number): boolean {
     const f = self.fix;
     const g = b.fix;
     const mine = this.line(self);
     const its = this.line(b);
-    if (!f || !g || !mine || !its || its.length < 2 || !vol.upTo || f.low < 1 || g.low < 1) return false;
+    if (!f || !g || !mine || !its || its.length < 2 || !vol.upTo || f.low < 1 || now - g.at > PACE_KNOWN_MS) return false;
     const [from, on] = [its[0]!, its[1]!];
     const leg = p3Distance(from, on);
     // How far along its leg `b` is `t` seconds from now – as far as it keeps its speed on it – and where that is.
@@ -1105,12 +1117,11 @@ export class SwarmWays {
     const place = (arc: number): P3 => p3Lerp(from, on, leg > 0 ? arc / leg : 0);
     // How far along its own way the drone is by then, flying on.
     const flown = (t: number): number => f.pace * (vol.age + t);
-    // The drone has stopped after `span`; `b` has flown on past where it did by `past`.
-    const span = Math.max(0, vol.time - vol.age);
-    const past = Math.min(room, arcAt(span) + SWARM_MIN_SEPARATION_M);
+    // By `vol.time` the drone has stopped; by `past`, `b` has flown on past where it did.
+    const past = Math.min(room, arcAt(vol.time) + SWARM_MIN_SEPARATION_M);
     if (capsulesDistance(vol.all, this.way(b, past), SWARM_MIN_SEPARATION_M) < SWARM_MIN_SEPARATION_M) return false;
     for (let k = 0; k <= TIME_STEPS; k++) {
-      const t = (k * span) / TIME_STEPS;
+      const t = (k * vol.time) / TIME_STEPS;
       const there = place(arcAt(t));
       const least = asNearAs(p3Distance(splitPath(mine, flown(t)).before.at(-1)!, there));
       const told = k < TIME_STEPS ? vol.upTo(Math.min(vol.length, flown(t))) : vol.all;
@@ -1163,34 +1174,48 @@ export class SwarmWays {
   }
 
   /**
-   * Whether the volume's command, not clear, is better sent now than a little later (`DEFER_S`): by how
-   * near it comes to where the others (of those `among` takes in) may stop (see `resting`), nearer than
-   * `SWARM_MIN_SEPARATION_M` – the nearest one first, and where that one is as near either way, the next
-   * nearest: sent later, it comes nearer. Returns the (name of the) drone it would come nearer to then –
-   * null when flying on is no worse, or the drone does not fly on along a way. (Sent now as soon as it
-   * comes nearer to any of them later, a drone stopped right in front of one landing behind it, not to
-   * fly on over one that lands further ahead.)
+   * Whether the drone, flying on along its way, is better stopped now than a little later (`DEFER_S`): by
+   * what they do now (see `course`), stopped later it comes nearer – within `SWARM_MIN_SEPARATION_M` –
+   * to another (of those `among` takes in) that does not fly on as planned itself: one ahead of it that
+   * holds, lands or is told to stop – or, as near either way, it comes that near sooner (one that flies
+   * towards it: stopped, there is more time to move it out of the way). Returns the (name of the) one it
+   * would come nearest to then – null when flying on is no worse, or it does not fly on along a way.
    */
-  nearerOnward(vol: Volume, timing: LinkTiming | null, among?: (droneId: string) => boolean): string | null {
-    const b = this.bodies.get(vol.droneId);
+  nearerOnward(droneId: string, timing: LinkTiming | null, among?: (droneId: string) => boolean, now = Date.now()): string | null {
+    const b = this.bodies.get(droneId);
     if (!b?.fix?.inAir || !this.line(b)) return null;
-    const later = this.volumeOf(b, vol.kind, timing, DEFER_S, vol.target);
-    if (!later) return null;
-    /** How near it comes to there – `SWARM_MIN_SEPARATION_M` when that far or further. */
-    const nearest = (v: Volume, there: readonly Capsule[]): number =>
-      capsulesDistance(v.all, there, SWARM_MIN_SEPARATION_M) >= SWARM_MIN_SEPARATION_M ? SWARM_MIN_SEPARATION_M : capsulesDistance(v.all, there);
-    const near: { name: string; now: number; then: number }[] = [];
+    const [soon, later] = [this.course(b, now, reachS(timing)), this.course(b, now, reachS(timing) + DEFER_S)];
+    let nearer: { name: string; d: number } | null = null;
     for (const [id, o] of this.bodies) {
-      if (id === vol.droneId || o.gone || !o.fix || !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;
-      const rest = this.resting(o);
-      if (!rest.length) continue;
-      near.push({ name: o.name, now: nearest(vol, rest), then: nearest(later, rest) });
+      if (id === droneId || o.gone || !o.fix || !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;
+      const told = !!o.sent && STOPS.has(o.sent.kind);
+      if (o.fix.mode === 'MISSION' && !told && this.routeAhead(o, false)) continue;
+      const its = this.course(o, now, told ? (o.sent!.at - now) / 1000 + SEND_S : o.fix.mode === 'HOLD' || o.fix.mode === 'LAND' ? (o.fix.at - now) / 1000 : Infinity);
+      const [now1, then] = [approach(soon, its), approach(later, its)];
+      const d = Math.min(now1.d, SWARM_MIN_SEPARATION_M);
+      const sooner = now1.d < SWARM_MIN_SEPARATION_M && then.d < d + NEARER_M && then.t < now1.t - 2 * COURSE_STEP_S;
+      if ((then.d < d - NEARER_M || sooner) && (!nearer || then.d < nearer.d)) nearer = { name: o.name, d: then.d };
     }
-    const sorted = (by: 'now' | 'then'): number[] => near.map((x) => x[by]).sort((x, y) => x - y);
-    const [now, then] = [sorted('now'), sorted('then')];
-    const k = now.findIndex((d, i) => Math.abs(d - then[i]!) > NEARER_M);
-    if (k < 0 || then[k]! > now[k]!) return null;
-    return near.filter((x) => x.then < x.now - NEARER_M).sort((x, y) => x.then - y.then)[0]?.name ?? null;
+    return nearer?.name ?? null;
+  }
+
+  /**
+   * Where a drone is `t` seconds from `now` by what it does now: on along its way – to the end of it – or
+   * as it moves, as fast as it got on (`Fix.pace`), until it is stopped at `stopS` (s from `now`); braking
+   * then, and at rest.
+   */
+  private course(b: Body, now: number, stopS: number): (t: number) => P3 {
+    const f = b.fix!;
+    const line = this.line(b);
+    const age = Math.max(0, now - f.at) / 1000;
+    const brake = f.pace < 1 ? 0 : brakeM(f.speed);
+    const slowS = brake > 0 ? (2 * brake) / f.pace : 1;
+    return (t) => {
+      // Slowing down evenly from `stopS` on.
+      const left = 1 - Math.min(1, Math.max(0, t - stopS) / slowS);
+      const arc = f.pace * Math.max(0, age + Math.min(t, stopS)) + (t > stopS ? brake * (1 - left * left) : 0);
+      return line ? splitPath(line, arc).before.at(-1)! : f.dir ? add(f.p, times(f.dir, arc)) : f.p;
+    };
   }
 
   /**
@@ -1293,7 +1318,7 @@ export class SwarmWays {
         if (d.some((x, i) => x < d0[i]! - 0.5)) return null;
         if (d.some((x) => x < SWARM_MIN_SEPARATION_M + HOLD_REACH_M)) continue;
         if ((z - next) * dir < 0) continue;
-        const vol = this.volumeOf(b, 'climb', timing, 0, { alt: z });
+        const vol = this.volumeOf(b, 'climb', timing, { alt: z });
         if (vol && !this.blocking(vol, others, now)) return z;
         // Held back: further on – the last height of the range is checked too.
         next = z === last ? z + dir : dir > 0 ? Math.min(z + gap, last) : Math.max(z - gap, last);
