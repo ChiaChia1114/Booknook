@@ -1,0 +1,55 @@
+  private keptClear(op: SwarmRt, m: MemberRt): string {
+    const fs = op.ways.mayFailsafe(m.droneId);
+    const moved = op.members.filter((x) => x.aside?.by === m.droneId);
+    const yielded = op.members.filter((x) => x.yielding === m.droneId);
+    const stuck = op.members.filter((x) => x.stuck === m.droneId);
+    const done = [
+      moved.length ? `${names(moved)} ${moved.length === 1 ? 'was' : 'were'} moved out of ${fs ? 'its way home' : 'its way'}` : '',
+      yielded.length ? `${names(yielded)} ${yielded.length === 1 ? 'gives' : 'give'} way to it` : '',
+      stuck.length ? `${names(stuck)} could not be moved out of its way – take ${stuck.length === 1 ? 'it' : 'them'} over and fly ${stuck.length === 1 ? 'it' : 'them'} clear` : '',
+    ].filter(Boolean);
+    if (fs) {
+      return `Holding, its own failsafe may fly it home (a PX4 drone does after 10 s without its data link): ${done.length ? done.join('; ') : `none of the others is within ${SWARM_MIN_SEPARATION_M} m of its way home`}.`;
+    }
+    // Flown by hand it goes where its pilot steers it: where it may fly is only how far that may take it.
+    const byHand = BY_HAND.has(this.deps.hub.telemetryOf(m.droneId)?.mode ?? '') ? ' Flown by hand, it goes where its pilot steers it – keep it clear of them.' : '';
+    return `The others keep at least ${SWARM_MIN_SEPARATION_M} m from where it may fly${done.length ? ` – ${done.join('; ')}` : ''}.${byHand}`;
+  }
+
+  /**
+   * A command of the operation went unanswered while nothing new came from the member either (or
+   * for a while as it was on its way – see `quietSince`) – or nothing new came from it for
+   * `SILENT_MS` (see `checkSilent`): its data link counts as lost, though its connection has not
+   * closed (see `MemberRt.silent`). Heard from again by now (`back`), it is where it says it is: its
+   * way as before (see `SwarmWays.heard`).
+   */
+  private lostSilently(droneId: string, back = false): void {
+    if (!back) for (const g of this.groups) g.linkLost(droneId);
+    this.onLinkLost(droneId, true, back);
+  }
+
+  /**
+   * Whether nothing new came from the member for `QUIET_MS` or more at some time since `t`: it is
+   * that quiet now, or it was heard from again after such a spell since (see `MemberRt.quietEnded`).
+function pilotManeuver(command: string, params: CommandParams, inAir: boolean): Maneuver | null {
+  const mode = command === 'set_mode' ? String(params.mode ?? '').toUpperCase() : null;
+  if (command === 'hold' || command === 'mission_pause' || mode === 'HOLD') return 'hold';
+  if (command === 'land' || mode === 'LAND') return 'land';
+  if (command === 'rtl' || mode === 'RTL') return 'rtl';
+  if (command === 'goto' && params.lat !== undefined && params.lon !== undefined) return 'goto';
+  if (command === 'mission_start' || command === 'mission_resume' || mode === 'MISSION') return inAir ? 'resume' : 'start';
+  return null;
+}
+/** A member's message once the operator left it out (see `leaveOut`): said once, however often it was. */
+function leftOutSaid(message: string | null, by: string): string {
+  return `${(message ?? 'Left the operation').replace(/ – left out by .*$/, '')} – left out by ${by}: the others no longer keep clear of where it may fly`;
+}
+/**
+ * The message `end` left a member of the ended operation once drone `name` is left out (see
+ * `leaveOut`): it no longer waits until its way is clear of where that one may go – of the others.
+ */
+function notWaitingFor(message: string, name: string): string {
+  const at = `from where ${name} may go`;
+  const i = message.indexOf(at);
+  if (i < 0) return message;
+55:interface MemberRt extends SwarmMemberDto {

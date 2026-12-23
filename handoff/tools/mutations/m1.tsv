@@ -1,0 +1,36 @@
+spot-still	f.level >= SPOT_MS) return null;	false) return null;
+settles-never	else if (t.t - b.kept.t >= SETTLED_MS) b.anchor = null;	
+settles-at-once	const SETTLED_MS = 3000;	const SETTLED_MS = 0;
+settled-place	|| p3Distance(b.kept.p, p) > SETTLED_M) b.kept	) b.kept
+column-lost	if (!f?.inAir || b.lost || b.quiet || f.level	if (!f?.inAir || f.level
+column-sent-away	if (s.to === null) return null;	if (s.to === null) continue;
+column-sent-height	      goes(s.to);\n	
+column-land	if (f.mode === 'LAND') goes(0);	if (f.mode === 'LAND') goes(f.p.z);
+column-goto	      goes(b.goto.z);\n	
+column-anchor	} else if (f.mode !== 'HOLD' || b.anchor) return null;	} else if (f.mode !== 'HOLD') return null;
+updown-goto	return to && fromAbove(f.p, to) < SPOT_M ? to.z : null;	return null;
+updown-resume	return at && at.r <= 0 && fromAbove(f.p, at.p) < SPOT_M ? at.p.z : null;	return null;
+its-hold	Math.min(fromAbove(p, o.p), fromAbove(p, its))	fromAbove(p, o.p)
+own-hold	if (at && apart < Math.min(SWARM_MIN_SEPARATION_M, from(at)) - SIDE_M) return false;	
+planned	const planned = this.plannedApart(self, b);	const planned = 99;
+planned-zero	const planned = this.plannedApart(self, b);	const planned = 0;
+homeward	Math.min(planned, Math.hypot(apart, self.returnAlt - b.returnAlt)) : planned;	planned : planned;
+seems	const SEEMS_M = 1;	const SEEMS_M = 0;
+seems-more	const SEEMS_M = 1;	const SEEMS_M = 1.6;
+both-holding	if (!this.holding(self.id) || !this.holding(b.id)) return false;	
+no-nearer	if (nearest(s.p.z, to, o.lo, o.hi) < nearest(s.p.z, s.p.z, o.lo, o.hi) - SIDE_M) return false;	
+span-of-both	if (nearest(Math.min(s.lo, to), Math.max(s.hi, to), o.lo, o.hi) < least) {	if (nearest(to, to, o.lo, o.hi) < least) {
+land-done	if (vol.kind === 'land') return true;	
+lets-climb	if (b.owesClimb && b.returnAlt !== null && lets(b.returnAlt, asNearAs(homeward))) return false;	
+lets-place	return back === undefined || !lets(back, asNearAs(planned));	return true;
+lets-atleast	return its < Math.min(atLeast + SIDE_M, instead - SIDE_M);	return its < instead - SIDE_M;
+lets-instead	return its < Math.min(atLeast + SIDE_M, instead - SIDE_M);	return its < atLeast + SIDE_M;
+lets-target	const instead = vol.target?.alt === undefined ? nearest(s.p.z, to, z, z) : nearest(o.p.z, o.p.z, to, to);	const instead = nearest(s.p.z, to, z, z);
+backpast	- (backPast ? SIDE_M : 0);	;
+backpast-land	const backPast = vol.kind !== 'land' && vol.target	const backPast = vol.target
+backpast-always	const backPast = vol.kind !== 'land' && vol.target?.alt === undefined && Math.abs(above) > SEEMS_M && above * (to - (b.owesClimb && b.returnAlt !== null ? b.returnAlt : o.p.z)) < 0;	const backPast = vol.kind !== 'land';
+beside-off	if (beside === true) continue;	
+beside-waits	if (beside === false) return b;	
+stopping-land	return kind === 'pause' || kind === 'hold';	return !!kind;
+stopping-no	return kind === 'pause' || kind === 'hold';	return false;
+owed-held	const held = this.holding(b.id);\n      const r	const held = false;\n      const r

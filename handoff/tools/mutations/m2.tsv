@@ -1,0 +1,31 @@
+fliesoff-never	if (self && this.fliesOff(b, self, vol, now)) continue next;	
+fliesoff-past	if (capsulesDistance(vol.all, this.way(b, past), SWARM_MIN_SEPARATION_M) < SWARM_MIN_SEPARATION_M) return false;	
+fliesoff-least	if (capsulesDistance(told, [{ a: there, b: place(past), r: LINE_R }], least) < least) return false;	
+fliesoff-room	const room = Math.max(0, leg - slowsM(g.speed));\n    const arcAt	const room = leg;\n    const arcAt
+fliesoff-age	const arcAt = (t: number): number => Math.min(room, g.pace * (Math.max(0, now - g.at) / 1000 + t));	const arcAt = (t: number): number => Math.min(room, g.pace * t);
+fliesoff-own-age	const flown = (t: number): number => f.pace * (vol.age + t);	const flown = (t: number): number => f.pace * t;
+fliesoff-told	const told = k < TIME_STEPS ? vol.upTo(Math.min(vol.length, flown(t))) : vol.all;	const told = vol.all;
+fliesoff-seems	asNearAs(p3Distance(splitPath(mine, flown(t)).before.at(-1)!, there));	Math.min(SWARM_MIN_SEPARATION_M, p3Distance(splitPath(mine, flown(t)).before.at(-1)!, there));
+fliesoff-ten	asNearAs(p3Distance(splitPath(mine, flown(t)).before.at(-1)!, there));	asNearAs(99);
+fliesoff-known	 || now - g.at > PACE_KNOWN_MS) return false;	) return false;
+fliesoff-slow-self	 || f.low < 1 || now	 || now
+steps-age	vol.speed * (vol.age + ((k + 1) * vol.time) / TIME_STEPS)	vol.speed * (((k + 1) * vol.time) / TIME_STEPS)
+line-athold	return this.atHold(b) ? null : (this.routeAhead(b, false)?.pts ?? null);	return this.routeAhead(b, false)?.pts ?? null;
+pace-window	        pace = win;	
+stops-never	const goesOn = ahead.length > 1 ? Math.min(brake, pathLength(after) + REST_DRIFT_M) : brake;	const goesOn = brake;
+stops-drift	Math.min(brake, pathLength(after) + REST_DRIFT_M)	Math.min(brake, pathLength(after))
+onward-never	if ((then.d < d - NEARER_M || sooner) && (	if (false && (
+onward-first	&& (!nearer || then.d < nearer.d)) nearer = 	&& !nearer) nearer = 
+onward-nearer	if ((then.d < d - NEARER_M || sooner)	if ((then.d < d || sooner)
+onward-sooner	if ((then.d < d - NEARER_M || sooner)	if ((then.d < d - NEARER_M)
+onward-cap	const d = Math.min(now1.d, SWARM_MIN_SEPARATION_M);	const d = now1.d;
+onward-sooner-far	const sooner = now1.d < SWARM_MIN_SEPARATION_M && then.d	const sooner = then.d
+onward-planned	if (o.fix.mode === 'MISSION' && !told && this.routeAhead(o, false)) continue;	
+onward-told	if (o.fix.mode === 'MISSION' && !told && this	if (o.fix.mode === 'MISSION' && this
+onward-told-stops	told ? (o.sent!.at - now) / 1000 + SEND_S : o.fix	o.fix
+onward-hold-stops	o.fix.mode === 'HOLD' || o.fix.mode === 'LAND' ? (o	o.fix.mode === 'LAND' ? (o
+onward-land-stops	o.fix.mode === 'HOLD' || o.fix.mode === 'LAND' ? (o	o.fix.mode === 'HOLD' ? (o
+course-age	const age = Math.max(0, now - f.at) / 1000;\n    const brake	const age = 0;\n    const brake
+course-brake	(t > stopS ? brake * (1 - left * left) : 0);	0;
+course-rest	const brake = f.pace < 1 ? 0 : brakeM(f.speed);	const brake = brakeM(f.speed);
+course-dir	: f.dir ? add(f.p, times(f.dir, arc)) : f.p;	: f.p;

@@ -1,0 +1,83 @@
+  private async advance(op: SwarmRt): Promise<void> {
+    if (FINAL.has(op.state) || op.state === 'uploading' || op.state === 'ready') return;
+    op.advancedAt = Date.now();
+    // Taking the planned steps home together: those not flying with the others as planned (see
+    // `outsiders`) are not.
+    const outside = this.outsiders(op);
+    const going = new Set(op.members.filter((x) => x.state === 'returning' && !outside.has(x.droneId)).map((x) => x.droneId));
+    const sends: Promise<void>[] = [];
+    let changed = false;
+    for (const m of op.members) {
+      const step = m.owed;
+      if (!step || MEMBER_FINAL.has(m.state) || this.linkDown(m)) continue;
+      const t = this.deps.hub.telemetryOf(m.droneId);
+      if (!t) continue;
+      // A pause is owed only while the operation is paused and the member flies on.
+      if (step === 'pause' && (op.state !== 'paused' || m.state !== 'flying')) {
+        this.setOwed(op, m, null);
+        changed = this.undefer(m) || changed;
+        continue;
+      }
+      // On the ground: nothing to climb, fly home or land from.
+      if (step !== 'pause' && !t.inAir && !t.armed) {
+        this.setOwed(op, m, null);
+        this.undefer(m);
+        m.state = 'done';
+        changed = true;
+        continue;
+      }
+      // With no new data what it is doing is not known: a step that sets it moving (its climb, its
+      // way home) waits until what it says is new – like one whose data link is lost, it stays in
+      // the operation and the others wait for it at their next step home.
+      if ((step === 'climb' || step === 'home') && this.deps.hub.dataLate(m.droneId)) {
+        changed = this.holdBack(m, `${NO_NEW_DATA} – it is sent on its way home once its data is new – the others wait for it at their next step home`) || changed;
+        continue;
+      }
+      // Being moved out of another's way (see `protect`): its step waits until it is there.
+      if (m.aside && !op.ways.holding(m.droneId)) continue;
+      const kind: Maneuver = step;
+      const timing = this.deps.hub.linkTiming(m.droneId);
+      const vol = op.ways.volume(m.droneId, kind, timing);
+      // The planned steps home – each drone at its own return altitude – are kept apart by the plan:
+      // checked against the drones not taking them with it.
+      const planned = step === 'home' || (step === 'land' && op.homeward === 'land');
+      const by = vol ? op.ways.blockerOf(vol, planned ? (id) => !going.has(id) : undefined) : null;
+      if (by && vol) {
+        const nearer = op.ways.nearerOnward(vol, timing);
+        if (!nearer) {
+          changed = this.defer(op, m, step, by, t.mode) || changed;
+          continue;
+        }
+        m.deferred = null;
+        m.message = `${DEFERRED[step]} now although that comes within ${SWARM_MIN_SEPARATION_M} m of where ${by.name} may go: flying on would take it nearer to where ${nearer} may have stopped`;
+      } else this.undefer(m);
+      this.setOwed(op, m, null);
+      changed = true;
+      const sent = this.sendOwed(op, m, step, kind, vol);
+      // One with nothing new may not answer for a while (see `command`): the others' answers are
+      // not held up by it.
+      if (!this.deps.hub.dataLate(m.droneId)) sends.push(sent);
+    }
+    if (this.homewardWait(op)) changed = true;
+    if (changed) this.changed(op);
+    await Promise.all(sends);
+  }
+
+  /** Sends a member what it was owed (see `advance`). */
+  private async sendOwed(op: SwarmRt, m: MemberRt, step: Owed, kind: Maneuver, vol: Volume | null): Promise<void> {
+    let ok = false;
+    // Sent its step, it does as the operation has it again: no longer out of another's way, nor giving
+    // way, nor waiting for the others to be ready for its next step – nor says so.
+    this.unaside(op, m);
+    m.yielding = null;
+    m.heldBy = null;
+    if (m.message && [GIVES_WAY, MOVED, AT_RETURN_ALT, ABOVE_HOME].some((x) => m.message!.startsWith(x))) m.message = null;
+    // On its way until it answers: its data link lost meanwhile, that is what is said of it (see `whileLost`).
+    m.sending = step;
+    try {
+      if (step === 'pause') ok = await this.command(op, m, 'mission_pause', 'paused', {}, kind, vol);
+      else if (step === 'land') ok = await this.command(op, m, 'land', 'returning', {}, kind, vol);
+      else {
+        const t = this.deps.hub.telemetryOf(m.droneId);
+        const target = step === 'climb' ? t : (m.home ?? t);
+        if (target) ok = await this.command(op, m, 'goto', 'returning', { lat: target.lat, lon: target.lon, alt: m.returnAltM ?? t?.altRel }, kind, vol);

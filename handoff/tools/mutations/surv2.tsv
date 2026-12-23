@@ -1,0 +1,4 @@
+course-end	return line ? splitPath(line, arc).before.at(-1)! : f.dir	return line && line.length > 2 ? splitPath(line, arc).before.at(-1)! : f.dir
+onward-ground	|| (!o.fix.inAir && !o.sent)) continue;\n      const told	) continue;\n      const told
+onward-gone	if (id === droneId || o.gone || !o.fix || !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;\n      const told	if (id === droneId || !o.fix || !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;\n      const told
+onward-among	|| !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;\n      const told	|| (!o.fix.inAir && !o.sent)) continue;\n      const told

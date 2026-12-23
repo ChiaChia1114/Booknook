@@ -1,0 +1,72 @@
+  /** Where it was before it switched to HOLD: it holds between there and its first fix in HOLD. */
+  anchor: P3 | null = null;
+  seq = 0;
+  total: number;
+  lost = false;
+  /** Nothing new from it for a while (see `SwarmWays.linkQuiet`): its link may be lost. */
+  quiet = false;
+  /** Left out by the operator (see `SwarmWays.forget`): in no one's way until it is heard from again. */
+  gone = false;
+  /** It flies a mission of another operation now (see `otherMission`). */
+  other = false;
+  /** It is owed its climb (see `SwarmWays.owes`). */
+  owesClimb = false;
+  goto: P3 | null = null;
+  sent: Sent | null = null;
+  /** Its way (`SwarmWays.way`) and its route ahead (`routeAhead`: to its next hold, past the one it is at) by what is known of it now. */
+   */
+  linkQuiet(droneId: string): void {
+    const b = this.bodies.get(droneId);
+    if (!b || b.quiet || b.lost) return;
+    b.quiet = true;
+    b.changed();
+  }
+
+  /** Whether its data link is lost, or may be (see `linkLost`, `linkQuiet`) – and it is not left out (see `forget`). */
+  unheard(droneId: string): boolean {
+    const b = this.bodies.get(droneId);
+    return !!b && (b.lost || b.quiet) && !b.gone;
+  }
+
+  /** Whether its data link is lost, or may be (see `linkLost`, `linkQuiet`), where its data-link failsafe may fly it home: held or repositioning. */
+  mayFailsafe(droneId: string): boolean {
+    const b = this.bodies.get(droneId);
+    return !!b && (b.lost || b.quiet) && !b.gone && !!b.fix?.inAir && LINK_FAILSAFE.has(b.fix.mode);
+  }
+
+  /** What it said last – its mode, and whether it was in the air (null: nothing yet). */
+  said(droneId: string): { mode: string; inAir: boolean } | null {
+    const f = this.bodies.get(droneId)?.fix;
+    return f ? { mode: f.mode, inAir: f.inAir } : null;
+  }
+
+  /** Whether the operator left it out (see `forget`) and it has not been heard from since. */
+  leftOut(droneId: string): boolean {
+    return !!this.bodies.get(droneId)?.gone;
+  }
+
+  /**
+   * Left out by the operator, who knows where it is (its data link lost): the others no longer keep
+   * clear of where it may go – until it is heard from again (see `heard`).
+   */
+  forget(droneId: string): boolean {
+    const b = this.bodies.get(droneId);
+    if (!b || b.gone) return false;
+    b.gone = true;
+    b.changed();
+    return true;
+  }
+
+  /** The drone flies a mission of another operation now: its route here is not what it flies. */
+  otherMission(droneId: string): void {
+    const b = this.bodies.get(droneId);
+    if (!b) return;
+    b.other = true;
+    b.changed();
+  }
+
+  /**
+   * Whether the drone is owed its climb to its return altitude – held back, or not reachable yet –
+   * that is, has it to come: its way has that climb where it waits for it at the latest (see `way`).
+   */
+  owes(droneId: string, climb: boolean): void {

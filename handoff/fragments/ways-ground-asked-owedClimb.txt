@@ -1,0 +1,161 @@
+  private routeAheadOf(b: Body, past: boolean): Ahead | null {
+    const f = b.fix;
+    if (!f || b.other || !b.route.length || b.total !== b.planTotal) return null;
+    const seq = b.seq;
+    const atHold = b.holds.includes(seq);
+    const end = (past && atHold ? b.holds.find((h) => h > seq) : b.holds.find((h) => h >= seq)) ?? Infinity;
+    const pts: P3[] = [f.p];
+    const circles: Capsule[] = [];
+    for (const rp of b.route) {
+      if (rp.index < seq || rp.index > end || (rp.index === seq && (rp.foot || (past && atHold)))) continue;
+      pts.push(rp.p);
+      if (rp.r > 0) circles.push(point(rp.p, rp.r));
+    }
+    return { pts, circles, toHold: end !== Infinity };
+  }
+
+  /**
+   * The line it flies on along its way (flying its mission or repositioning); null when it holds –
+   * also at a hold of its mission (see `holding`: the way to the point it holds at is no way on;
+   * still moving, it goes on as it moves) – or is flown otherwise.
+   */
+  private line(b: Body): P3[] | null {
+    const f = b.fix;
+    if (!f?.inAir) return null;
+    if (f.mode === 'MISSION') {
+      const o = this.offHold(b);
+      if (o && o.h <= 3 && o.v <= 2) return null;
+      return this.routeAhead(b, false)?.pts ?? null;
+    }
+    if (f.mode === 'GUIDED' && b.goto) return [f.p, b.goto];
+    return null;
+  }
+
+  /** Its return home (RTL) from any of these points: up to 30 m above its take-off spot (or as high as it is), on to home or a rally point, down. */
+  private rtlFrom(b: Body, pts: readonly P3[]): Capsule[] {
+    const out: Capsule[] = [];
+    let top = b.ground;
+    for (const s of pts) {
+      const z = Math.max(b.ground + RTL_ALT_M, s.z);
+      top = Math.max(top, z);
+      const up = atAlt(s, z);
+      out.push({ a: s, b: up, r: SIDE_M });
+      for (const d of b.dests) out.push({ a: up, b: atAlt(d, z), r: SIDE_M });
+    }
+    for (const d of b.dests) out.push({ a: atAlt(d, top), b: d, r: SIDE_M });
+    return out;
+  }
+
+  /** Its way by what it said last, the first `trim` metres of what it flies on along left out (see `blocker`). */
+  private baseWay(b: Body, trim = 0): Capsule[] {
+    const f = b.fix;
+    if (!f) return [];
+    if (!f.inAir) return [point(atAlt(f.p, b.ground))];
+    const brake = brakeM(f.speed);
+    const goesOn = f.dir ? pathCapsules([f.p, add(f.p, times(f.dir, brake))], LINE_R) : [point(f.p, brake)];
+    switch (f.mode) {
+      case 'MISSION': {
+        const r = this.routeAhead(b, false);
+        if (r) return [...pathCapsules(trim > 0 ? splitPath(r.pts, trim).after : r.pts, LINE_R), ...r.circles];
+        break;
+      }
+      case 'GUIDED':
+        if (b.goto) return pathCapsules(trim > 0 ? splitPath([f.p, b.goto], trim).after : [f.p, b.goto], LINE_R);
+        break;
+      case 'HOLD':
+        return [...pathCapsules(b.anchor ? [b.anchor, f.p] : [f.p], LINE_R), ...goesOn];
+      case 'LAND':
+        return wall(samples([f.dir ? [f.p, add(f.p, times(f.dir, brake))] : [f.p]]), b.ground);
+      case 'RTL':
+        return [...goesOn, ...this.rtlFrom(b, samples([f.dir ? [f.p, add(f.p, times(f.dir, brake))] : [f.p]]))];
+    }
+    // Flown by a pilot, or a mission not the operation's: around where it is.
+    return [point(f.p, brake + 3)];
+  }
+
+  /**
+   * Its whole way (see the top), the first `trim` metres of what it flies on along left out – in
+   * whole metres, rounded down (see `TRIM_STEP_M`).
+   */
+  private way(b: Body, trim = 0): Capsule[] {
+    trim = trim > 0 ? Math.floor(trim / TRIM_STEP_M) * TRIM_STEP_M : 0;
+    const known = trim > 0 ? b.trimmed?.get(trim) : b.memo;
+    if (known) return known;
+    const w = this.baseWay(b, trim);
+    if (b.sent) w.push(...b.sent.vol);
+    if (b.asked) w.push(...b.asked);
+    const f = b.fix;
+    if ((b.lost || b.quiet) && f?.inAir && LINK_FAILSAFE.has(f.mode)) {
+      const from = f.mode === 'HOLD' && b.anchor ? [b.anchor, f.p] : f.mode === 'GUIDED' && b.goto ? [f.p, b.goto] : [f.p];
+      w.push(...this.rtlFrom(b, samples([from])));
+    }
+    if (trim <= 0) b.memo = w;
+    else (b.trimmed ??= new Map()).set(trim, w);
+    return w;
+  }
+
+  /**
+   * Its climb owed (see `owes`), where it waits for it at the latest – its next hold (flying on with
+   * its mission), where it was sent (repositioning), or where it holds – with the drift of a drone
+   * that stops next to it meanwhile; null when it owes none, or lands by itself first (its mission
+   * ends). Flying on to where it climbs, its climb is counted as from arriving there (`OWED_CLIMB_R`);
+   * holding (see `holding` – in HOLD, where it was sent, or at a hold of its mission), as it would
+   * be sent now: no wider than the climb it is then sent, or members holding near each other, each
+   * owed its climb, would each wait for the others' (a climb's top a step above another's, 11 m
+   * to its side, is within 10 m of the 5 m around that one's).
+   */
+  private owedClimb(b: Body): Capsule[] | null {
+    if (b.owed !== undefined) return b.owed;
+    const f = b.fix;
+    let out: Capsule[] | null = null;
+    const top = b.returnZ;
+    if (b.owesClimb && f?.inAir && top !== null) {
+      const held = this.holding(b.id);
+      const r = !held && f.mode === 'MISSION' ? this.routeAhead(b, false) : null;
+      const at = held ? null : r ? (r.toHold ? r.pts[r.pts.length - 1]! : null) : f.mode === 'GUIDED' && b.goto && p3Distance(f.p, b.goto) > 1 ? b.goto : null;
+      if (at) out = [{ a: at, b: atAlt(at, top), r: OWED_CLIMB_R }];
+      else if (!r) out = this.volumeOf(b, 'climb', null, 0)?.all.map((c) => ({ ...c, r: c.r + REST_DRIFT_M })) ?? null;
+    }
+    b.owed = out;
+    return out;
+  }
+
+  /**
+   * How far along what it flies on a drone surely is `t` seconds from `now`, from where it said it
+   * was: flying on along its way – its mission's route, or to where it was sent – it keeps most of
+   * its speed until it nears the next point of it (0 for any other). Also one whose data link is
+   * lost: a mission flight goes on without it; a command it may have taken counts whole (see `way`).
+   */
+  private surelyOn(b: Body, t: number, now: number): number {
+    const f = b.fix;
+    if (!f || f.low < 1) return 0;
+    const l = this.line(b);
+    if (!l || l.length < 2) return 0;
+    const room = p3Distance(l[0]!, l[1]!) - slowsM(f.speed);
+    return Math.max(0, Math.min(KEEPS * f.low * (Math.max(0, t) + Math.max(0, now - f.at) / 1000), room));
+  }
+
+  /**
+   * Where a drone may stop, or go off its way on: all of its way – unless it flies on along the
+   * operation's mission, where only a command it may be taking that stops it counts.
+   */
+  private resting(b: Body): Capsule[] {
+    const f = b.fix;
+    if (!f) return [];
+    if (f.inAir && f.mode === 'MISSION' && this.routeAhead(b, false)) return b.sent && STOPS.has(b.sent.kind) ? b.sent.vol : [];
+    return this.way(b);
+  }
+
+  // =======================================================================================
+  // Commands
+  // =======================================================================================
+
+  /**
+   * Where a command sent now takes the drone (null: nothing is known of it). `timing`: how old what
+   * it said is and its link's round trip – it flies on that long (and the sending, and `laterS`)
+   * before it takes it. `target`: where it is sent, when not where the plan has it – a climb to
+   * another altitude than its return altitude, a reposition (`goto`).
+   */
+  volume(droneId: string, kind: Maneuver, timing: LinkTiming | null, laterS = 0, target?: Target): Volume | null {
+    const b = this.bodies.get(droneId);
+    return b ? this.volumeOf(b, kind, timing, laterS, target) : null;

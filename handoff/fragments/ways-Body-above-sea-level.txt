@@ -1,0 +1,69 @@
+282:  changed(): void {
+283:    this.memo = null;
+285:    this.ahead = [undefined, undefined];
+632:  private routeAhead(b: Body, past: boolean): Ahead | null {
+633:    const known = b.ahead[past ? 1 : 0];
+636:    b.ahead[past ? 1 : 0] = r;
+640:  private routeAheadOf(b: Body, past: boolean): Ahead | null {
+813:    const ahead = (f.inAir ? this.line(b) : null) ?? [f.p];
+  /** Its way (`SwarmWays.way`) and its route ahead (`routeAhead`: to its next hold, past the one it is at) by what is known of it now. */
+  memo: Capsule[] | null = null;
+  /** Its way with what it surely flew on along it left out (by the metres left out, see `TRIM_STEP_M`), by what is known of it now. */
+  trimmed: Map<number, Capsule[]> | null = null;
+  ahead: [Ahead | null | undefined, Ahead | null | undefined] = [undefined, undefined];
+  /** Its climb owed (`SwarmWays.owedClimb`) by what is known of it now. */
+  owed: Capsule[] | null | undefined = undefined;
+  /** Where it goes back to, moved out of another's way (see `SwarmWays.keepPlace`). */
+  place: Capsule[] | null = null;
+  /** Where a user's command held back for it takes it (see `SwarmWays.ask`). */
+  asked: Capsule[] | null = null;
+  /**
+   * The elevation of its take-off spot (m above sea level): its altitude above sea level less its
+   * height above that spot, as it says them (see `SwarmWays.heard`) – 0 until it said them.
+   */
+  ground = 0;
+  groundKnown = false;
+  /** Its mission's route (see `SwarmWays.routeOf`), above sea level. */
+  route: RoutePoint[] = [];
+  /** Where its own return home ends: home and the rally points (on the ground), above sea level. */
+  dests: P3[] = [];
+  home: P3 | null = null;
+  readonly planTotal: number;
+  constructor(
+    readonly id: string,
+    readonly name: string,
+    readonly plan: MissionPlan,
+    readonly holds: readonly number[],
+    readonly maxSpeed: number,
+    /** Its return altitude (m above its take-off spot). */
+    readonly returnAlt: number | null,
+  ) {
+    this.planTotal = plan.items.length;
+    this.total = this.planTotal;
+  }
+
+  /** Its return altitude above sea level. */
+  get returnZ(): number | null {
+    return this.returnAlt === null ? null : this.ground + this.returnAlt;
+  }
+
+  /** What is known of it changed: what was worked out from it is worked out again. */
+  changed(): void {
+    this.memo = null;
+    this.trimmed = null;
+    this.ahead = [undefined, undefined];
+    this.owed = undefined;
+  }
+}
+
+/** The way along a drone's route from where it is (see `SwarmWays.routeAhead`). */
+interface Ahead {
+  readonly pts: P3[];
+  readonly circles: Capsule[];
+  /** It ends at a hold (not at the end of the mission). */
+  readonly toHold: boolean;
+}
+
+/** A command's volume: where it takes the drone (see `SwarmWays.volume`). */
+export interface Volume {
+  readonly droneId: string;

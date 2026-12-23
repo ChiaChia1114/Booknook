@@ -1,0 +1,157 @@
+  private goneOn(op: SwarmRt, m: MemberRt): void {
+    const a = m.aside;
+    if (!a) return;
+    a.back = true;
+    op.ways.keepPlace(m.droneId, null);
+    if (m.message?.startsWith(MOVED)) m.message = null;
+  }
+
+  /** A member moved out of another's way is back (see `protect`): at its hold again, back where it was paused, or its mission moved on. */
+  private asideDone(op: SwarmRt, m: MemberRt, t: Telemetry): boolean {
+    const a = m.aside;
+    if (!a) return false;
+    if (m.seq > a.seq) return true;
+    if (!op.ways.holding(m.droneId)) return false;
+    if (t.mode === 'MISSION') return true;
+    return a.back && Math.abs(t.altRel - a.from) < 1.5;
+  }
+
+  /**
+   * The operator leaves out a drone of the operation whose data link is lost – they know where it is
+   * (landed, or out of the way): the others no longer wait for it, nor keep clear of where it may fly,
+   * until it is heard from again (see `SwarmWays.forget`). A member leaves the operation. After the
+   * operation ended, the drones still released by it no longer keep clear of it (see `releaseHold`).
+   */
+  leaveOut(orgId: string, swarmId: string, actor: SwarmActor, droneId: string): SwarmDto {
+    const op = this.ops.get(swarmId);
+    if (op && op.orgId === orgId) {
+      const m = op.members.find((x) => x.droneId === droneId);
+      if (!m) throw notFound('Swarm member');
+      if (op.ways.leftOut(droneId)) throw conflict(`${m.name} is left out already – the others no longer wait for it, nor keep clear of where it may fly`);
+      if (!this.unheard(op, droneId)) throw conflict(`${m.name} has its data link – take it over instead of leaving it out`);
+      for (const g of this.groups) g.forget(droneId);
+      audit(this.deps.db, orgId, actor.id, 'swarm.leave_out', op.id, { droneId });
+      if (!MEMBER_FINAL.has(m.state)) this.detach(op, m, `Left out by ${actor.name}: no data link – the others no longer wait for it, nor keep clear of where it may fly`, true);
+      else {
+        m.message = leftOutSaid(m.message, actor.name);
+        this.protect(op);
+        this.changed(op);
+      }
+      return this.dto(op);
+    }
+    if (!this.deps.db.get('SELECT 1 FROM swarm_operations WHERE id = ? AND org_id = ?', swarmId, orgId)) throw notFound('Swarm operation');
+    // Ended: its other drones still released keep clear of the drone until it is left out.
+    const g = [...this.released].find(([id, r]) => id !== droneId && r.swarmId === swarmId && r.orgId === orgId && r.ways.has(droneId))?.[1].ways;
+    if (!g) throw conflict('The swarm operation has ended – none of its drones waits for this one');
+    if (g.leftOut(droneId)) throw conflict('It is left out already – the drones of the operation no longer keep clear of where it may fly');
+    if (this.deps.hub.isOnline(droneId) && !g.unheard(droneId)) throw conflict('It has its data link – take it over instead of leaving it out');
+    for (const w of this.groups) w.forget(droneId);
+    audit(this.deps.db, orgId, actor.id, 'swarm.leave_out', swarmId, { droneId });
+    // As the ended operation shows it: left out – its rows kept as its drones still released are (see `ended`).
+    const live = this.ended.get(swarmId);
+    if (live) {
+      const x = live.members.find((y) => y.droneId === droneId);
+      if (x) {
+        x.message = leftOutSaid(x.message, actor.name);
+        // The others no longer wait for it.
+        for (const y of live.members) if (y !== x && y.message) y.message = notWaitingFor(y.message, x.name);
+      }
+      for (const [id, r] of this.released) {
+        if (r.swarmId !== swarmId || id === droneId) continue;
+        if (r.waitsFor?.id === droneId) r.waitsFor = null;
+        this.releasedRow(id, r);
+      }
+      this.changed(live);
+      this.protectReleased();
+      return this.dto(live);
+    }
+    const row = this.deps.db.get<{ members: string }>('SELECT members FROM swarm_operations WHERE id = ?', swarmId);
+    const members = parseJson<SwarmMemberDto[]>(row?.members, []);
+    const x = members.find((y) => y.droneId === droneId);
+    if (x) {
+      x.message = leftOutSaid(x.message, actor.name);
+      // The others no longer wait for it.
+      for (const y of members) if (y !== x && y.message) y.message = notWaitingFor(y.message, x.name);
+      this.deps.db.run('UPDATE swarm_operations SET members = ?, updated_at = ? WHERE id = ?', JSON.stringify(members), nowIso(), swarmId);
+    }
+    const dto = this.get(orgId, swarmId);
+    if (x) this.deps.hub.broadcast(orgId, { type: 'swarm', swarm: dto });
+    return dto;
+  }
+
+  // =======================================================================================
+  // Synchronisation
+  // =======================================================================================
+
+  /**
+
+  private detachDrone(droneId: string, reason: string): void {
+    const op = this.opOf(droneId);
+    const m = op?.members.find((x) => x.droneId === droneId);
+    if (op && m) this.detach(op, m, reason);
+  }
+
+  /** Member `m` leaves its operation (`reason`: why, as said to the operator) – `leftOut`: left out by the operator (see `leaveOut`). */
+  private detach(op: SwarmRt, m: MemberRt, reason: string, leftOut = false): void {
+    if (MEMBER_FINAL.has(m.state) || FINAL.has(op.state)) return;
+    m.state = 'detached';
+    m.waitingAt = null;
+    m.message = reason;
+    m.yielding = null;
+    this.unaside(op, m);
+    m.stuck = null;
+    this.setOwed(op, m, null);
+    this.release(op, m);
+    // The others keep clear of where it may go now (see `protect`).
+    this.protect(op);
+    if (op.state !== 'ready' && op.state !== 'uploading') {
+      this.deps.notifications.create(op.orgId, {
+        level: 'warning',
+        category: 'swarm',
+        code: 'swarm_member_detached',
+        droneId: m.droneId,
+        title: 'Drone left the swarm',
+        // Left out: the others no longer keep clear of it either (the reason says so).
+        message: leftOut ? `${m.name} left "${op.name}": ${reason}.` : `${m.name} left "${op.name}": ${reason}. The others no longer wait for it. ${this.keptClear(op, m)}`,
+        data: { swarmId: op.id },
+      });
+    }
+    this.evaluate(op);
+    this.homewardNext(op);
+    this.changed(op);
+  }
+
+  private finish(op: SwarmRt, state: SwarmState, message: string, rel?: ReadonlyMap<MemberRt, ReleaseOpts>): void {
+    op.state = state;
+    op.message = message;
+    // Nothing is owed by the operation any more (an ended one's way home: see `releaseHold`) – nor
+    // does any go back to its place.
+    for (const m of op.members) {
+      op.ways.owes(m.droneId, false);
+      op.ways.keepPlace(m.droneId, null);
+    }
+    for (const m of op.members) if (!MEMBER_FINAL.has(m.state)) this.release(op, m, rel?.get(m), true);
+    for (const m of op.members) if (this.byDrone.get(m.droneId) === op.id) this.byDrone.delete(m.droneId);
+    this.ops.delete(op.id);
+    // Its drones still released: its rows are kept as they are (see `releasedRow`).
+    if ([...this.released.values()].some((r) => r.swarmId === op.id)) this.ended.set(op.id, op);
+    this.prune();
+    if (state !== 'aborted' || op.members.some((m) => m.airborne)) {
+      this.deps.notifications.create(op.orgId, {
+        level: state === 'completed' ? 'info' : 'warning',
+        category: 'swarm',
+        code: `swarm_${state}`,
+        title: `Swarm operation ${state}`,
+        message: `"${op.name}": ${message}.`,
+        data: { swarmId: op.id },
+      });
+    }
+    this.changed(op);
+  }
+
+  private lastPublishedState = new Map<string, SwarmState>();
+
+  /** Persists and pushes the operation; completes it when every drone is done or detached. */
+  private changed(op: SwarmRt): void {
+    if (!FINAL.has(op.state) && op.state !== 'uploading' && op.state !== 'ready' && op.members.every((m) => MEMBER_FINAL.has(m.state))) {
+      const done = op.members.filter((m) => m.state === 'done').length;

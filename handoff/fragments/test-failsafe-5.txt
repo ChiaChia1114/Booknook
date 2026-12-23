@@ -1,0 +1,21 @@
+  viewer?.close();
+  await Promise.all(drones.map((d) => d.client.stop()));
+  await s.close();
+});
+
+/** Links silenced by the test running: back (once) when the test ends – also one that failed half way. */
+const silenced: { back(): void }[] = [];
+const keep = (link: { back(): void }) => {
+  let isBack = false;
+  const handle = {
+    back: () => {
+      if (isBack) return;
+      isBack = true;
+      link.back();
+    },
+  };
+  silenced.push(handle);
+  return handle;
+};
+
+// Every test flies the same drones: one that failed (or timed out) half way is put right for the

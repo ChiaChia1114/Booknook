@@ -1,0 +1,30 @@
+it('four members of a grid 11 m apart, each holding at a hold of its mission and owed its climb home, climb one after another – the highest first – none waits for good', () => {
+         const ways = new SwarmWays(HOME);
+         // Return altitudes a step (10 m) apart.
+         const grid: Record<string, { east: number; back: number; top: number }> = {
+           A: { east: 0, back: 0, top: 40 }, B: { east: 11, back: 0, top: 50 }, C: { east: 0, back: 11, top: 60 }, D: { east: 11, back: 11, top: 70 },
+         };
+         const ids = Object.keys(grid);
+         for (const id of ids) { ways.add(id, id, plan(grid[id]!.east, grid[id]!.back), [1, 2], grid[id]!.top); ways.progress(id, 1, 4); }
+         const up = new Set<string>();
+         let now = 13_000_000;
+         const hear = () => { for (let k = 0; k < 6; k++, now += 200) for (const id of ids) { const { east, back, top } = grid[id]!;
+           ways.heard(id, up.has(id) ? tel(now, east, 100 - back, 'GUIDED', { gs: 0, alt: top }) : tel(now, east, 100 - back, 'MISSION', { gs: 0 }), now); } };
+         hear();
+         for (const id of ids) ways.owes(id, true);
+         const free = () => ids.filter((id) => !up.has(id) && ways.blocker(ways.volume(id, 'climb', TIMING)!, undefined, now) === null);
+         expect(free()).toEqual(['D']);
+         const order: string[] = [];
+         while (up.size < ids.length) {
+           const can = free();
+           expect(can.length, `after ${order.join(', ')}`).toBeGreaterThan(0);
+           const next = can.sort((a, b) => grid[b]!.top - grid[a]!.top)[0]!;
+           const { east, back, top } = grid[next]!;
+           ways.owes(next, false);
+           const token = ways.sent(next, 'climb', ways.volume(next, 'climb', TIMING)!.all, { ...at(east, 100 - back), alt: top }, now);
+           ways.answered(next, token, true, now + 50);
+           order.push(next); up.add(next); hear();
+         }
+         expect(order).toEqual(['D', 'C', 'B', 'A']);
+       });
+       

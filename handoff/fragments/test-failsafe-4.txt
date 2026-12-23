@@ -1,0 +1,15 @@
+      expect(again.statusCode).toBe(409);
+      expect(again.json().message).toBe(`${leader.name} is left out already – the others no longer wait for it, nor keep clear of where it may fly`);
+      for (const d of [middle, rear]) {
+        const back = `Moved back: to ${Math.round(pausedAt.get(d)!)} m, where it was paused – its place is clear again`;
+        await waitFor(() => swarmUpdates(op.id).find((u) => memberOf(u, d).message === back), 10_000);
+      }
+      await waitFor(() => ([middle, rear].every((d) => Math.abs(alt(d) - pausedAt.get(d)!) < 1.5 && memberOf(latest(op.id), d).message === null) ? true : null), 30_000);
+      // Down, out of the way: the operation lands the other two where they are and finishes.
+      const land = await action(op, 'land');
+      expect(land.statusCode, land.body).toBe(200);
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+apps/server/test/helpers.ts:285:export function stallDataLink(client: LinkClient, opts: { pongs?: boolean } = {}): { back(): void } {
+apps/server/test/swarm-clearance.test.ts:94:const keep = (link: { back(): void }) => {
+apps/server/test/swarm-failsafe.test.ts:112:const keep = (link: { back(): void }) => {

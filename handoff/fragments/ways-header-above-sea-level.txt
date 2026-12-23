@@ -1,0 +1,19 @@
+ * The check is in time (`blocker`): while the drone gets along its stretch – no faster than it
+ * flies – a drone flying on along its way is no nearer than it surely gets to by then (most of its
+ * speed until it nears the next point of its way, counted from when it said where it was), so a
+ * drone flying away from where another stops does not hold it back; what another may do in the
+ * rest of its way counts whole. Positions are metres in a local projection, heights above sea
+ * level: a drone's mission, its return altitude and what it is told are heights above its own
+ * take-off spot, whose elevation is what it says – its altitude above sea level less its height
+ * above that spot (see `heard`) – so drones taking off from ground of different heights are kept
+ * apart by where they really are. Ways are the lines the drones fly along – walls and fans (a climb, a
+ * landing, a way home from any point of a stretch) are lines a metre apart with half a metre to
+ * either side – so what is kept is the distance between the lines the drones fly.
+ *
+ * A drone holding where it is is not held back by another holding where it is (and heard from) from
+ * what takes it no nearer to that one than holding on would – landing or climbing on the spot, flying
+ * off away from it (`besideHeld`): two hovering 10–15 m apart, within the separation of each other's
+ * ways by their margins, would otherwise wait for each other for ever. Once one has its command, the
+ * other waits for it as for any drone on its way. One at a hold of its mission (or where it was sent)
+ * holds on there: stopping it where it is – arriving, past that point towards the other – is nearer.
+ */

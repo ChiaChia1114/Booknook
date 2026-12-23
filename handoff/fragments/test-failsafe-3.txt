@@ -1,0 +1,15 @@
+const MIN_M = 9.5; // 10 m between the ways – the drones' position and altitude hold wobble a little about them
+
+/** A member's message as its link counts as lost: heard from again by then (not judged yet) – and not. */
+const HEARD_AGAIN = 'Its data link was lost for a while – heard again, it is paused once it has told where it is in its mission';
+const LOST_PAUSE = 'Data link lost – it is paused once it is back – until then it flies on to its next sync point and holds there';
+/** The notifications of an operation (their codes), in the order they came. */
+const notesOf = (op: SwarmDto): string[] => viewer.messages.filter((m) => m.type === 'notification' && m.notification.data?.swarmId === op.id).map((m) => m.notification.code);
+
+describe('swarm members kept clear of drones not flying with them as planned (real time)', () => {
+  it('held, a member whose link goes silent may be flown home by its own failsafe: the two in that way are moved up out of it first – left out once down, they go back and land', async () => {
+    const { op, used, bySlot } = await launch('Failsafe way home');
+    const [leader, middle, rear] = bySlot as [Drone, Drone, Drone];
+    const tracks = trueTracks(used);
+    const from = Date.now();
+    try {

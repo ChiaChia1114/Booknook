@@ -1,0 +1,28 @@
+1235:  private prune(): void {
+  private prune(): void {
+    for (const g of this.groups) {
+      if ([...this.ops.values()].some((o) => o.ways === g) || [...this.released.values()].some((r) => r.ways === g)) continue;
+      this.groups.delete(g);
+    }
+    for (const id of [...this.ended.keys()]) {
+      if ([...this.released.values()].some((r) => r.swarmId === id)) continue;
+      this.ended.delete(id);
+      this.lastPublishedState.delete(id);
+    }
+  }
+
+  /** Its data link is lost – or it is back, not yet judged (see `relinked`). */
+  private linkDown(m: MemberRt): boolean {
+    return m.linkLost || !this.deps.hub.isOnline(m.droneId);
+  }
+
+  /** The operation can set it moving: its data link is up and its data new. */
+  private reachable(m: MemberRt): boolean {
+    return !this.linkDown(m) && !this.deps.hub.dataLate(m.droneId);
+  }
+
+  /**
+   * A command of the operation the member did not take. Refused, it leaves the operation. Not sent,
+   * or not answered, as its data link was lost: it stays in it – a pause, a step of the way home or
+   * the landing (`step`) is sent once it is back, what else it took is told by what it says then.
+249:const LINK_LOST = 'Data link lost';

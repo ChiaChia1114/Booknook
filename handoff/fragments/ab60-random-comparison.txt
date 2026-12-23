@@ -1,0 +1,95 @@
+// A/B: the clearance checks before (O: no trimmed-way memo, a free height tried every metre) and
+// after (N) on the same random scenarios. N may only be more careful than O: a command N lets
+// through O lets through too; a height N picks is clear by O's checks as well.
+import { destinationPoint, newItemId, type MissionPlan, type Telemetry } from '/home/user/Booknook/packages/shared/src/index.ts';
+import { SwarmWays as WO } from './swarm-ways.before-trim.ts';
+import { SwarmWays as WN } from '/home/user/Booknook/apps/server/src/realtime/swarm-ways.ts';
+
+const HOME = { lat: 47.3977, lon: 8.5456 };
+const at = (east: number, north: number) => destinationPoint(destinationPoint(HOME, 90, east), 0, north);
+const TIMING = { ageMs: 150, rttMs: 20 };
+let seed = Number(process.argv[2] ?? 11);
+const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+
+function plan(east: number, back: number, wps: number, holdsN: number) {
+  const items: MissionPlan['items'] = [{ id: newItemId(), type: 'takeoff', alt: 30 }];
+  const holds: number[] = [];
+  for (let i = 0; i < wps; i++) {
+    const leg = Math.floor(i / 2);
+    const north = (leg % 2 === 0) === (i % 2 === 0) ? 0 : 120;
+    const p = at(east + leg * 20, north - back);
+    if (i % Math.max(1, Math.floor(wps / holdsN)) === 0 && i > 0) {
+      holds.push(items.length);
+      items.push({ id: newItemId(), type: 'loiter', ...p, alt: 30, unlimited: true } as any);
+    } else items.push({ id: newItemId(), type: 'waypoint', ...p, alt: 30 } as any);
+  }
+  items.push({ id: newItemId(), type: 'rtl' });
+  return { plan: { home: { ...at(east, -back), alt: 0 }, items, rallyPoints: [], geofence: null, defaultSpeed: 8, defaultAlt: 30 } as MissionPlan, holds };
+}
+const tel = (t: number, p: { lat: number; lon: number }, mode: string, alt: number, gs: number, heading: number): Telemetry => ({
+  t, lat: p.lat, lon: p.lon, altMsl: alt + 10, altRel: alt, heading, groundSpeed: gs, climbRate: 0, roll: 0, pitch: 0, yaw: 0,
+  battery: {} as Telemetry['battery'], gps: {} as Telemetry['gps'], mode: mode as Telemetry['mode'], armed: true, inAir: alt > 0.5,
+});
+
+const KINDS = ['pause', 'climb', 'home', 'land', 'rtl', 'resume'] as const;
+let same = 0, nStricter = 0, nLooser = 0, heights = 0, hSame = 0, hHigher = 0, hNull = 0, hBad = 0, hOther = 0;
+const SCEN = Number(process.argv[3] ?? 150);
+for (let sc = 0; sc < SCEN; sc++) {
+  const n = 3 + Math.floor(rnd() * 6);
+  const o = new WO(HOME), w = new WN(HOME);
+  const ids: string[] = [];
+  const state: { mode: string; e: number; nn: number; alt: number; gs: number }[] = [];
+  for (let i = 0; i < n; i++) {
+    const id = `D${i + 1}`;
+    const { plan: p, holds } = plan((i % 3) * 15, Math.floor(i / 3) * 15, 20 + Math.floor(rnd() * 60), 4);
+    const seq = 2 + Math.floor(rnd() * 4);
+    for (const x of [o, w]) { x.add(id, id, p, holds, 40 + i * 10); x.progress(id, seq, p.items.length); }
+    ids.push(id);
+    const hold = rnd() < 0.5;
+    state.push({ mode: hold ? 'HOLD' : 'MISSION', e: (i % 3) * 15 + (rnd() - 0.5) * 20, nn: 10 + rnd() * 60 - Math.floor(i / 3) * 15, alt: 20 + rnd() * 30, gs: hold ? 0 : 4 + rnd() * 6 });
+  }
+  let now = 2_000_000;
+  for (let k = 0; k < 8; k++) {
+    ids.forEach((id, i) => {
+      const s = state[i]!;
+      const north = s.nn + (s.mode === 'MISSION' ? k * s.gs * 0.2 : 0);
+      for (const x of [o, w]) x.heard(id, tel(now, at(s.e, north), s.mode, s.alt, s.gs, 0), now);
+    });
+    now += 200;
+  }
+  // Some lost or quiet (their failsafe's way home counts while they hold).
+  for (const id of ids)
+    if (rnd() < 0.25) {
+      const lost = rnd() < 0.5;
+      for (const x of [o, w]) (lost ? x.linkLost(id) : x.linkQuiet(id));
+    }
+  for (const id of ids)
+    for (const kind of KINDS) {
+      const vo = o.volume(id, kind, TIMING), vn = w.volume(id, kind, TIMING);
+      if (!vo || !vn) continue;
+      const bo = o.blocker(vo, undefined, now), bn = w.blocker(vn, undefined, now);
+      if ((bo === null) === (bn === null)) same++;
+      else if (bn !== null) nStricter++;
+      else { nLooser++; console.log(`LOOSER sc${sc} ${id} ${kind}: O ${bo} N ${bn}`); }
+    }
+  // Free heights: each holding one, against the lost/quiet ones' ways.
+  const lostOnes = ids.filter((id) => o.unheard(id));
+  for (const [i, id] of ids.entries()) {
+    if (state[i]!.mode !== 'HOLD' || o.unheard(id)) continue;
+    const threats = lostOnes.filter((x) => x !== id);
+    if (!threats.length) continue;
+    heights++;
+    const ho = o.freeAltitude(id, threats, TIMING, { min: 15, max: 115 }, undefined, now);
+    const hn = w.freeAltitude(id, threats, TIMING, { min: 15, max: 115 }, undefined, now);
+    if (ho === hn) hSame++;
+    else if (hn === null) { hNull++; console.log(`N none sc${sc} ${id}: O ${ho}`); }
+    else {
+      // Is N's height clear by O's checks? (O tried it: below O's pick going up, or N went down where O went up.)
+      const okByO = o.freeAltitude(id, threats, TIMING, hn > state[i]!.alt ? { min: 15, max: hn } : { min: hn, max: hn }, undefined, now);
+      if (okByO === hn && ho !== null && Math.sign(hn - state[i]!.alt) === Math.sign(ho - state[i]!.alt) && Math.abs(hn - state[i]!.alt) > Math.abs(ho - state[i]!.alt)) hHigher++;
+      else if (okByO === hn) hOther++;
+      else { hBad++; console.log(`N height not clear by O sc${sc} ${id}: O ${ho} N ${hn}`); }
+    }
+  }
+}
+console.log(JSON.stringify({ commands: { same, nStricter, nLooser }, heights: { tried: heights, same: hSame, furtherSameWay: hHigher, otherClear: hOther, nNone: hNull, nNotClearByO: hBad } }));

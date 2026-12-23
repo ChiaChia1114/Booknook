@@ -1,0 +1,51 @@
+    return out;
+  }
+
+  /** What a drone said (its telemetry), heard here at `now` and said at `made` (by the clock here). */
+  heard(droneId: string, t: Telemetry, now = Date.now(), made = now): void {
+    const b = this.bodies.get(droneId);
+    if (!b) return;
+    // The elevation of its take-off spot: from the first it says, and anew while it is on the ground
+    // (its home set again) – not in the air, where the two altitudes it says may drift apart.
+    const ground = t.altMsl - t.altRel;
+    if (!b.groundKnown || (!t.inAir && Math.abs(ground - b.ground) > GROUND_TOL_M)) this.setGround(b, ground);
+    const p = this.xyz(t, b.ground + t.altRel);
+    const prev = b.fix;
+    const speed = Math.hypot(t.groundSpeed, t.climbRate);
+    // A gap in what it said (or its clock set back): measured anew.
+    if (prev && (t.t <= prev.t || t.t - prev.t > 3000)) b.recent = [];
+    b.recent.push({ p, t: t.t });
+    while (b.recent.length > 2 && t.t - b.recent[1]!.t >= SPEED_WINDOW_MS) b.recent.shift();
+    let up = speed;
+    let low = 0;
+    let dir: P3 | null = null;
+    const first = b.recent[0]!;
+    const last = b.recent[b.recent.length - 2];
+    if (last && t.t > last.t) {
+      // The last step (noisy: an upper bound) and the window (a lower one; what it says can be off).
+      up = Math.max(up, Math.min(150, p3Distance(last.p, p) / ((t.t - last.t) / 1000)));
+      const span = (t.t - first.t) / 1000;
+      const moved = p3Distance(first.p, p);
+      if (span >= 0.2) {
+        const win = moved / span;
+        up = Math.max(up, win);
+        low = Math.max(0, Math.min(win * 0.95, win - 0.3));
+      }
+      if (moved > 0.3) dir = unit(sub(p, first.p));
+    }
+    if (!dir && t.groundSpeed > 0.5) {
+      const h = (t.heading * Math.PI) / 180;
+      dir = unit({ x: Math.sin(h) * t.groundSpeed, y: Math.cos(h) * t.groundSpeed, z: t.climbRate });
+    }
+    if (t.mode !== 'HOLD') b.anchor = null;
+    else if (prev && prev.mode !== 'HOLD') b.anchor = prev.p;
+    b.fix = { p, at: Math.min(made, now), t: t.t, mode: t.mode, inAir: t.inAir, speed, up, low, dir };
+    // Heard from again: where it is is known (also one left out by the operator), and its link is up.
+    b.gone = false;
+    b.quiet = false;
+    // Back after its link was lost: what it says now tells what it took.
+    if (b.lost) {
+      b.lost = false;
+      if (b.sent?.goto && EXPECTED[b.sent.kind].includes(t.mode)) b.goto = b.sent.goto;
+      b.sent = null;
+2926:  private release(op: SwarmRt, m: MemberRt, opts: ReleaseOpts = {}, ended = false): void {

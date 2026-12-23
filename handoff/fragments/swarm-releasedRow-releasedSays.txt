@@ -1,0 +1,78 @@
+  private releasedRow(droneId: string, rel: Released, landed = false): void {
+    if (!rel.row) return;
+    const op = this.ended.get(rel.swarmId);
+    const m = op?.members.find((x) => x.droneId === droneId);
+    if (!op || !m) return;
+    const says = landed ? { state: 'done' as SwarmMemberState, message: 'Landed' } : this.releasedSays(droneId, rel, m);
+    if (!says) return;
+    const state = says.state ?? m.state;
+    if (state === m.state && says.message === m.message) return;
+    m.state = state;
+    m.message = says.message;
+    if (MEMBER_FINAL.has(state)) rel.row = false;
+    this.changed(op);
+  }
+
+  /**
+   * What the row of a released drone says now (see `releasedRow`): its state (none: as it is) and
+   * message – null: as it is (left out by the operator; holding by itself, held as its data was old).
+   */
+  private releasedSays(droneId: string, rel: Released, m: MemberRt): { state?: SwarmMemberState; message: string | null } | null {
+    const g = rel.ways;
+    // Left out by the operator, not heard from since: as the operator left it.
+    if (g.leftOut(droneId)) return null;
+    // Its data link lost: what it does by itself (as said then – as a member, End said it).
+    if (rel.lostSaid) return m.message?.startsWith(LINK_LOST) ? null : { message: `${LINK_LOST} – ${this.releasedLostWhat(droneId, rel)}` };
+    const t = this.deps.hub.telemetryOf(droneId);
+    const mode = t?.mode ?? g.said(droneId)?.mode;
+    const clearOf = (by: { id: string; name: string } | null) => (by ? `at least ${SWARM_MIN_SEPARATION_M} m from where ${by.name} may go${this.releasedWhy(g, by)}` : `at least ${SWARM_MIN_SEPARATION_M} m from where the others may go`);
+    // Waiting since for another than the one it keeps clear of.
+    const then = (by: { id: string }) => (rel.waitsFor && rel.waitsFor.id !== by.id ? ` once its way is ${clearOf(rel.waitsFor)}` : ' once that is clear');
+    const goes = rel.home ?? rel.owed;
+    const next = goes === 'rtl' ? 'it flies home by itself (RTL)' : goes === 'land' ? 'it lands where it is' : 'it goes on with its mission';
+    const state: SwarmMemberState | undefined =
+      rel.home || rel.owed ? 'returning' : rel.resume ? 'paused' : rel.goingAt !== null ? 'flying' : mode === 'MISSION' ? (g.holding(droneId) ? 'waiting' : 'flying') : undefined;
+    if (rel.stuck) {
+      return {
+        state,
+        message: `${IN_THE_WAY} ${rel.stuck.name}: within ${SWARM_MIN_SEPARATION_M} m of where it may go${this.releasedWhy(g, rel.stuck)} – no height on the spot is clear of it and of the others: take ${rel.name} over and fly it clear, or land it`,
+      };
+    }
+    if (rel.aside) {
+      const a = rel.aside;
+      return { state, message: `${MOVED} ${a.up ? 'up' : 'down'} to ${Math.round(a.alt)} m, out of where ${a.by.name} may go${this.releasedWhy(g, a.by)} – ${next} from there${then(a.by)}` };
+    }
+    if (rel.holdingBack) return { state, message: rel.holdingBack };
+    if (rel.yielding) {
+      const y = rel.yielding;
+      return { state, message: `${GIVES_WAY} ${y.name}: ${rel.owed ? 'held' : 'paused'} where its way comes within ${SWARM_MIN_SEPARATION_M} m of where ${y.name} may go${this.releasedWhy(g, y)} – ${next}${then(y)}` };
+    }
+    if (rel.home) return { state, message: rel.home === 'rtl' ? 'Flies home by itself (RTL)' : 'Lands where it is' };
+    if (rel.owed) return { state, message: `It ${rel.owed === 'rtl' ? 'flies home by itself (RTL)' : 'lands where it is'} once that keeps it ${clearOf(rel.waitsFor)}` };
+    if (rel.resume) return { state, message: `Goes on with its mission by itself once its way on is ${clearOf(rel.waitsFor)}` };
+    if (state === 'waiting') return { state, message: rel.waitsFor ? `Goes on with its mission by itself once its way on is ${clearOf(rel.waitsFor)}` : null };
+    if (state === 'flying') return { state, message: null };
+    // Flown in a mode of its own (a failsafe) – not as its mission ends: on its own.
+    const live = this.deps.hub.droneState(droneId)?.mission;
+    const atEnd = !!live && live.total === rel.total && live.seq >= live.total - 1;
+    if (t?.inAir && !atEnd && (mode === 'RTL' || mode === 'LAND' || mode === 'POSCTL')) return { state: 'detached', message: `Switched to ${mode} mode` };
+    return null;
+  }
+
+  /**
+   * Keeps the drones the operations released (see `released`) at least `SWARM_MIN_SEPARATION_M` from
+   * where the drones of their operation not flying with them may go – one whose data link is lost or
+   * quiet (its own failsafe may fly it home), one a member flies, one on its own (see `flownWith`) –
+   * as `protect` keeps the members of an operation under way:
+   *  - holding where one of them may come that close, it is moved on the spot to the nearest height
+   *    out of its way (see `SwarmWays.freeAltitude`) – what it is owed (on with its mission, home,
+   *    the landing) is sent from there once clear (see `releaseHold`); there being no such height,
+   *    the operator is told;
+   *  - flying on with its mission into where one of them may go, it is paused – once stopping keeps
+   *    it clear of where the others may go, or flying on would take it nearer – and set going again
+   *    once its way on is clear;
+   *  - flying home (RTL) – or repositioning, owed its way home – into where one of them may go, it
+   *    is held, and sent home once that is clear.
+   * Tried at most every `ADVANCE_MS`.
+   */
+  private protectReleased(now = Date.now()): void {

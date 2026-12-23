@@ -1,0 +1,39 @@
+# Accept later states after leave-out in the ended-op test
+python3 - <<'EOF'
+import sys
+def rep(p, old, new, count=1):
+    s=open(p,encoding='utf-8').read(); n=s.count(old)
+    if n!=count: sys.exit(f'{p}: {n} for {old[:80]}')
+    open(p,'w',encoding='utf-8').write(s.replace(old,new))
+T='apps/server/test/swarm-failsafe.test.ts'
+rep(T, """      // … and the two no longer say they wait for it – nor anything, once set going (the moment its
+      // way on is clear: as soon as this answer, or later).
+      const others = 'Goes on with its mission by itself once its way on is at least 10 m from where the others may go';
+      const rearSaid = memberOf(dto, rear).message === waitsFor(leader) ? others : waitsFor(middle);
+      const goneOn = (d: Drone) => rec.log.some((c) => c.droneId === d.id && c.command === 'mission_resume' && c.at >= leftAt);
+      for (const [k, after] of [left.json() as SwarmDto, shown.swarm, (await call('GET', `${org}/swarms/${op.id}`)).json() as SwarmDto].entries()) {
+        expect(memberOf(after, leader).message).toBe(leftText);
+        for (const [d, said] of [[middle, others], [rear, rearSaid]] as const) {
+          const m = memberOf(after, d).message;
+          if (k > 0 && m === null && goneOn(d)) continue;
+          expect(m, `${d.name} in answer ${k}`).toBe(said);
+        }
+      }""", """      // … and the two no longer say they wait for it. The one set going first (its way on clear –
+      // right after this answer, or later) says nothing more, and the other may wait for it then.
+      const others = 'Goes on with its mission by itself once its way on is at least 10 m from where the others may go';
+      const rearSaid = memberOf(dto, rear).message === waitsFor(leader) ? others : waitsFor(middle);
+      const goneOn = (d: Drone) => rec.log.some((c) => c.droneId === d.id && c.command === 'mission_resume' && c.at >= leftAt);
+      for (const [k, after] of [left.json() as SwarmDto, shown.swarm, (await call('GET', `${org}/swarms/${op.id}`)).json() as SwarmDto].entries()) {
+        expect(memberOf(after, leader).message).toBe(leftText);
+        for (const [d, said, other] of [
+          [middle, others, rear],
+          [rear, rearSaid, middle],
+        ] as const) {
+          const m = memberOf(after, d).message;
+          if (k === 0) expect(m, d.name).toBe(said);
+          else expect([said, waitsFor(other), ...(goneOn(d) ? [null] : [])], `${d.name} in answer ${k}`).toContain(m);
+        }
+      }""")
+print('ok')
+EOF
+timeout 300 npx tsc -p apps/server --noEmit 2>&1 | head -5

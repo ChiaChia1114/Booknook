@@ -1,0 +1,42 @@
+      code: 'swarm_member_left_behind',
+      droneId: m.droneId,
+      title: 'Swarm drone left behind',
+      message: `${m.name} in "${op.name}": ${message}.`,
+      data: { swarmId: op.id },
+    });
+  }
+
+  private onTelemetry(droneId: string, t: Telemetry): void {
+    if (this.groups.size) {
+      const made = this.madeAt(droneId);
+      for (const g of this.groups) g.heard(droneId, t, Date.now(), made);
+    }
+    // Users' commands held back: sent once clear (see `askLater`).
+    if (this.asked.size) this.sendAsked();
+    const rel = this.released.get(droneId);
+    if (rel) {
+      // Heard from again: its data link is back (said again once it is lost again).
+      if (rel.lostSaid && !rel.ways.unheard(droneId)) rel.lostSaid = false;
+      this.releaseHold(droneId, rel, t);
+      if (this.released.get(droneId) === rel) this.releasedRow(droneId, rel);
+    }
+    // Released drones out of the way of those not flying with them – where any drone goes may change that.
+    if (this.released.size) this.protectReleased();
+    const op = this.opOf(droneId);
+    const m = op?.members.find((x) => x.droneId === droneId);
+    // Where any drone of it goes may clear what a member is owed (see `advance`).
+    if (op && Date.now() - op.advancedAt >= ADVANCE_MS && op.members.some((x) => x.owed && !MEMBER_FINAL.has(x.state))) void this.advance(op);
+    if (!op || !m || MEMBER_FINAL.has(m.state)) return;
+    // Heard from again after a quiet spell (see `quietSince`).
+    const heard = Date.now();
+    if (m.heardAt !== null && heard - m.heardAt >= QUIET_MS) m.quietEnded = heard;
+    m.heardAt = heard;
+    m.inAir = t.inAir;
+    if (t.inAir) m.airborne = true;
+    if (op.state !== 'running' && op.state !== 'paused' && op.state !== 'returning') return;
+    // Back after its data link was lost: judged once it said hello again – or, gone silent, says
+    // something new over the same connection: its data, and where it is in its mission (told
+    // every second: what it told while silent went nowhere) – and its data is new.
+    if (m.linkLost) {
+      if (m.silent && !this.deps.hub.dataLate(droneId) && (this.deps.hub.progressAt(droneId) ?? 0) > m.lostAt) m.linkBack = true;
+2298:  private keptClear(op: SwarmRt, m: MemberRt): string {

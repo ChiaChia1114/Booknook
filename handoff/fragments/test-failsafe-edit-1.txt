@@ -1,0 +1,52 @@
+# Extend the failsafe test and fix the snapshot race
+python3 - <<'EOF'
+import sys
+def rep(p, old, new, count=1):
+    s=open(p,encoding='utf-8').read(); n=s.count(old)
+    if n!=count: sys.exit(f'{p}: {n} for {old[:80]}')
+    open(p,'w',encoding='utf-8').write(s.replace(old,new))
+T='apps/server/test/swarm-failsafe.test.ts'
+rep(T, """      const silentAt = Date.now();
+      keep(stallDataLink(leader.client, { pongs: true }));""", """      const silentAt = Date.now();
+      const link = keep(stallDataLink(leader.client, { pongs: true }));""")
+rep(T, """      await waitFor(() => ([middle, rear].every((d) => Math.abs(alt(d) - pausedAt.get(d)!) < 1.5 && memberOf(latest(op.id), d).message === null) ? true : null), 30_000);
+      // Down, out of the way: the operation lands the other two where they are and finishes.
+      const land = await action(op, 'land');
+      expect(land.statusCode, land.body).toBe(200);
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');""", """      await waitFor(() => ([middle, rear].every((d) => Math.abs(alt(d) - pausedAt.get(d)!) < 1.5 && memberOf(latest(op.id), d).message === null) ? true : null), 30_000);
+      // Its link back, it is heard from again: the others keep clear of it again – as its row says,
+      // shown live and stored.
+      link.back();
+      const backText = 'Left out by Failsafe Owner while it had no data link – heard from again since: on its own, the others no longer wait for it but keep clear of where it may fly again';
+      await waitFor(() => (memberOf(latest(op.id), leader).message === backText ? true : null), 10_000);
+      expect(memberOf((await call('GET', `${org}/swarms/${op.id}`)).json() as SwarmDto, leader)).toMatchObject({ state: 'detached', message: backText });
+      // Down, out of the way: the operation lands the other two where they are and finishes.
+      const land = await action(op, 'land');
+      expect(land.statusCode, land.body).toBe(200);
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(memberOf(done, leader).message).toBe(backText);""")
+rep(T, """      // … and the two no longer say they wait for it.
+      const others = 'Goes on with its mission by itself once its way on is at least 10 m from where the others may go';
+      const rearSaid = memberOf(dto, rear).message === waitsFor(leader) ? others : waitsFor(middle);
+      for (const after of [left.json() as SwarmDto, shown.swarm, (await call('GET', `${org}/swarms/${op.id}`)).json() as SwarmDto]) {
+        expect(memberOf(after, leader).message).toBe(leftText);
+        expect(memberOf(after, middle).message).toBe(others);
+        expect(memberOf(after, rear).message).toBe(rearSaid);
+      }""", """      // … and the two no longer say they wait for it – nor anything, once set going (the moment its
+      // way on is clear: as soon as this answer, or later).
+      const others = 'Goes on with its mission by itself once its way on is at least 10 m from where the others may go';
+      const rearSaid = memberOf(dto, rear).message === waitsFor(leader) ? others : waitsFor(middle);
+      const goneOn = (d: Drone) => rec.log.some((c) => c.droneId === d.id && c.command === 'mission_resume' && c.at >= leftAt);
+      for (const [k, after] of [left.json() as SwarmDto, shown.swarm, (await call('GET', `${org}/swarms/${op.id}`)).json() as SwarmDto].entries()) {
+        expect(memberOf(after, leader).message).toBe(leftText);
+        for (const [d, said] of [[middle, others], [rear, rearSaid]] as const) {
+          const m = memberOf(after, d).message;
+          if (k > 0 && m === null && goneOn(d)) continue;
+          expect(m, `${d.name} in answer ${k}`).toBe(said);
+        }
+      }""")
+print('ok')
+EOF
+timeout 300 npx tsc -p apps/server --noEmit 2>&1 | head; grep -n "\"include\"\|test" apps/server/tsconfig.json | head -5

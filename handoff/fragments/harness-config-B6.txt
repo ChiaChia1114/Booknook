@@ -1,0 +1,15 @@
+{"label":"B6 grid4 sp20 cut front flying rtl never back leave","pattern":"grid","spacing":20,"n":4,
+ "steps":[["leg",100],["cut",0],["sleep",10000],["rtl"],["sleep",60000],["leave",0],["sleep",5000],["back",0]],"endWaitS":400}
+m1-recheck.out
+m2-a.out
+r62-b.log
+r62-b.out
+r62-c.log
+r62-c.out
+r62-d.out
+395:  lostSaid: boolean;
+2603:      if (rel.lostSaid && !rel.ways.unheard(droneId)) rel.lostSaid = false;
+2970:      lostSaid: this.linkDown(m) && !m.heardAgain,
+3024:    if (rel.lostSaid || !rel.ways.said(droneId)?.inAir || rel.ways.leftOut(droneId)) return;
+3025:    rel.lostSaid = true;
+3087:    if (rel.lostSaid) return m.message?.startsWith(LINK_LOST) ? null : { message: `${LINK_LOST} – ${this.releasedLostWhat(droneId, rel)}` };

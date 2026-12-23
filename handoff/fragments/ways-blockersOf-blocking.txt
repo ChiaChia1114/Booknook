@@ -1,0 +1,110 @@
+   * step's end, a drone flying on along its way no less far on than it surely gets by the step's
+   * start; after that, all of the volume against what is left of their ways. Where the volume leaves
+   * the drone (`Volume.rest`) is also kept that far from the climbs owed (see `owedClimb`), and all of
+   * it from where a drone moved out of another's way goes back to (see `keepPlace`). A drone holding
+   * where it is is not held back by another holding where it is that it takes no nearer to than it
+   * already is (see `besideHeld`).
+   */
+  blocker(vol: Volume, among?: (droneId: string) => boolean, now = Date.now()): string | null {
+    return this.blocking(vol, among, now)?.name ?? null;
+  }
+
+  /** The first drone in the way of the volume (see `blocker`): its id and name. */
+  blockerOf(vol: Volume, among?: (droneId: string) => boolean, now = Date.now()): { id: string; name: string } | null {
+    const b = this.blocking(vol, among, now);
+    return b ? { id: b.id, name: b.name } : null;
+  }
+
+  /**
+   * All drones in the way of the volume (see `blocker`) – of a user's command (see `SwarmService.askLater`):
+   * where one moved out of another's way goes back to does not count (it goes back only once that is
+   * clear of the drone's way, and the drone does not fly its route on before it).
+   */
+  blockersOf(vol: Volume, now = Date.now()): { id: string; name: string }[] {
+    const out: { id: string; name: string }[] = [];
+    const found = new Set<string>();
+    for (let b = this.blocking(vol, undefined, now, false); b; b = this.blocking(vol, (id) => !found.has(id), now, false)) {
+      found.add(b.id);
+      out.push({ id: b.id, name: b.name });
+    }
+    return out;
+  }
+
+  private blocking(vol: Volume, among: ((droneId: string) => boolean) | undefined, now: number, places = true): Body | null {
+    // The volume as far as it gets by the end of each step: the same against every drone.
+    const steps: Capsule[][] = [];
+    const upTo = (k: number): Capsule[] =>
+      (steps[k] ??= k < TIME_STEPS && vol.upTo ? vol.upTo(Math.min(vol.length, (vol.speed * (k + 1) * vol.time) / TIME_STEPS)) : vol.all);
+    // Holding where it is: the lines of where it stops (see `besideHeld`).
+    const self = this.bodies.get(vol.droneId);
+    const here = self && this.holding(vol.droneId) ? vol.stop.map((c) => ({ ...c, r: 0 })) : null;
+    for (const [id, b] of this.bodies) {
+      if (id === vol.droneId || b.gone || !b.fix || !(among?.(id) ?? true)) continue;
+      if (places && b.place && b.fix.inAir && capsulesDistance(vol.all, b.place, SWARM_MIN_SEPARATION_M) < SWARM_MIN_SEPARATION_M) return b;
+      if (vol.rest.length) {
+        const owed = this.owedClimb(b);
+        if (owed && capsulesDistance(vol.rest, owed, SWARM_MIN_SEPARATION_M) < SWARM_MIN_SEPARATION_M) return b;
+      }
+      if (!b.fix.inAir && !b.sent) continue;
+      // Clear of all of its way: clear at every moment.
+      if (capsulesDistance(vol.all, this.way(b), SWARM_MIN_SEPARATION_M) >= SWARM_MIN_SEPARATION_M) continue;
+      if (here && self && this.besideHeld(b, self, vol.then, here)) continue;
+      if (!vol.upTo || this.surelyOn(b, vol.time, now) <= 0) return b;
+      for (let k = 0; k <= TIME_STEPS; k++) {
+        if (capsulesDistance(upTo(k), this.way(b, this.surelyOn(b, (k * vol.time) / TIME_STEPS, now)), SWARM_MIN_SEPARATION_M) < SWARM_MIN_SEPARATION_M) return b;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Whether the command of a drone holding where it is (`then`: what it does from where it stops,
+   * `here`: the lines of where it stops) is not held back by `b`, which it comes within
+   * `SWARM_MIN_SEPARATION_M` of: `b` holds where it is as well, heard from (its data-link failsafe
+   * flies it nowhere), and the command takes the drone no nearer to `b`'s way than the lines of
+   * where it stops are – landing or climbing on the spot, flying off away from it – to the half
+   * metre of a wall's width; those lines clear of that way by more than that. Holding on would keep
+   * the two no further apart, and each would wait for the other for ever (both told to land, or to
+   * climb to their return altitudes – see `SwarmService.defer`): once one has its command, the other
+   * waits for it as for any drone on its way.
+   *
+   * At a hold of its mission, or where it was sent, the drone (`self`) holds on there, not where it
+   * is now: stopped where it is – and, still moving, as far as that carries it on (arriving there,
+   * it may be past it, towards `b`) – it is to be no nearer to `b`'s way than that point, to the same
+   * half metre. (A pause taken there would keep it where it is: nearer than it holds.)
+   */
+  private besideHeld(b: Body, self: Body, then: readonly Capsule[], here: readonly Capsule[]): boolean {
+    if (b.lost || b.quiet || !this.holding(b.id)) return false;
+    const w = this.way(b);
+    const d = capsulesDistance(here, w) - SIDE_M - 0.01;
+    if (!(d > 0 && capsulesDistance(then, w, d) >= d)) return false;
+    const at = this.holdsOnAt(self);
+    const f = self.fix;
+    if (!at || !f) return true;
+    const e = capsulesDistance(at, w) - SIDE_M - 0.01;
+    const now = f.dir ? pathCapsules([f.p, add(f.p, times(f.dir, brakeM(f.speed)))], LINE_R) : [point(f.p)];
+    return capsulesDistance(now, w, e) >= e;
+  }
+
+  /**
+   * Where a drone holding (see `holding`) holds on to when that is not where it is: the hold of its
+   * mission it is at (its loiter circle), or where it was sent – null in HOLD (it holds where it is).
+   */
+  private holdsOnAt(b: Body): Capsule[] | null {
+    const f = b.fix;
+    if (f?.mode === 'MISSION') {
+      const at = b.route.find((rp) => rp.index === b.seq && !rp.foot);
+      return at ? [point(at.p, at.r)] : null;
+    }
+    if (f?.mode === 'GUIDED' && b.goto) return [point(b.goto)];
+    return null;
+  }
+
+  /**
+   * A drone (its name), of those `among` takes in, that flying on a little longer (`DEFER_S`) before
+   * the volume's command would take its drone nearer than `SWARM_MIN_SEPARATION_M` to where it may
+   * stop (see `resting`) – and nearer than the command sent now does: told now, it keeps further
+   * from it. Within that distance of it either way, nearer is where the drone has stopped
+   * (`Volume.ends`) to where that one is: flying on into where it may be – or at it, head-on – takes
+   * it no further out. Null when there is none, or the drone does not fly on along a way.
+   */

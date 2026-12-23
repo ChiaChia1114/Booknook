@@ -1,0 +1,19 @@
+land-done	if (vol.kind === 'land') return true;	
+backpast-always	const backPast = vol.kind !== 'land' && vol.target?.alt === undefined && Math.abs(above) > SEEMS_M && above * (to - (b.owesClimb && b.returnAlt !== null ? b.returnAlt : o.p.z)) < 0;	const backPast = vol.kind !== 'land';
+line-athold	return this.atHold(b) ? null : (this.routeAhead(b, false)?.pts ?? null);	return this.routeAhead(b, false)?.pts ?? null;
+onward-sooner	if ((then.d < d - NEARER_M || sooner)	if ((then.d < d - NEARER_M)
+onward-planned	if (o.fix.mode === 'MISSION' && !told && this.routeAhead(o, false)) continue;	
+onward-hold-stops	o.fix.mode === 'HOLD' || o.fix.mode === 'LAND' ? (o	o.fix.mode === 'LAND' ? (o
+onward-land-stops	o.fix.mode === 'HOLD' || o.fix.mode === 'LAND' ? (o	o.fix.mode === 'HOLD' ? (o
+course-age	const age = Math.max(0, now - f.at) / 1000;\n    const brake	const age = 0;\n    const brake
+course-dir	: f.dir ? add(f.p, times(f.dir, arc)) : f.p;	: f.p;
+onward-any-mission	if (o.fix.mode === 'MISSION' && !told && this.routeAhead(o, false)) continue;	if (o.fix.mode === 'MISSION' && !told) continue;
+course-slow	const slowS = (2 * brake) / Math.max(f.pace, 1);	const slowS = 0.01;
+updown-resume	return at && at.r <= 0 && fromAbove(f.p, at.p) < SPOT_M ? at.p.z : null;	return null;
+approach-between	const x = capsulesDistance([{ a: was, b: is, r: 0 }], [HERE]);	const x = capsulesDistance([{ a: is, b: is, r: 0 }], [HERE]);
+course-end	return line ? splitPath(line, arc).before.at(-1)! : f.dir	return line && line.length > 2 ? splitPath(line, arc).before.at(-1)! : f.dir
+course-rest	const brake = brakeM(f.speed);\n    const slowS = (2 * brake)	const brake = 0;\n    const slowS = (2 * brake)
+onward-lost	if (!b?.fix?.inAir || !this.line(b)) return null;	if (!b?.fix?.inAir) return null;
+onward-ground	|| (!o.fix.inAir && !o.sent)) continue;\n      const told	) continue;\n      const told
+onward-gone	if (id === droneId || o.gone || !o.fix || !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;\n      const told	if (id === droneId || !o.fix || !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;\n      const told
+onward-among	|| !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;\n      const told	|| (!o.fix.inAir && !o.sent)) continue;\n      const told

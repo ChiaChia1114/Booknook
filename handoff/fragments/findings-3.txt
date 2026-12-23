@@ -1,0 +1,10 @@
+- **p1. 9-drone grid planning advice doesn't help.** With more than 8 drones the greedy slot assignment (packages/shared/src/swarm.ts:223-264) produces crossing join paths. The preview says "…drops to 0.0 m … – increase the spacing or the altitude step." It is still 0.0 m at 25 m and at 40 m spacing; only a 5 m altitude step clears it. 8 drones at 15 m get no warning. (/tmp/review61-logs/previews.out)
+- **p2. Partial demo from old releases stays partial.** A demo seeding interrupted under a release before 2d2418e (a710ea5) stays partial for good after upgrading: 1 of 38 flights when killed at 1.0 s, 20 of 38 at 2.5 s. PARITY.md:121 (6) doesn't mention this.
+- **p3. Stale left-out message.** After a left-out member's link comes back, its message still says "…: no data link …" (B6, 108–186 s).
+- **p4. Timing figures differ.** ARCHITECTURE.md:57 says "約 0.2–4.6 ms（返航 RTL 最慢…）". My benchmark (12 drones × 1000 waypoints, run twice on a quiet machine) gave medians of 2.2–4.4 ms, p90 up to 9.7 ms, maximum 20–22 ms, and resume, not RTL, was the slowest. My scenario is not the same as theirs. freeAltitude is faster than claimed (0.19–0.25 ms against 0.6–0.9 ms).
+
+## Housekeeping
+- Everything I started is stopped. The repository is untouched (`git status` is clean, no stash). All artefacts are under /tmp/review61-*.
+- Three `tail -f …/scratchpad/r61/trace6.txt | awk` pipelines (PIDs 6990/6991, 7268/7269, 7544/7545) have been running since about 10:07 UTC, which is before this review started. I did not start them and left them alone.
+
+## Verdict: FAIL

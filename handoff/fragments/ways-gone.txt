@@ -1,0 +1,8 @@
+233:  gone = false;
+439:    b.gone = false;
+516:    return !!b && (b.lost || b.quiet) && !b.gone;
+522:    return !!b && (b.lost || b.quiet) && !b.gone && !!b.fix?.inAir && LINK_FAILSAFE.has(b.fix.mode);
+542:    if (!b || b.gone) return false;
+543:    b.gone = true;
+966:      if (id === vol.droneId || b.gone || !b.fix || !(among?.(id) ?? true)) continue;
+400:  heard(droneId: string, t: Telemetry, now = Date.now(), made = now): void {

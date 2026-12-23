@@ -1,0 +1,48 @@
+  nearerOnward(vol: Volume, timing: LinkTiming | null, among?: (droneId: string) => boolean): string | null {
+    const b = this.bodies.get(vol.droneId);
+    if (!b?.fix?.inAir || !this.line(b)) return null;
+    const later = this.volumeOf(b, vol.kind, timing, DEFER_S, vol.target);
+    if (!later) return null;
+    for (const [id, o] of this.bodies) {
+      if (id === vol.droneId || o.gone || !o.fix || !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;
+      const rest = this.resting(o);
+      if (!rest.length) continue;
+      const d = capsulesDistance(later.all, rest);
+      if (d >= SWARM_MIN_SEPARATION_M) continue;
+      const before = capsulesDistance(vol.all, rest);
+      if (d < before - 0.5) return o.name;
+      const at = o.fix.p;
+      const near = (v: Volume) => Math.min(...v.ends.map((p) => p3Distance(p, at)));
+      if (before < SWARM_MIN_SEPARATION_M && near(later) < near(vol) - 0.5) return o.name;
+    }
+    return null;
+  }
+
+  /**
+   * Whether holding where it is (`hold`: its hold sent now) keeps the drone of `vol` – a user's
+   * command, see `SwarmService.askLater` – further from where `otherId` may be than the command takes
+   * it once it has stopped (`Volume.then`): that comes within `SWARM_MIN_SEPARATION_M` of it, and more
+   * than a metre nearer than holding does (the lines of where it is sent are a metre apart, half a
+   * metre to either side). Where the other may be: where it stops, told to
+   * (`stops`: it gives way – paused flying its mission, held otherwise), or all of its way (one that
+   * cannot be told: its data link lost or quiet, or it does not fly with the operation). Where the
+   * drone is and stops is the same either way: a command that takes it off away from another – or
+   * no nearer to it than it is – is not held back for it (holding on in its way is no safer).
+   */
+  holdingHelps(vol: Volume, hold: Volume, otherId: string, stops: boolean, timing: LinkTiming | null): boolean {
+    const o = this.bodies.get(otherId);
+    if (!o?.fix || o.gone) return false;
+    const told = stops && o.fix.inAir && !o.lost && !o.quiet;
+    const kind: Maneuver = o.fix.mode === 'MISSION' && this.routeAhead(o, false) ? 'pause' : 'hold';
+    const where = (told ? this.volumeOf(o, kind, timing, 0)?.all : null) ?? this.way(o);
+    // The closest each comes (measured whole: one cut short below a bound is no closest to compare).
+    const d = capsulesDistance(vol.then.length ? vol.then : vol.all, where);
+    return d < SWARM_MIN_SEPARATION_M && capsulesDistance(hold.all, where, d + 1) > d + 1;
+  }
+
+  /**
+   * The drones, of those `among` takes in, whose way comes within `SWARM_MIN_SEPARATION_M` of the
+   * drone's (where it holds) – none on the ground with nothing sent to it, none left out. Of one
+   * flying on along its way, what is left of it: not what it has surely flown by now (see `surelyOn`
+   * – also one not heard from for a while flies on with its mission).
+   */

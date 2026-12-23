@@ -1,0 +1,86 @@
+   * just set going by it that still says it holds: see `goingAt`), are still to be set going by it,
+   * are owed their way home by it, or fly home (or land) as it sent them: their holds are released,
+   * they are set going, and their way home is sent, only where that keeps them clear of where the
+   * others may go (see `releaseHold`), and they keep clear of those not flying with them (see
+   * `protectReleased`). One a member flies since (any mode but MISSION – a pilot's, its own
+   * failsafe's) is on its own.
+   */
+  sameOperation(a: string, b: string): boolean {
+    const x = this.flownWith(a);
+    return !!x && x === this.flownWith(b);
+  }
+
+  /**
+   * The operation a drone flies as one of now – the same for every drone of it (see
+   * `sameOperation`) – or null. The UTM monitor keeps it with each position it checks.
+   */
+  operationFlown(droneId: string): object | null {
+    return this.flownWith(droneId);
+  }
+
+  /** The ways of the operation a drone flies as one of (see `sameOperation`), or null. */
+  private flownWith(droneId: string): SwarmWays | null {
+    const op = this.opOf(droneId);
+    const m = op?.members.find((x) => x.droneId === droneId);
+    if (op && m && !MEMBER_FINAL.has(m.state)) return op.ways;
+    const rel = this.released.get(droneId);
+    if (!rel) return null;
+    const mode = this.deps.hub.droneState(droneId)?.telemetry?.mode;
+    // Set going by it (on with its mission, or home), still holding by what it says (from before it took that – see `goingAt`).
+    const going = rel.goingAt !== null && (mode === 'HOLD' || mode === 'GUIDED') && Date.now() - rel.goingAt < MODE_GRACE_MS;
+    // Sent home by it: on its way home, or landing.
+    const home = !!rel.home && (mode === 'RTL' || mode === 'LAND');
+    return rel.owed || rel.resume || going || home || mode === 'MISSION' ? rel.ways : null;
+  }
+
+  /** The running operation a drone belongs to (its mission is the operation's). */
+  operationOf(droneId: string): { id: string; name: string } | null {
+    const op = this.opOf(droneId);
+    return op ? { id: op.id, name: op.name } : null;
+  }
+
+  private opOf(droneId: string): SwarmRt | null {
+    const id = this.byDrone.get(droneId);
+    return id ? (this.ops.get(id) ?? null) : null;
+  }
+
+  /**
+   * A member's data link is lost: it stays in its operation. Flying its mission it holds by itself
+   * at its next sync point (an unlimited loiter), where the others wait for it (see `evaluate`); on
+   * its way home the others wait for it at their next step (see `homewardNext`). It is sent nothing
+   * until it is back (see `relinked`) – its own failsafe may still take it out (it leaves the
+   * operation then). Said once; the operator decides if it does not come back. Heard from again by
+   * the time its link counts as lost (`back`, see `command`), it is not said to be lost.
+   */
+  private onLinkLost(droneId: string, silent = false, back = false): void {
+    const op = this.opOf(droneId);
+    const m = op?.members.find((x) => x.droneId === droneId);
+    if (!op || !m || MEMBER_FINAL.has(m.state) || FINAL.has(op.state) || op.state === 'uploading' || op.state === 'ready') return;
+    // Lost already (it went silent and its connection has closed since, or it is back and not
+    // judged yet): said once – not said yet if it was heard from again by then (see
+    // `MemberRt.heardAgain`): lost again now, it is said to be.
+    const again = m.linkLost && !m.heardAgain;
+    m.linkLost = true;
+    m.linkBack = false;
+    m.silent = silent;
+    if (again) {
+      this.changed(op);
+      return;
+    }
+    m.heardAgain = back;
+    // Heard from again already: what it said since then came through (see `onTelemetry`).
+    m.lostAt = back ? m.quietEnded : Date.now();
+    m.message = this.lostMessage(op, m);
+    // The others keep clear of where it may fly now – held, its own failsafe may fly it home.
+    this.protect(op);
+    if (back) {
+      this.changed(op);
+      return;
+    }
+    const what = this.whileLost(op, m);
+    this.deps.notifications.create(op.orgId, {
+      level: 'warning',
+      category: 'swarm',
+      code: 'swarm_member_link_lost',
+      droneId: m.droneId,
+      title: 'Swarm drone lost its data link',

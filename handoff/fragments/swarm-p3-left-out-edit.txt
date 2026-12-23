@@ -1,0 +1,115 @@
+# Prepare the left-out message edit script in scratchpad
+S=/tmp/claude-0/-home-user/9620f73c-5c25-51c4-b0b8-38df490dd86d/scratchpad && mkdir -p $S/r62/p3 && cat > $S/r62/p3/edits.py <<'EOF'
+import sys
+def rep(p, old, new, count=1):
+    s=open(p,encoding='utf-8').read(); n=s.count(old)
+    if n!=count: sys.exit(f'{p}: {n} for {old[:80]}')
+    open(p,'w',encoding='utf-8').write(s.replace(old,new))
+W='apps/server/src/realtime/swarm.ts'
+# 1. helper next to leftOutSaid
+rep(W, """function leftOutSaid(message: string | null, by: string): string {
+  return `${(message ?? 'Left the operation').replace(/ – left out by .*$/, '')} – left out by ${by}: the others no longer keep clear of where it may fly`;
+}
+""", """function leftOutSaid(message: string | null, by: string): string {
+  return `${(message ?? 'Left the operation').replace(/ – left out by .*$/, '')} – left out by ${by}: the others no longer keep clear of where it may fly`;
+}
+/**
+ * What a drone the operator left out says once it is heard from again (see `leaveOut`): its link is
+ * back, and the others keep clear of where it may fly again – `detached`: it left the operation as
+ * it was left out (the others no longer wait for it).
+ */
+function leftOutBack(message: string, by: string, detached: boolean): string {
+  if (detached) return `Left out by ${by} while it had no data link – heard from again since: on its own, the others no longer wait for it but keep clear of where it may fly again`;
+  const base = message.replace(/ – left out by .*$/, '');
+  return `${base.startsWith(LINK_LOST) ? 'Its data link was lost' : base} – left out by ${by}, heard from again since: the others keep clear of where it may fly again`;
+}
+""")
+# 2. the map
+rep(W, """  private lastPublishedState = new Map<string, SwarmState>();
+""", """  private lastPublishedState = new Map<string, SwarmState>();
+
+  /**
+   * The rows of drones the operator left out (see `leaveOut`) that say so – said otherwise once the
+   * drone is heard from again (see `leftOutBack`), while the operation's rows are live.
+   */
+  private readonly leftOutRows = new Map<string, { op: SwarmRt; m: MemberRt; by: string; said: string; detached: boolean }[]>();
+
+  /** Member `m`'s row says it was left out by `by` (see `leftOutRows`). */
+  private noteLeftOut(op: SwarmRt, m: MemberRt, by: string, detached: boolean): void {
+    if (m.message === null) return;
+    const rows = (this.leftOutRows.get(m.droneId) ?? []).filter((r) => r.op !== op);
+    rows.push({ op, m, by, said: m.message, detached });
+    this.leftOutRows.set(m.droneId, rows);
+  }
+
+  /** A drone left out by the operator is heard from again: its rows say so (see `leftOutRows`). */
+  private leftOutHeard(droneId: string): void {
+    const rows = this.leftOutRows.get(droneId);
+    if (!rows) return;
+    this.leftOutRows.delete(droneId);
+    for (const r of rows) {
+      // Said otherwise since (a released drone's row: see `releasedRow`), or no longer live.
+      if (r.m.message !== r.said || (this.ops.get(r.op.id) !== r.op && this.ended.get(r.op.id) !== r.op)) continue;
+      r.m.message = leftOutBack(r.said, r.by, r.detached);
+      this.changed(r.op);
+    }
+  }
+""")
+# 3. leaveOut: running op
+rep(W, """      if (!MEMBER_FINAL.has(m.state)) this.detach(op, m, `Left out by ${actor.name}: no data link – the others no longer wait for it, nor keep clear of where it may fly`, true);
+      else {
+        m.message = leftOutSaid(m.message, actor.name);
+        this.protect(op);
+        this.changed(op);
+      }
+      return this.dto(op);""", """      const detached = !MEMBER_FINAL.has(m.state);
+      if (detached) this.detach(op, m, `Left out by ${actor.name}: no data link – the others no longer wait for it, nor keep clear of where it may fly`, true);
+      else {
+        m.message = leftOutSaid(m.message, actor.name);
+        this.protect(op);
+        this.changed(op);
+      }
+      this.noteLeftOut(op, m, actor.name, detached);
+      return this.dto(op);""")
+# 4. leaveOut: ended op live
+rep(W, """      if (x) {
+        x.message = leftOutSaid(x.message, actor.name);
+        // The others no longer wait for it.
+        for (const y of live.members) if (y !== x && y.message) y.message = notWaitingFor(y.message, x.name);
+      }""", """      if (x) {
+        x.message = leftOutSaid(x.message, actor.name);
+        this.noteLeftOut(live, x, actor.name, false);
+        // The others no longer wait for it.
+        for (const y of live.members) if (y !== x && y.message) y.message = notWaitingFor(y.message, x.name);
+      }""")
+# 5. onTelemetry hook after the released block
+rep(W, """      this.releaseHold(droneId, rel, t);
+      if (this.released.get(droneId) === rel) this.releasedRow(droneId, rel);
+    }
+""", """      this.releaseHold(droneId, rel, t);
+      if (this.released.get(droneId) === rel) this.releasedRow(droneId, rel);
+    }
+    // Left out by the operator: heard from again.
+    if (this.leftOutRows.size) this.leftOutHeard(droneId);
+""")
+# 6. prune rows of operations no longer live
+rep(W, """    for (const id of [...this.ended.keys()]) {
+      if ([...this.released.values()].some((r) => r.swarmId === id)) continue;
+      this.ended.delete(id);
+      this.lastPublishedState.delete(id);
+    }
+  }""", """    for (const id of [...this.ended.keys()]) {
+      if ([...this.released.values()].some((r) => r.swarmId === id)) continue;
+      this.ended.delete(id);
+      this.lastPublishedState.delete(id);
+    }
+    // Rows no longer live are not said otherwise (see `leftOutHeard`).
+    for (const [id, rows] of this.leftOutRows) {
+      const live = rows.filter((r) => this.ops.get(r.op.id) === r.op || this.ended.get(r.op.id) === r.op);
+      if (!live.length) this.leftOutRows.delete(id);
+      else if (live.length < rows.length) this.leftOutRows.set(id, live);
+    }
+  }""")
+print('ok')
+EOF
+echo prepared

@@ -1,0 +1,61 @@
+  private releaseHold(droneId: string, rel: Released, t: Telemetry): void {
+    // Landed, or flying in an operation again (as an active member – a detached one is on its own).
+    const op = this.opOf(droneId);
+    const member = op?.members.find((x) => x.droneId === droneId);
+    const landed = !t.inAir && !t.armed;
+    if (landed || (member && !MEMBER_FINAL.has(member.state))) {
+      if (landed) this.releasedRow(droneId, rel, true);
+      this.released.delete(droneId);
+      this.prune();
+      return;
+    }
+    // Set going: it says so now (see `goingAt`).
+    if (rel.goingAt !== null && t.mode !== 'HOLD' && t.mode !== 'GUIDED') rel.goingAt = null;
+    // Sent home (or to land): nothing more to send – the others keep clear of it (see `protectReleased`).
+    if (rel.home) return;
+    // Ended on its way home, or owed the landing: told so once it can be (its data new) and that is
+    // clear of where the other drones of its operation may go – tried again a second later. A
+    // member's command since takes it over (see `onCommanded`).
+    if (rel.owed) {
+      if (rel.pending || Date.now() - rel.triedAt < 1000 || this.deps.hub.dataLate(droneId)) return;
+      rel.triedAt = Date.now();
+      const what = rel.owed;
+      const vol = rel.ways.volume(droneId, what, this.deps.hub.linkTiming(droneId));
+      const by = vol ? rel.ways.blockerOf(vol) : null;
+      rel.waitsFor = by;
+      if (!vol || by) return;
+      rel.pending = true;
+      const token = rel.ways.sent(droneId, what, vol.all);
+      void this.deps.hub.sendCommand(rel.orgId, droneId, rel.actor, what, {}, null, { audit: false, swarm: true }).then((r) => {
+        rel.pending = false;
+        rel.triedAt = Date.now();
+        const ok = r.result === 'accepted' || r.result === 'completed' || r.result === 'in_progress';
+        rel.ways.answered(droneId, token, ok ? true : !r.delivered || (this.deps.hub.isOnline(droneId) && r.result !== 'timeout') ? false : null);
+        // Taken: it goes home (or lands) – its holds are behind it; it flies with the operation until it has landed.
+        if (ok && rel.owed === what && this.released.get(droneId) === rel) {
+          rel.owed = null;
+          rel.home = what;
+          rel.goingAt = Date.now();
+          rel.aside = null;
+          rel.yielding = null;
+          rel.waitsFor = null;
+          this.releasedRow(droneId, rel);
+        }
+      });
+      return;
+    }
+    // Paused as the operation ended (or since, to give way; moved out of another's way): set going
+    // once its way on is clear of where the other drones of its operation may go – tried again a
+    // little later – unless told to stop since (by a member: it stays where it is). Refused, it
+    // stays where it is as well.
+    if (rel.resume) {
+      if (this.deps.hub.stopsSentTo(droneId) !== rel.stops) {
+        rel.resume = false;
+        return;
+      }
+      // Its pause never taken (sent as its link was lost, it flew on with its mission – to its next
+      // hold): there is nothing to set going – its holds are released as the others' are (below).
+      // What it says just after it was stopped (or moved) is from before.
+      if (!rel.pending && t.mode === 'MISSION' && Date.now() - rel.heldAt >= MODE_GRACE_MS && !this.deps.hub.dataLate(droneId) && !this.deps.hub.stopUnanswered(droneId)) rel.resume = false;
+    }
+    if (rel.resume) {

@@ -1,0 +1,26 @@
+165:**m2. The fleet separation monitor stamps positions with their arrival time.**
+177:- FEATURES.md:101: disproved by m2.
+# Round 62 plan (review of d200358: FAIL, 3 Major, 3 Minor, 4 Polish)
+
+Harness copy: $S/r62/h (reviewer's run.ts/harness.ts, cfg/*.json; logs in $S/r62/h/logs). Run: cd $S/r62/h && npx tsx run.ts cfg/B2.json
+Repro B2 (before fix): D1/D2 0.05 m, D1/D3 0.05 m, D1/D4 0.06 m.
+
+## Fixes
+1. M1a giveWay/holdHomeward: when stopping now is within 10 m of where `by` (the drone it gives way to) may go and
+   flying on (DEFER_S) gets it no further from by's way → stop now (don't fly on into it). Hovering inside by's way → protect moves it aside.
+2. M1b pilot rtl/goto (and set_mode RTL) to a drone in an operation's ways (member, detached, released) whose way would come within
+   10 m of where another drone of the operation can stop (cannot keep clear by stopping) → drone HOLDs now (hub sends hold instead),
+   maneuver kept as "asked" (counts in its way: others give way / move aside), sent once nothing in its way; dropped on any other
+   command / control change / link loss. Ack message tells the pilot. Console warning text updated.
+3. M2 released drones (after End, or detached and flying the mission): protection like members – hovering in a lost/quiet/taken-over
+   drone's way → moved aside (freeAltitude) and back; flying into it → paused + resumed once clear. Link loss after End notified.
+   Ended-op row kept live while drones are released (states/messages: lost, moved, waits for X, done when landed).
+4. M3 AMSL: ways use height above sea level (home elevation = t.alt - t.altRel); planner preview uses members' home elevations.
+5. m1 Return all deadlock 2x2 grid 11 m: blocking() checks owed climb before besideHeld exemption (swarm-ways.ts:851-859).
+6. m2 UTM monitor: store sample time on the cloud clock (hub cloud time, hub.ts:734) not Date.now() (utm-monitor.ts:390).
+7. p1 >8 drones grid: slot assignment without crossing joins (or advice that helps); p2 partial demo from releases < 2d2418e;
+   p3 left-out message after link back; p4 ARCHITECTURE timing figures (bench 12 drones x 1000 wps, medians/p90/max).
+8. m3 docs: README:23, FEATURES:115/101, PARITY:122 (1)(3), swarm-member.ts:15-17, swarm.ts:1970 notification, SwarmPanel.tsx:219, swarm-ways.ts:50-53.
+
+## Verify
+typecheck, build, vitest x3 (repo root), e2e full, harness B2/M5/C7/E6/E7/E8/G2/M10/M13/M17/M20-22 + earlier OK ones, los3, mutations, docs counts, PARITY round-61 line.

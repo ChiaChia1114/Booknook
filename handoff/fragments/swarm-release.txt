@@ -1,0 +1,75 @@
+  private release(op: SwarmRt, m: MemberRt, opts: ReleaseOpts = {}, ended = false): void {
+    // Entries of drones never heard of again do not pile up.
+    let expired = false;
+    for (const [id, r] of this.released) {
+      if (Date.now() - r.at <= 12 * 3_600_000) continue;
+      this.released.delete(id);
+      expired = true;
+    }
+    if (expired) this.prune();
+    // In the air: by its telemetry, or – its link just lost, the connection gone – by the last of it.
+    const inAir = this.deps.hub.droneState(m.droneId)?.telemetry?.inAir ?? m.inAir;
+    if (!inAir || (!ended && !opts.owed && !opts.resume && !opts.going && !opts.home && !m.holds.some((h) => h.index >= m.seq))) return;
+    // A stop sent by a member since the operation's own last stop of it is not forgotten (`MemberRt.stops`).
+    const stops = m.stops ?? this.deps.hub.stopsSentTo(m.droneId);
+    const released = opts.releasedAt ?? null;
+    this.released.set(m.droneId, {
+      orgId: op.orgId,
+      swarmId: op.id,
+      opName: op.name,
+      name: m.name,
+      actor: op.actor,
+      holds: m.holds,
+      seq: m.seq,
+      total: m.total,
+      pending: false,
+      releasedAt: released,
+      answeredAt: released === null ? 0 : Date.now(),
+      at: Date.now(),
+      stops,
+      ways: op.ways,
+      owed: opts.owed ?? null,
+      home: opts.home ?? null,
+      resume: opts.resume ?? false,
+      goingAt: opts.going || opts.home ? Date.now() : null,
+      triedAt: 0,
+      row: ended,
+      aside: null,
+      yielding: null,
+      heldAt: 0,
+      stuck: null,
+      waitsFor: null,
+      holdingBack: null,
+      refusedAt: 0,
+      // Its data link lost as a member: said then (see `onLinkLost`).
+      lostSaid: this.linkDown(m) && !m.heardAgain,
+      ceilingM: m.ceilingM ?? 115,
+    });
+  }
+
+  /** A released drone as notifications name it: "D2 (released as "Op" ended)", or "D2, which left "Op"," while the operation runs. */
+  private releasedOf(rel: Released): string {
+    return this.ops.has(rel.swarmId) ? `${rel.name}, which left "${rel.opName}",` : `${rel.name} (released as "${rel.opName}" ended)`;
+  }
+
+  /**
+   * Why a released drone waiting for `by` may wait for good (see `why`): `by` has no data link – until
+   * it is back, or left out – or does not fly with the operation (a member flies it, or it flies on
+   * its own): until it is out of the way. Empty for one flying with the operation (it goes on by itself).
+   */
+  private releasedWhy(g: SwarmWays, by: { id: string; name: string }): string {
+    if (g.unheard(by.id) || !this.deps.hub.isOnline(by.id)) return ` – ${by.name} has no data link: this waits until it is back or out of the way, or until you leave it out`;
+    if (this.flownWith(by.id) === g) return '';
+    const a = this.asked.get(by.id);
+    return a
+      ? ` – ${by.name} holds until "${a.command.replace(/_/g, ' ')}" sent to it keeps it clear of the others: this waits until it is out of the way`
+      : ` – ${by.name} no longer flies with the operation: this waits until it is out of the way`;
+  }
+
+  /** What a released drone whose data link is lost does by itself, by what it said last (see `releasedLost`). */
+  private releasedLostWhat(droneId: string, rel: Released): string {
+    const said = rel.ways.said(droneId);
+    switch (said?.mode) {
+      case 'MISSION': {
+        if (rel.ways.holding(droneId)) return 'it holds by itself at its sync point (an unlimited loiter)';
+        const live = this.deps.hub.droneState(droneId)?.mission;

@@ -1,0 +1,152 @@
+      const paused = await action(op, 'pause');
+      expect(paused.statusCode, paused.body).toBe(200);
+      await waitFor(() => (used.every(still) ? true : null), 30_000);
+      const alt = (d: Drone) => d.sim.telemetry().altRel;
+      const pausedAt = new Map([middle, rear].map((d) => [d, alt(d)]));
+      // The leader's link goes silent – its connection stays open, nothing passes. In 10 s its own
+      // failsafe flies it home: straight back over the two behind it, at their altitude.
+      const silentAt = Date.now();
+      keep(stallDataLink(leader.client, { pongs: true }));
+      const movedText = new RegExp(`^Moved up to (\\d+) m, out of where ${leader.name} may go – ${leader.name} has no data link: this waits until it is back, or until you leave it out – it goes back once its place is clear$`);
+      const moved = await waitFor(() => swarmUpdates(op.id).find((u) => [middle, rear].every((d) => movedText.test(memberOf(u, d).message ?? ''))), 9_000);
+      // Seen within a few seconds – before its failsafe.
+      expect(Date.now() - silentAt).toBeLessThan(7_000);
+      expect(leader.sim.mode).toBe('HOLD');
+      // Up at least 10 m from its way home (30 m) and how far the way of one holding there may reach.
+      for (const d of [middle, rear]) expect(Number(movedText.exec(memberOf(moved, d).message!)![1])).toBeGreaterThanOrEqual(43);
+      // Nothing new from it for 10 s: its link counts as lost – said with what the others did.
+      const note = await viewer.wait(
+        (m) => m.type === 'notification' && m.notification.code === 'swarm_member_link_lost' && m.notification.data?.swarmId === op.id && m.notification.droneId === leader.id,
+        15_000,
+      );
+      const others = moved.members.filter((m) => m.droneId !== leader.id);
+      expect(note.notification.message).toBe(
+        `${leader.name} in "${op.name}": data link lost – the others wait for it. Holding, its own failsafe may fly it home (a PX4 drone does after 10 s without its data link): ${listed(others)} were moved out of its way home. If it does not come back, the others go on waiting for it – after Return all at their next step home, after Land all or End wherever their way would come within 10 m of where it may go: once you know where it is (landed, or out of their way), leave it out and they no longer wait for it.`,
+      );
+      const movedNotes = viewer.messages.filter((m) => m.type === 'notification' && m.notification.code === 'swarm_member_moved' && m.notification.data?.swarmId === op.id);
+      expect(movedNotes.map((m) => m.notification.droneId).sort()).toEqual([middle.id, rear.id].sort());
+      // Its failsafe flies it home – under the two moved up – and lands it.
+      await waitFor(() => (leader.sim.mode === 'RTL' ? true : null), 15_000);
+      await waitFor(() => (!leader.sim.armed ? true : null), 120_000);
+      expect(haversineDistance(leader.sim.telemetry(), LINE_HOMES[used.indexOf(leader)]!)).toBeLessThan(3);
+      // Meanwhile resuming waits for it.
+      const refused = await action(op, 'resume');
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().message).toBe(
+        `${leader.name} has no data link – resuming waits for it; once you know where it is, leave it out (or return all home, land all, end the operation)`,
+      );
+      // Seen down, the operator leaves it out: the two go back to where they were paused.
+      const left = await call('POST', `${org}/swarms/${op.id}/members/${leader.id}/leave`);
+      expect(left.statusCode, left.body).toBe(200);
+      expect(memberOf(left.json(), leader)).toMatchObject({
+        state: 'detached',
+        message: 'Left out by Failsafe Owner: no data link – the others no longer wait for it, nor keep clear of where it may fly',
+      });
+      // Said as such – the others keep clear of it no longer.
+      const leftNote = await viewer.wait(
+        (m) => m.type === 'notification' && m.notification.code === 'swarm_member_detached' && m.notification.data?.swarmId === op.id && m.notification.droneId === leader.id,
+        5_000,
+      );
+      expect(leftNote.notification.message).toBe(`${leader.name} left "${op.name}": Left out by Failsafe Owner: no data link – the others no longer wait for it, nor keep clear of where it may fly.`);
+      // Once more is refused: it is left out already.
+      const again = await call('POST', `${org}/swarms/${op.id}/members/${leader.id}/leave`);
+      expect(again.statusCode).toBe(409);
+      expect(again.json().message).toBe(`${leader.name} is left out already – the others no longer wait for it, nor keep clear of where it may fly`);
+      for (const d of [middle, rear]) {
+        const back = `Moved back: to ${Math.round(pausedAt.get(d)!)} m, where it was paused – its place is clear again`;
+        await waitFor(() => swarmUpdates(op.id).find((u) => memberOf(u, d).message === back), 10_000);
+      }
+      await waitFor(() => ([middle, rear].every((d) => Math.abs(alt(d) - pausedAt.get(d)!) < 1.5 && memberOf(latest(op.id), d).message === null) ? true : null), 30_000);
+      // Down, out of the way: the operation lands the other two where they are and finishes.
+      const land = await action(op, 'land');
+      expect(memberOf(latest(op.id), rear).message ?? '').not.toMatch(/data link/i);
+      expect(memberOf(latest(op.id), leader).state).toBe('paused');
+      expect(leader.sim.mode).toBe('HOLD');
+      const notes = notesOf(op);
+      expect(notes).not.toContain('swarm_member_link_lost');
+      expect(notes).not.toContain('swarm_member_detached');
+      const land = await action(op, 'land');
+      expect(land.statusCode, land.body).toBe(200);
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(done.members.map((m) => m.state)).toEqual(['done', 'done']);
+      await landed(used);
+    } finally {
+      tracks.stop();
+    }
+    const closest = tracks.closest(from);
+    expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(MIN_M);
+  }, 300_000);
+
+  it('"Pause all" as the rear of a column goes quiet for 6 s, heard again before its pause times out – but silent again before it has told where it is in its mission: its link is lost then, and said to be (once); back, it is judged by what it says (paused – or waiting at the sync point it flew on to meanwhile) – the leader keeps clear of it', async () => {
+    const { op, used, bySlot } = await launch('Silent again', COLUMN, 2);
+    const [leader, rear] = bySlot as [Drone, Drone];
+    const tracks = trueTracks(used);
+    const from = Date.now();
+    const lost = () => notesOf(op).filter((c) => c === 'swarm_member_link_lost');
+    try {
+      const stallAt = Date.now();
+      const link = keep(stallDataLink(rear.client, { pongs: true }));
+      await sleep(1500);
+      const pausing = action(op, 'pause');
+      await sleep(Math.max(0, stallAt + 6000 - Date.now()));
+      link.back();
+      // Heard again – but where it is in its mission (told every second) goes nowhere for now.
+      const progress = keep(dropProgress(rear.client));
+      const paused = await pausing;
+      expect(paused.statusCode, paused.body).toBe(200);
+      // Its pause timed out, heard from again by then: its link counted as lost meanwhile – not said
+      // to be (it is back) – and it is not judged yet.
+      await waitFor(() => (memberOf(latest(op.id), rear).message === HEARD_AGAIN ? true : null), 5_000);
+      expect(lost()).toHaveLength(0);
+      // Meanwhile it has its data link – for the leader, still waiting to pause clear of it, and for
+      // the operator, who cannot leave it out.
+      const seen = swarmUpdates(op.id).length;
+      const out = await call('POST', `${org}/swarms/${op.id}/members/${rear.id}/leave`);
+      expect(out.statusCode, out.body).toBe(409);
+      // Nor is the operation resumed before it is judged – not for want of a data link.
+      const resumed = await action(op, 'resume');
+      expect(resumed.statusCode, resumed.body).toBe(409);
+      expect(resumed.json().message).toBe(`${rear.name} was heard again after its data link was lost – resuming waits until it has told where it is in its mission: try again in a moment`);
+      await sleep(2000);
+      expect(memberOf(latest(op.id), rear).message).toBe(HEARD_AGAIN);
+      expect(swarmUpdates(op.id).slice(seen).filter((u) => (memberOf(u, leader).message ?? '').includes('no data link'))).toEqual([]);
+      // Silent again before it was judged: 10 s on, its link is lost – said now.
+      const again = keep(stallDataLink(rear.client, { pongs: true }));
+      await waitFor(() => (lost().length ? true : null), 20_000);
+      expect(memberOf(latest(op.id), rear).message).toBe(LOST_PAUSE);
+      again.back();
+      progress.back();
+      // Back: judged by what it says – flying on, it is paused now; at its sync point by then (it flew
+      // on to it meanwhile), it waits there, holding by itself as the operation is paused. The
+      // leader, kept clear of where it may go meanwhile, is paused once that keeps it clear – or holds
+      // at its sync point.
+      await waitFor(() => {
+        const r = memberOf(latest(op.id), rear);
+        if (r.state === 'detached') return true;
+        const l = memberOf(latest(op.id), leader);
+        const judged = (r.state === 'paused' && rear.sim.mode === 'HOLD') || (r.state === 'waiting' && rear.sim.mode === 'MISSION');
+        return judged && still(rear) && ['paused', 'waiting'].includes(l.state) && still(leader) ? true : null;
+      }, 60_000);
+      expect(swarmUpdates(op.id).map((u) => memberOf(u, rear).state)).not.toContain('detached');
+      expect(memberOf(latest(op.id), rear).message ?? '').not.toMatch(/data link/i);
+      expect(lost()).toHaveLength(1);
+      expect(notesOf(op)).not.toContain('swarm_member_detached');
+      const land = await action(op, 'land');
+      expect(land.statusCode, land.body).toBe(200);
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(done.members.map((m) => m.state)).toEqual(['done', 'done']);
+      await landed(used);
+    } finally {
+      tracks.stop();
+    }
+    const closest = tracks.closest(from);
+    expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(MIN_M);
+  }, 300_000);
+  it('a member giving way whose answer to its pause is lost (taken; its link counted as lost): back, it is judged by its mode – paused, it still gives way, and goes on once its way is clear', async () => {
+    const { op, used, bySlot } = await launch('Yield in doubt', COLUMN, 2);
+    const [leader, rear] = bySlot as [Drone, Drone];
+    const tracks = trueTracks(used);
+    const from = Date.now();
+    const lost = () => notesOf(op).filter((c) => c === 'swarm_member_link_lost');

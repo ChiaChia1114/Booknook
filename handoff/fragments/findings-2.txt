@@ -1,0 +1,21 @@
+  - All 4 hover at 30 m, 400 m from home, for more than 300 s. Same with a column at 12 m plus a 5 m step (M13, warned).
+  - Remedies that work: taking over one drone of each pair (M20) lets the other two return; Land all (M21) lands them in place; End (M22) brings all four home at 10.99 m or more. The operation never suggests End.
+- **Expected:** it finishes on its own, as PARITY.md:122 (3) "作業一定能結束" and swarm-ways.ts:50-53 (two hovering 10–15 m apart no longer wait for ever) claim.
+- **Cause:** `blocking` checks the other drone's owed climb (swarm-ways.ts:851-855) before the `besideHeld` exemption (859).
+
+**m2. The fleet separation monitor stamps positions with their arrival time.**
+- **Repro:** /tmp/review61-harness/los3.ts — two drones crossing with a miss distance of about 8.5 m.
+- **Actual:**
+  - With a constant 3 s uplink delay on one drone: true closest 8.48 m and **no alert**. Without delay: alerts at 20/11/8 m.
+  - With a 2.5 s delay on one member (S2): the monitor says "came 0 m apart" while the true closest was 14.97 m. With 0–2 s jitter (S3): it says 4 m, true 19.34 m.
+- **Expected:** what FEATURES.md:101 (F8.8, interpolates between samples) and :109 (samples on the cloud clock) claim.
+- **Cause:** apps/server/src/airspace/utm-monitor.ts:390-393 stores `t: Date.now()`. The cloud time the hub computes (hub.ts:734) is never passed on.
+
+**m3. Overstated claims in docs and UI texts.**
+- README.md:23, FEATURES.md:115 and PARITY.md:122 (1): disproved by M1 and M2.
+- swarm-member.ts:15-17, the notification text at swarm.ts:1970 and SwarmPanel.tsx:219: disproved by M1 and M2.
+- PARITY.md:122 (3) and swarm-ways.ts:50-53: disproved by m1.
+- FEATURES.md:101: disproved by m2.
+
+### Polish
+- **p1. 9-drone grid planning advice doesn't help.** With more than 8 drones the greedy slot assignment (packages/shared/src/swarm.ts:223-264) produces crossing join paths. The preview says "…drops to 0.0 m … – increase the spacing or the altitude step." It is still 0.0 m at 25 m and at 40 m spacing; only a 5 m altitude step clears it. 8 drones at 15 m get no warning. (/tmp/review61-logs/previews.out)
