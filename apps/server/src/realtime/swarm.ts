@@ -1225,7 +1225,8 @@ export class SwarmService {
    * keeps them at least `SWARM_MIN_SEPARATION_M` from where the others may still go (see
    * `SwarmWays`). Until then a member flies on with its mission (holding at its next hold) or holds
    * where it is – unless flying on would take it nearer to where another may have stopped than
-   * being told now does: it is told now then. Returns once the commands sent now are answered.
+   * being told now does: it is stopped now then, and what comes after its stop (its climb, its
+   * landing) waits until that is clear. Returns once the commands sent now are answered.
    */
   private async advance(op: SwarmRt): Promise<void> {
     if (FINAL.has(op.state) || op.state === 'uploading' || op.state === 'ready') return;
@@ -1272,9 +1273,15 @@ export class SwarmService {
       const planned = step === 'home' || (step === 'land' && op.homeward === 'land');
       const by = vol ? op.ways.blockerOf(vol, planned ? (id) => !going.has(id) : undefined) : null;
       if (by && vol) {
+        // Told to stop already (it does not say so yet): the rest waits until it has.
+        if (step !== 'pause' && op.ways.stopping(m.droneId)) continue;
         const nearer = op.ways.nearerOnward(vol, timing);
         if (!nearer) {
           changed = this.defer(op, m, step, by, t.mode) || changed;
+          continue;
+        }
+        if (step !== 'pause') {
+          changed = this.stopShort(op, m, step, by, nearer, t.mode, timing) || changed;
           continue;
         }
         m.deferred = null;
@@ -1290,6 +1297,27 @@ export class SwarmService {
     if (this.homewardWait(op)) changed = true;
     if (changed) this.changed(op);
     await Promise.all(sends);
+  }
+
+  /**
+   * A member held back from its climb or its landing that would fly on nearer to where `nearer` may have
+   * stopped is stopped where it is – once that is clear, or no worse than stopping later – and sent its
+   * step from there once that is clear (see `advance`). Returns whether that changed anything.
+   */
+  private stopShort(op: SwarmRt, m: MemberRt, step: Owed, by: { id: string; name: string }, nearer: string, mode: string, timing: LinkTiming | null): boolean {
+    const kind = mode === 'MISSION' ? 'pause' : 'hold';
+    const vol = op.ways.volume(m.droneId, kind, timing);
+    if (!vol || (op.ways.blockerOf(vol) && !op.ways.nearerOnward(vol, timing))) return this.defer(op, m, step, by, mode);
+    m.heldBy = by.id;
+    this.holdBack(
+      m,
+      `${DEFERRED[step]} once that keeps it at least ${SWARM_MIN_SEPARATION_M} m from where ${by.name} may still go${this.why(op, by)} – stopped where it is until then: flying on would take it nearer to where ${nearer} may have stopped`,
+    );
+    void this.command(op, m, kind === 'pause' ? 'mission_pause' : 'hold', 'returning', {}, kind, vol).then((ok) => {
+      if (!ok) this.notTaken(op, m, kind === 'pause' ? 'Pause refused' : 'Hold refused', step);
+      this.changed(op);
+    });
+    return true;
   }
 
   /** Sends a member what it was owed (see `advance`). */

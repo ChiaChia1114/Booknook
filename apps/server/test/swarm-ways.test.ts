@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { SWARM_MIN_SEPARATION_M, destinationPoint, newItemId, type MissionPlan, type Telemetry } from '@athena-sky/shared';
-import { SwarmWays } from '../src/realtime/swarm-ways';
+import { SwarmWays, type Maneuver, type Target } from '../src/realtime/swarm-ways';
 
 const HOME = { lat: 47.3977, lon: 8.5456 };
 const at = (east: number, north: number) => destinationPoint(destinationPoint(HOME, 90, east), 0, north);
@@ -260,12 +260,12 @@ describe('swarm clearance (SwarmWays)', () => {
     // 14 m past where B holds next, A climbs clear of all of B's way …
     hear(394, 30, 'flying');
     expect(climbA()).toBeNull();
-    // … but there it would keep B, at its hold, from climbing through A's return altitude:
-    hear(394, 40, 'at its hold');
+    // … but nearer to it, it would keep B, at its hold, from climbing through A's return altitude:
+    hear(388, 40, 'at its hold');
     expect(climbB()).toBe('A');
-    // So while B is owed its climb, A climbs only where it then holds at least 10 m from where B
-    // climbs: B's column at its hold, 5 m round (B braking onto it, the drift of one stopping next
-    // to it). 14 or 15 m past B's hold, A would hold too near it …
+    // So while B, still flying on, is owed its climb, A climbs only where it then holds at least 10 m
+    // from where B climbs: B's column at its hold, 5 m round (B braking onto it, the drift of one
+    // stopping next to it). 14 or 15 m past B's hold, A would hold too near it …
     hear(394, 30, 'flying');
     ways.owes('B', true);
     expect(climbA()).toBe('B');
@@ -277,9 +277,11 @@ describe('swarm clearance (SwarmWays)', () => {
     expect(climbA()).toBeNull();
     hear(400, 30, 'flying');
     expect(climbA()).toBeNull();
-    // From there it keeps clear of B's climb at its hold.
-    hear(400, 40, 'at its hold');
-    expect(climbB()).toBeNull();
+    // From there it keeps clear of B's climb at its hold – as from 14 m past it, B holding there.
+    for (const north of [400, 394]) {
+      hear(north, 40, 'at its hold');
+      expect(climbB(), String(north)).toBeNull();
+    }
     // Owed nothing (it climbed, or left the operation): no more of it.
     hear(394, 30, 'flying');
     ways.owes('B', false);
@@ -519,8 +521,11 @@ describe('swarm clearance (SwarmWays)', () => {
     expect(holds('HOLD', 0, 100, { alt: 0, inAir: false })).toBe(false);
   });
 
-  /** Two drones stopped one behind the other (HOLD) after flying north at 8 m/s: A 200 m north, B `gap` m behind it at `altB` m. */
-  function hoveringPair(gap: number, altB = 30) {
+  /**
+   * Two drones stopped one behind the other (HOLD, for `forS` seconds) after flying north at 8 m/s: A
+   * 200 m north, B `gap` m behind it at `altB` m. The plan has them 20 m apart; return altitudes 40 and 50 m.
+   */
+  function hoveringPair(gap: number, altB = 30, forS = 4) {
     const ways = new SwarmWays(HOME);
     ways.add('A', 'A', plan(0, 0), [1, 2], 40);
     ways.add('B', 'B', plan(0, 20), [1, 2], 50);
@@ -530,15 +535,29 @@ describe('swarm clearance (SwarmWays)', () => {
       ways.heard('A', tel(now, 0, 192 + k * 0.8, 'MISSION'), now);
       ways.heard('B', tel(now, 0, 192 - gap + k * 0.8, 'MISSION', { alt: altB }), now);
     }
-    for (let k = 0; k < 20; k++, now += 200) {
+    for (let k = 0; k < forS * 5; k++, now += 200) {
       ways.heard('A', tel(now, 0, 200, 'HOLD', { gs: 0.1 }), now);
       ways.heard('B', tel(now, 0, 200 - gap, 'HOLD', { gs: 0.1, alt: altB }), now);
     }
     return { ways, now };
   }
 
-  it('two drones holding 10–15 m apart land, or climb, on the spot one at a time – neither waits for the other for ever', () => {
-    for (const gap of [10.5, 12, 14]) {
+  it('two drones holding 10 m apart or more land, or climb, on the spot at once: each in its own column of air', () => {
+    for (const gap of [10.1, 10.5, 12, 14]) {
+      for (const altB of [25, 30, 35]) {
+        for (const first of ['land', 'climb'] as const) {
+          const { ways, now } = hoveringPair(gap, altB);
+          const told = `${gap} m, B at ${altB} m, A told to ${first}`;
+          expect(ways.blocker(ways.volume('A', first, TIMING)!, undefined, now), told).toBeNull();
+          ways.sent('A', first, ways.volume('A', first, TIMING)!.all, { ...at(0, 200), alt: 40 }, now);
+          for (const kind of ['land', 'climb'] as const) expect(ways.blocker(ways.volume('B', kind, TIMING)!, undefined, now), `${told}, then B to ${kind}`).toBeNull();
+        }
+      }
+    }
+  });
+
+  it('nearer than 10 m they land, or climb, on the spot one at a time – neither waits for the other for ever', () => {
+    for (const gap of [6, 8, 8.9]) {
       const { ways, now } = hoveringPair(gap);
       for (const kind of ['land', 'climb', 'pause'] as const) {
         for (const [id, other] of [['A', 'B'], ['B', 'A']] as const) {
@@ -570,8 +589,8 @@ describe('swarm clearance (SwarmWays)', () => {
     expect(ways.blocker(ways.volume('A', 'goto', TIMING, 0, { to: { ...at(0, 198), alt: 30 } })!, undefined, now)).toBe('B');
     expect(ways.blocker(ways.volume('A', 'goto', TIMING, 0, { to: { ...at(10, 200), alt: 30 } })!, undefined, now)).toBeNull();
     expect(ways.blocker(ways.volume('A', 'goto', TIMING, 0, { to: { ...at(0, 210), alt: 30 } })!, undefined, now)).toBeNull();
-    // B 5 m below A: A's landing (B's climb) passes the other's height – nearer; B lands first, A climbs first.
-    const below = hoveringPair(11, 25);
+    // B 8 m from A and 5 m below it: A's landing (B's climb) passes the other's height – nearer; B lands first, A climbs first.
+    const below = hoveringPair(8, 25);
     const blockerOf = (id: string, kind: 'land' | 'climb') => below.ways.blocker(below.ways.volume(id, kind, TIMING)!, undefined, below.now);
     expect([blockerOf('A', 'land'), blockerOf('B', 'land'), blockerOf('A', 'climb'), blockerOf('B', 'climb')]).toEqual(['B', null, null, 'A']);
     // The other's data link lost or quiet (its failsafe may fly it home from there): held back by it as before.
@@ -585,9 +604,90 @@ describe('swarm clearance (SwarmWays)', () => {
     const flying = hoveringPair(30);
     for (let k = 1; k <= 5; k++) flying.ways.heard('B', tel(flying.now + k * 200, 0, 170 + k * 1.6, 'MISSION'), flying.now + k * 200);
     expect(flying.ways.blocker(flying.ways.volume('B', 'land', TIMING)!, undefined, flying.now + 1000)).toBe('A');
-    // Two metres apart – where it holds already within the other's margins: too near to tell, held back as before.
+    // Two metres apart: one lands – no nearer to the other than holding on –, the other waits until it is down.
     const near = hoveringPair(2);
-    expect(near.ways.blocker(near.ways.volume('A', 'land', TIMING)!, undefined, near.now)).toBe('B');
+    expect(near.ways.blocker(near.ways.volume('A', 'land', TIMING)!, undefined, near.now)).toBeNull();
+    near.ways.sent('A', 'land', near.ways.volume('A', 'land', TIMING)!.all, undefined, near.now);
+    expect(near.ways.blocker(near.ways.volume('B', 'land', TIMING)!, undefined, near.now)).toBe('A');
+    // Sent off sideways: away from the other it may go, past it not.
+    const sideways = hoveringPair(2);
+    const goTo = (north: number) => sideways.ways.blocker(sideways.ways.volume('A', 'goto', TIMING, 0, { to: { ...at(0, north), alt: 30 } })!, undefined, sideways.now);
+    expect(goTo(230)).toBeNull();
+    expect(goTo(170)).toBe('B');
+  });
+
+  it('owed their climbs 9–10 m apart, the one that goes highest goes first: the other does not stop where it would be in its way', () => {
+    const { ways, now } = hoveringPair(9.5);
+    for (const id of ['A', 'B']) ways.owes(id, true);
+    const climb = (id: string) => ways.blocker(ways.volume(id, 'climb', TIMING)!, undefined, now);
+    // A's return altitude (40 m) is on B's way up to its own (50 m); from there B is above A's.
+    expect(climb('A')).toBe('B');
+    expect(climb('B')).toBeNull();
+    // Eleven metres apart neither is in the other's way.
+    const apart = hoveringPair(11);
+    for (const id of ['A', 'B']) apart.ways.owes(id, true);
+    for (const id of ['A', 'B']) expect(apart.ways.blocker(apart.ways.volume(id, 'climb', TIMING)!, undefined, apart.now), id).toBeNull();
+  });
+
+  it('just stopped, a drone may still fly back to where it switched to HOLD: it is judged by its column once it has kept to one place for 3 s', () => {
+    const climbA = (forS: number) => {
+      const { ways, now } = hoveringPair(11, 30, forS);
+      for (const id of ['A', 'B']) ways.owes(id, true);
+      return ways.blocker(ways.volume('A', 'climb', TIMING)!, undefined, now);
+    };
+    // Where A stopped is not known to a metre or two yet: it may stop in B's way up …
+    expect(climbA(1)).toBe('B');
+    expect(climbA(2.8)).toBe('B');
+    // … 11 m from it it is not.
+    expect(climbA(3.4)).toBeNull();
+  });
+
+  it('a drone moved up out of another\'s way goes back down to its place next to a drone holding 10 m away – and is not kept from it by one that stops in between', () => {
+    for (const [gap, back] of [[8, 'B'], [10.6, null], [11.5, null]] as const) {
+      const { ways, now } = hoveringPair(gap);
+      // A holds 15 m above its place, kept clear for it.
+      let t = now;
+      ways.keepPlace('A', { from: 30, to: 45 });
+      for (let k = 0; k < 20; k++, t += 200) {
+        ways.heard('A', tel(t, 0, 200, 'HOLD', { gs: 0, alt: 45 }), t);
+        ways.heard('B', tel(t, 0, 200 - gap, 'HOLD', { gs: 0 }), t);
+      }
+      expect(ways.blocker(ways.volume('A', 'goto', TIMING, 0, { to: { ...at(0, 200), alt: 30 } })!, undefined, t), `${gap} m, back`).toBe(back);
+      // B told to climb to 38 m: there it would be in A's way back down when that near.
+      expect(ways.blocker(ways.volume('B', 'climb', TIMING, 0, { alt: 38 })!, undefined, t), `${gap} m, B up to 38 m`).toBe(gap < 10 ? 'A' : null);
+    }
+  });
+
+  it('arriving at the hold of its mission, a drone counts where it holds next to one told to land past its height', () => {
+    // B, 20 m below A, is 1.3 m short of its hold 80 m north, moving on to it slowly; A holds 10 m from where B is – 8.7 m from where it holds.
+    const landA = (aNorth: number) => {
+      const ways = new SwarmWays(HOME);
+      ways.add('A', 'A', plan(0, 0), [1, 2], 60);
+      ways.add('B', 'B', plan(0, 20), [1, 2], 70);
+      ways.progress('A', 2, 4);
+      ways.progress('B', 1, 4);
+      let now = 9_500_000;
+      for (let k = 0; k < 20; k++, now += 200) {
+        ways.heard('A', tel(now, 0, aNorth, 'HOLD', { gs: 0, alt: 50 }), now);
+        ways.heard('B', tel(now, 0, 78.7 - (19 - k) * 0.1, 'MISSION', { gs: 0.5 }), now);
+      }
+      return ways.blocker(ways.volume('A', 'land', TIMING)!, undefined, now);
+    };
+    expect(landA(88.7)).toBe('B');
+    expect(landA(90.2)).toBeNull();
+  });
+
+  it('says a stop is on its way to a drone until the drone says it has stopped', () => {
+    const { ways, ids, now, pos } = formation('column');
+    expect(ids.map((id) => ways.stopping(id))).toEqual([false, false, false]);
+    const token = ways.sent('C', 'pause', ways.volume('C', 'pause', TIMING)!.all, undefined, now);
+    ways.sent('B', 'land', ways.volume('B', 'land', TIMING)!.all, undefined, now);
+    expect(ids.map((id) => ways.stopping(id))).toEqual([false, false, true]);
+    ways.answered('C', token, true, now + 20);
+    expect(ways.stopping('C')).toBe(true);
+    ways.heard('C', tel(now + 200, 0, pos(2) + 1.6, 'HOLD', { gs: 5 }), now + 200);
+    expect(ways.stopping('C')).toBe(false);
+    expect(ways.stopping('no such drone')).toBe(false);
   });
 
   it('at a hold of its mission (or where it was sent) next to a holding drone, a drone holds on there – arriving, past it towards that drone, it is not stopped where it is', () => {
@@ -622,5 +722,189 @@ describe('swarm clearance (SwarmWays)', () => {
       }
       for (const kind of ['pause', 'land', 'climb'] as const) expect(blockerOf(kind), `${mode} ${kind}`).toBeNull();
     }
+  });
+});
+
+/** One drone of a scene: where it is `s` seconds from now (s <= 0), its slot ([east, back] of the first one's) and what it does. */
+interface Actor {
+  slot?: [number, number];
+  /** Its return altitude (40 m unless given) and the hold it is at or flies on to (1: 100 m north, 2: 400 m north, less its slot's `back`). */
+  top?: number;
+  seq?: number;
+  at: (s: number) => { north: number; east?: number; alt?: number; mode?: string; gs?: number };
+  /** How old the last it said is (ms). */
+  ageMs?: number;
+}
+
+/** Drones heard five times a second for `forS` seconds up to now (each up to `ageMs` ago). */
+function scene(actors: Record<string, Actor>, forS = 5) {
+  const now = 2_000_000;
+  const ways = new SwarmWays(HOME);
+  for (const [id, a] of Object.entries(actors)) {
+    const [east, back] = a.slot ?? [0, 0];
+    ways.add(id, id, plan(east, back), [1, 2], a.top ?? 40);
+    ways.progress(id, a.seq ?? 2, 4);
+    for (let k = forS * 5; k >= 0; k--) {
+      const t = now - k * 200 - (a.ageMs ?? 0);
+      const p = a.at((t - now) / 1000);
+      ways.heard(id, tel(t, p.east ?? east, p.north, p.mode ?? 'HOLD', { gs: p.gs ?? 0, alt: p.alt }), t);
+    }
+  }
+  const timing = (id: string) => ({ ageMs: actors[id]!.ageMs ?? 0, rttMs: 10 });
+  const vol = (id: string, kind: Maneuver, target?: Target) => ways.volume(id, kind, timing(id), 0, target)!;
+  return {
+    ways,
+    now,
+    timing,
+    vol,
+    /** Which drone keeps a command to `id` waiting. */
+    waits: (id: string, kind: Maneuver, target?: Target) => ways.blocker(vol(id, kind, target), undefined, now),
+    /** The command is sent (and answered: taken). */
+    send: (id: string, kind: Maneuver, goto?: Parameters<SwarmWays['sent']>[3], target?: Target) => ways.answered(id, ways.sent(id, kind, vol(id, kind, target).all, goto, now), true, now),
+  };
+}
+const still = (north: number, alt = 30, mode = 'HOLD') => () => ({ north, alt, mode });
+
+describe('two drones on the spot (SwarmWays)', () => {
+  it('one goes up or down beside another by the heights that one is at, or is on its way to – not when that one is on its way elsewhere', () => {
+    // Eight metres apart (20 as planned), B 20 m higher: A climbs home (to 40 m) under it.
+    const pair = (gap = 8, b: Partial<Actor> = {}) => scene({ A: { at: still(200) }, B: { slot: [0, 20], top: 60, at: still(200 - gap, 50), ...b } });
+    expect(pair().waits('A', 'climb')).toBeNull();
+    // Told to land, landing, or sent down (up) past A's height …
+    const told = pair();
+    told.send('B', 'land');
+    expect(told.waits('A', 'climb')).toBe('B');
+    expect(pair(8, { at: still(192, 50, 'LAND') }).waits('A', 'climb')).toBe('B');
+    for (const [alt, waits] of [[48, null], [25, 'B']] as const) {
+      const sent = pair();
+      const down = { ...at(0, 192), alt };
+      sent.send('B', 'goto', down, { to: down });
+      expect(sent.waits('A', 'climb'), `B sent to ${alt} m`).toBe(waits);
+      // It says that it is on its way there.
+      sent.ways.heard('B', tel(sent.now + 200, 0, 192, 'GUIDED', { gs: 0, alt: 50 }), sent.now + 200);
+      expect(sent.ways.blocker(sent.vol('A', 'climb'), undefined, sent.now + 200), `B on its way to ${alt} m`).toBe(waits);
+    }
+    // … 10.5 m apart that is no matter; sent off past A it is.
+    for (const kind of ['land', 'climb'] as const) {
+      const beside = pair(10.5, { at: still(189.5) });
+      beside.send('B', kind, kind === 'climb' ? { ...at(0, 189.5), alt: 60 } : undefined);
+      expect(beside.waits('A', 'climb'), kind).toBeNull();
+    }
+    const off = pair(10.5, { at: still(189.5) });
+    const past = { ...at(0, 260), alt: 30 };
+    off.send('B', 'goto', past, { to: past });
+    expect(off.waits('A', 'climb')).toBe('B');
+  });
+
+  it('one still arriving at its hold is not on the spot yet: it goes on past it a little', () => {
+    // A arrives at its hold 400 m north; B holds 10.5 m further on.
+    const arriving = (speed: number) => scene({ A: { at: (s) => ({ north: 399 + speed * s, mode: 'MISSION', gs: speed }) }, B: { slot: [0, -10.5], top: 50, at: still(410.5) } });
+    expect(arriving(3).waits('A', 'land')).toBe('B');
+    expect(arriving(0).waits('A', 'land')).toBeNull();
+    // Past its hold, nearer to B than that is, it goes back there before it lands.
+    const past = (north: number) => scene({ A: { at: (s) => ({ north: north - 0.4 * s, mode: 'MISSION', gs: 0.4 }) }, B: { slot: [0, -10], top: 50, at: still(410) } });
+    expect(past(401.2).waits('A', 'land')).toBe('B');
+    expect(past(400.2).waits('A', 'land')).toBeNull();
+    // On its way to its hold, nothing is better sent there and then than a little later.
+    const a = arriving(3);
+    expect(a.ways.nearerOnward(a.vol('A', 'land'), a.timing('A'))).toBeNull();
+  });
+
+  it('one that flies back to where it switched to HOLD has not stopped yet, however long that takes', () => {
+    // A switched to HOLD 200 m north 4 s ago, flew on, and flies back at 0.6 m/s; B, 11 m behind, is owed its climb like A.
+    const back = (stops: boolean) => {
+      const s = scene({
+        A: { at: (t) => (t < -4 ? { north: 200 + 8 * (t + 4), mode: 'MISSION', gs: 8 } : { north: 200 + 2.4 - (stops ? 0 : 0.6 * (t + 4)), gs: stops ? 0 : 0.6 }) },
+        B: { slot: [0, 20], top: 50, at: still(189) },
+      }, 8);
+      for (const id of ['A', 'B']) s.ways.owes(id, true);
+      return s.waits('A', 'climb');
+    };
+    expect(back(false)).toBe('B');
+    expect(back(true)).toBeNull();
+  });
+
+  it('where the plan has two nearer than 10 m (its preview warns of it), they go up or down at once as near as that – else one at a time', () => {
+    for (const mode of ['MISSION', 'HOLD']) {
+      for (const [planned, second] of [[8, null], [20, 'A']] as const) {
+        for (const kind of ['land', 'climb'] as const) {
+          const s = scene({ A: { at: still(400, 30, mode) }, B: { slot: [0, planned], top: 50, at: still(392, 30, 'HOLD') } });
+          expect(s.waits('A', kind), `${kind}, planned ${planned} m`).toBeNull();
+          s.send('A', kind, kind === 'climb' ? { ...at(0, 400), alt: 40 } : undefined);
+          expect(s.waits('B', kind), `${kind} of the second, planned ${planned} m`).toBe(second);
+        }
+      }
+    }
+    // A metre nearer than planned, no more.
+    for (const [apart, waits] of [[7.2, null], [6.7, 'A']] as const) {
+      const s = scene({ A: { at: still(400) }, B: { slot: [0, 8], top: 50, at: still(400 - apart) } });
+      s.send('A', 'land');
+      expect(s.waits('B', 'land'), `${apart} m`).toBe(waits);
+    }
+    // Planned further apart than 11 m, 10 m it is.
+    for (const [apart, waits] of [[10.1, null], [9.7, 'A']] as const) {
+      const s = scene({ A: { at: still(400) }, B: { slot: [0, 15], top: 50, at: still(400 - apart) } });
+      s.send('A', 'land');
+      expect(s.waits('B', 'land'), `${apart} m, planned 15 m`).toBe(waits);
+    }
+  });
+
+  it('one moved up out of another\'s way goes back past its neighbour: to its hold, or on its way home – none waits for the other for ever', () => {
+    // A was moved up 20 m from its hold, B is at its own, 10.5 m behind: A's release takes it back down.
+    const aside = scene({ A: { at: still(400, 50) }, B: { slot: [0, 10.5], top: 50, at: still(389.5, 30, 'MISSION') } });
+    expect(aside.waits('A', 'resume')).toBeNull();
+    // Told to return while it is up there: A goes down to 40 m, B up to 50 m. They pass each other's height whichever goes first.
+    const cross = (gap: number) => {
+      const s = scene({ A: { at: still(400, 70) }, B: { slot: [0, 10], top: 50, at: still(400 - gap) } });
+      for (const id of ['A', 'B']) s.ways.owes(id, true);
+      return s;
+    };
+    for (const gap of [9.3, 9.9, 10.2]) for (const id of ['A', 'B']) expect(cross(gap).waits(id, 'climb'), `${gap} m, ${id} first`).toBeNull();
+    // B up, A comes back down past it: as near as it may have gone up past it – to the little they moved since.
+    for (const [gap, waits] of [[8.7, null], [8.3, 'B']] as const) {
+      const s = cross(gap);
+      s.ways.owes('B', false);
+      for (let t = s.now + 200; t <= s.now + 5000; t += 200) {
+        s.ways.heard('A', tel(t, 0, 400, 'HOLD', { gs: 0, alt: 70 }), t);
+        s.ways.heard('B', tel(t, 0, 400 - gap, 'HOLD', { gs: 0, alt: 50 }), t);
+      }
+      expect(s.ways.blocker(s.vol('A', 'climb'), undefined, s.now + 5000), `${gap} m`).toBe(waits);
+      // Landing past it, it did not go up past it: 9 m, as ever.
+      expect(s.ways.blocker(s.vol('A', 'land'), undefined, s.now + 5000), `${gap} m, landing`).toBe('B');
+    }
+  });
+
+  it('one moved out of another\'s way does not stop where it would keep its neighbour from climbing home – unless that is as near to there already', () => {
+    const s = (gap: number, planned: number, altB = 30) => {
+      const x = scene({ A: { at: still(400) }, B: { slot: [0, planned], top: 60, at: still(400 - gap, altB) } });
+      x.ways.owes('B', true);
+      return (alt: number) => x.waits('A', 'climb', { alt });
+    };
+    // B has yet to climb from 30 to 60 m next to A: not to 45 m, but above where B goes.
+    expect(s(8, 20)(45)).toBe('B');
+    expect(s(8, 20)(75)).toBeNull();
+    // As near as the plan has them it may.
+    expect(s(8, 8)(45)).toBeNull();
+    // A landed drone is in no one's way: also beside one that goes back down to its place just above the ground.
+    const low = scene({ A: { at: still(400, 25) }, B: { slot: [0, 20], top: 60, at: still(392, 5) } });
+    low.ways.keepPlace('B', { from: 5, to: 60 });
+    for (let t = low.now + 200; t <= low.now + 5000; t += 200) {
+      low.ways.heard('A', tel(t, 0, 400, 'HOLD', { gs: 0, alt: 25 }), t);
+      low.ways.heard('B', tel(t, 0, 392, 'HOLD', { gs: 0, alt: 60 }), t);
+    }
+    expect(low.ways.blocker(low.vol('A', 'land'), undefined, low.now + 5000)).toBeNull();
+  });
+
+  it('next to one whose data link was lost at its hold, owed its climb, a drone 14 m away climbs home', () => {
+    const s = (gap: number) => {
+      const x = scene({ A: { at: still(400, 30, 'MISSION') }, B: { slot: [0, gap], top: 50, at: still(400 - gap, 30, 'MISSION') } });
+      x.ways.owes('A', true);
+      x.ways.owes('B', true);
+      x.ways.linkLost('B');
+      return x.waits('A', 'climb');
+    };
+    expect(s(14)).toBeNull();
+    // Nearer than 10 m to where that one's climb may be, it waits.
+    expect(s(11)).toBe('B');
   });
 });

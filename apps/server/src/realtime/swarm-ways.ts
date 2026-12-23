@@ -46,12 +46,26 @@
  * landing, a way home from any point of a stretch) are lines a metre apart with half a metre to
  * either side – so what is kept is the distance between the lines the drones fly.
  *
+ * Two drones on the spot – each holding, or on its way up or down where it is (`column`) – are each in
+ * one column of air: how near they get is told by how far apart the columns are and by the heights
+ * each goes between, with no margins for ways that are not known (`besideColumn`). One goes up or down
+ * unless that takes it nearer to the other than `SWARM_MIN_SEPARATION_M` – or, where the plan has the
+ * two nearer than that (as its warnings said), than the plan has them – and nearer than the two hold
+ * already; and it stops where that would hold the other's climb owed back only if the plan has it so.
+ * So one of the drones holding can always go – of those going up, the one that goes highest: with
+ * margins added, drones holding 10–12 m apart waited for each other for ever.
+ *
  * A drone holding where it is is not held back by another holding where it is (and heard from) from
- * what takes it no nearer to that one than holding on would – landing or climbing on the spot, flying
- * off away from it (`besideHeld`): two hovering 10–15 m apart, within the separation of each other's
- * ways by their margins, would otherwise wait for each other for ever. Once one has its command, the
- * other waits for it as for any drone on its way. One at a hold of its mission (or where it was sent)
- * holds on there: stopping it where it is – arriving, past that point towards the other – is nearer.
+ * what takes it no nearer to that one than holding on would – flying off away from it, say
+ * (`besideHeld`). Once one has its command, the other waits for it as for any drone on its way. One at
+ * a hold of its mission (or where it was sent) holds on there: stopping it where it is – arriving,
+ * past that point towards the other – is nearer.
+ *
+ * Nor is a drone flying on along its way held back from stopping by one that flies off from it along
+ * its own (`fliesOff`) – ahead of it in a column, beside it in a line: by what the two do now, stopping
+ * takes it no nearer to that one than they are, or than flying on would, and that one does not come by
+ * where it stops later. (Counting the one as fast and the other as slow as it may be, none of a column
+ * less than 15–18 m apart could ever be told to stop before its next hold.)
  */
 import { LocalProjection, SWARM_MIN_SEPARATION_M, capsulesDistance, p3Distance, p3Lerp, pathCapsules, pathLength, splitPath } from '@athena-sky/shared';
 import type { Capsule, LatLon, MissionPlan, P3, Telemetry } from '@athena-sky/shared';
@@ -115,6 +129,8 @@ const TRIM_STEP_M = 1;
 const SPEED_WINDOW_MS = 1000;
 /** How much longer a drone may fly on before a command held back is tried again (s; see `nearerOnward`). */
 const DEFER_S = 1;
+/** Less nearer than this is as near (m; see `nearerOnward`). */
+const NEARER_M = 0.5;
 
 /** How far a drone at a speed (m/s) goes on when it is told to stop (m). */
 const brakeM = (speed: number): number => speed + 1;
@@ -137,6 +153,20 @@ const ALT_STEP_M = 1;
  * (`brakeM(0.5)`) – with half a metre to spare. More than the drift of one that stops (`REST_DRIFT_M`).
  */
 const HOLD_REACH_M = 0.5 + brakeM(0.5) + 0.5;
+/** A drone goes up or down on the spot when where it is sent is within this far of it from above (m; see `column`). */
+const SPOT_M = 1.5;
+/** A drone on the spot moves no faster than this over ground (m/s). */
+const SPOT_MS = 1;
+/** A drone in HOLD that kept within this far of one place (m) for this long (ms) has stopped there for good (see `Body.anchor`). */
+const SETTLED_M = 1;
+const SETTLED_MS = 3000;
+/**
+ * How much nearer than it should be a drone may seem to be to another by what the two say (m): each
+ * holds to about half a metre of its place (see `asNearAs`).
+ */
+const SEEMS_M = 1;
+/** How near two drones may come that are `d` metres apart as the plan has them (or as they would fly on): `SWARM_MIN_SEPARATION_M`, or – no further apart than about that anyway – as near as that, to `SEEMS_M`. */
+const asNearAs = (d: number): number => Math.min(SWARM_MIN_SEPARATION_M, d - SEEMS_M);
 
 const add = (p: P3, q: P3): P3 => ({ x: p.x + q.x, y: p.y + q.y, z: p.z + q.z });
 const sub = (p: P3, q: P3): P3 => ({ x: p.x - q.x, y: p.y - q.y, z: p.z - q.z });
@@ -146,6 +176,10 @@ const unit = (p: P3): P3 | null => {
   return n > 1e-9 ? times(p, 1 / n) : null;
 };
 const atAlt = (p: P3, z: number): P3 => ({ x: p.x, y: p.y, z });
+/** How far apart two places are from above (m). */
+const fromAbove = (p: P3, q: P3): number => Math.hypot(p.x - q.x, p.y - q.y);
+/** How far apart two spans of heights are (m; 0 when they overlap). */
+const heightGap = (lo: number, hi: number, lo2: number, hi2: number): number => Math.max(0, lo - hi2, lo2 - hi);
 const point = (p: P3, r = LINE_R): Capsule => ({ a: p, b: p, r });
 
 /** Points along lines no further apart than `STEP_M` (their own points among them). */
@@ -183,8 +217,19 @@ interface Fix {
   /** How fast it gets on by the clock here (m/s): at most (`up`), and surely (`low`). */
   up: number;
   low: number;
+  /** How fast it got on in the last second (m/s; see `fliesOff`). */
+  pace: number;
+  /** Its speed over ground as it says it (m/s). */
+  level: number;
   /** Which way it moves (unit), null when it hardly does. */
   dir: P3 | null;
+}
+
+/** A drone on the spot (see `SwarmWays.column`): where it is, and the lowest and highest it is or goes on to there. */
+interface Column {
+  p: P3;
+  lo: number;
+  hi: number;
 }
 
 interface RoutePoint {
@@ -206,6 +251,8 @@ interface Sent {
   pastSeq: number | null;
   /** Where a reposition takes it (its way once it has taken it). */
   goto: P3 | null;
+  /** The height it takes the drone to on the spot – where it is, for one that stops it there; null when it takes it elsewhere. */
+  to: number | null;
   /** The command before it, not confirmed either (its volume is in this one's): back when this one is refused. */
   prev: Sent | null;
 }
@@ -213,8 +260,13 @@ interface Sent {
 class Body {
   fix: Fix | null = null;
   recent: { p: P3; t: number }[] = [];
-  /** Where it was before it switched to HOLD: it holds between there and its first fix in HOLD. */
+  /**
+   * Where it was before it switched to HOLD: it holds between there and its first fix in HOLD – until
+   * it has stopped for good (it may fly past where it is to hold, and back: see `SETTLED_MS`).
+   */
   anchor: P3 | null = null;
+  /** In HOLD: a place it has kept to since (its own time, ms; see `SETTLED_MS`). */
+  kept: { p: P3; t: number } | null = null;
   seq = 0;
   total: number;
   lost = false;
@@ -281,6 +333,8 @@ export interface Volume {
   readonly length: number;
   readonly speed: number;
   readonly time: number;
+  /** How old what the drone said is (s): `time` counts from then. */
+  readonly age: number;
   /**
    * Where it holds once the command is done, with no further command – its climb's top, above its
    * home, the next hold of a release, where it stops (all of it, for a pause); none when it ends on
@@ -370,6 +424,7 @@ export class SwarmWays {
     while (b.recent.length > 2 && t.t - b.recent[1]!.t >= SPEED_WINDOW_MS) b.recent.shift();
     let up = speed;
     let low = 0;
+    let pace = speed;
     let dir: P3 | null = null;
     const first = b.recent[0]!;
     const last = b.recent[b.recent.length - 2];
@@ -382,6 +437,7 @@ export class SwarmWays {
         const win = moved / span;
         up = Math.max(up, win);
         low = Math.max(0, Math.min(win * 0.95, win - 0.3));
+        pace = win;
       }
       if (moved > 0.3) dir = unit(sub(p, first.p));
     }
@@ -389,9 +445,13 @@ export class SwarmWays {
       const h = (t.heading * Math.PI) / 180;
       dir = unit({ x: Math.sin(h) * t.groundSpeed, y: Math.cos(h) * t.groundSpeed, z: t.climbRate });
     }
-    if (t.mode !== 'HOLD') b.anchor = null;
-    else if (prev && prev.mode !== 'HOLD') b.anchor = prev.p;
-    b.fix = { p, at: Math.min(made, now), t: t.t, mode: t.mode, inAir: t.inAir, speed, up, low, dir };
+    if (t.mode !== 'HOLD') b.anchor = b.kept = null;
+    else {
+      if (prev && prev.mode !== 'HOLD') b.anchor = prev.p;
+      if (!b.kept || t.t < b.kept.t || p3Distance(b.kept.p, p) > SETTLED_M) b.kept = { p, t: t.t };
+      else if (t.t - b.kept.t >= SETTLED_MS) b.anchor = null;
+    }
+    b.fix = { p, at: Math.min(made, now), t: t.t, mode: t.mode, inAir: t.inAir, speed, up, low, pace, level: t.groundSpeed, dir };
     // Heard from again: where it is is known (also one left out by the operator), and its link is up.
     b.gone = false;
     b.quiet = false;
@@ -514,6 +574,8 @@ export class SwarmWays {
     const b = this.bodies.get(droneId);
     if (!b) return null;
     const prev = b.sent;
+    const f = b.fix;
+    const place = goto ? this.xyz(goto, goto.alt) : null;
     b.sent = {
       kind,
       vol: [...(prev?.vol ?? []), ...vol],
@@ -521,7 +583,8 @@ export class SwarmWays {
       answeredAt: null,
       // Away from its hold (moved out of another's way), a release takes it back there first: taken once it flies its mission.
       pastSeq: kind === 'resume' && b.holds.includes(b.seq) && !this.awayFromHold(b) ? b.seq : null,
-      goto: goto ? this.xyz(goto, goto.alt) : null,
+      goto: place,
+      to: !f ? null : kind === 'land' ? 0 : kind === 'pause' || kind === 'hold' ? f.p.z : place && fromAbove(f.p, place) < SPOT_M ? place.z : null,
       prev,
     };
     b.changed();
@@ -569,11 +632,15 @@ export class SwarmWays {
     return { pts, circles, toHold: end !== Infinity };
   }
 
-  /** The line it flies on along its way (flying its mission or repositioning); null when it holds or is flown otherwise. */
+  /**
+   * The line it flies on along its way (flying its mission or repositioning); null when it holds –
+   * also at a hold of its mission (see `holding`: the way to the point it holds at is no way on;
+   * still moving, it goes on as it moves) – or is flown otherwise.
+   */
   private line(b: Body): P3[] | null {
     const f = b.fix;
     if (!f?.inAir) return null;
-    if (f.mode === 'MISSION') return this.routeAhead(b, false)?.pts ?? null;
+    if (f.mode === 'MISSION') return this.atHold(b) ? null : (this.routeAhead(b, false)?.pts ?? null);
     if (f.mode === 'GUIDED' && b.goto) return [f.p, b.goto];
     return null;
   }
@@ -645,15 +712,19 @@ export class SwarmWays {
    * its mission), where it was sent (repositioning), or where it holds – with the drift of a drone
    * that stops next to it meanwhile; null when it owes none, or lands by itself first (its mission
    * ends). Flying on to where it climbs, its climb is counted as from arriving there (`OWED_CLIMB_R`);
-   * holding, as it would be sent now.
+   * holding (see `holding` – in HOLD, where it was sent, or at a hold of its mission), as it would
+   * be sent now: no wider than the climb it is then sent, or members holding near each other, each
+   * owed its climb, would each wait for the others' (a climb's top a step above another's, 11 m
+   * to its side, is within 10 m of the 5 m around that one's).
    */
   private owedClimb(b: Body): Capsule[] | null {
     if (b.owed !== undefined) return b.owed;
     const f = b.fix;
     let out: Capsule[] | null = null;
     if (b.owesClimb && f?.inAir && b.returnAlt !== null) {
-      const r = f.mode === 'MISSION' ? this.routeAhead(b, false) : null;
-      const at = r ? (r.toHold ? r.pts[r.pts.length - 1]! : null) : f.mode === 'GUIDED' && b.goto && p3Distance(f.p, b.goto) > 1 ? b.goto : null;
+      const held = this.holding(b.id);
+      const r = !held && f.mode === 'MISSION' ? this.routeAhead(b, false) : null;
+      const at = held ? null : r ? (r.toHold ? r.pts[r.pts.length - 1]! : null) : f.mode === 'GUIDED' && b.goto && p3Distance(f.p, b.goto) > 1 ? b.goto : null;
       if (at) out = [{ a: at, b: atAlt(at, b.returnAlt), r: OWED_CLIMB_R }];
       else if (!r) out = this.volumeOf(b, 'climb', null, 0)?.all.map((c) => ({ ...c, r: c.r + REST_DRIFT_M })) ?? null;
     }
@@ -710,7 +781,8 @@ export class SwarmWays {
     const own = Math.min(Math.max(f.speed, b.maxSpeed), f.speed + 2);
     const pace = f.speed >= 1 ? f.up / f.speed : 1;
     const speed = Math.max(f.up, own * pace, 0.5);
-    const latS = (timing ? (timing.ageMs + timing.rttMs) / 1000 : 0) + SEND_S + laterS;
+    const age = (timing?.ageMs ?? 0) / 1000;
+    const latS = age + (timing?.rttMs ?? 0) / 1000 + SEND_S + laterS;
     const brake = brakeM(own);
     const ahead = (f.inAir ? this.line(b) : null) ?? [f.p];
     const { before: P, after } = splitPath(ahead, speed * latS + SIDE_M);
@@ -782,21 +854,26 @@ export class SwarmWays {
     const timed = kind !== 'resume' && kind !== 'start';
     // Stopped by the time the command has reached it and it has braked (slowing down evenly, as fast as `brakeM` has it).
     const time = latS + (2 * brake) / (Math.max(own, 0.5) * pace);
-    return { droneId, kind, all, stop, then, upTo: timed ? build : null, length, speed, time, rest, target };
+    return { droneId, kind, all, stop, then, upTo: timed ? build : null, length, speed, time, age, rest, target };
   }
 
   /** At its hold (the item it is at): where it is from it, horizontally (beyond its loiter circle) and vertically (m) – null when it is at none. */
   private offHold(b: Body): { h: number; v: number } | null {
     const f = b.fix;
     if (!f || !b.holds.includes(b.seq)) return null;
-    const at = b.route.find((rp) => rp.index === b.seq && !rp.foot);
-    return at ? { h: Math.max(0, Math.hypot(at.p.x - f.p.x, at.p.y - f.p.y) - at.r), v: Math.abs(at.p.z - f.p.z) } : null;
+    const at = this.holdPoint(b, b.seq);
+    return at ? { h: Math.max(0, fromAbove(at.p, f.p) - at.r), v: Math.abs(at.p.z - f.p.z) } : null;
   }
 
-  /** At its hold (the item it is at), but away from it: moved up or down out of another's way (see `freeAltitude`). */
+  /** At its hold (the item it is at), but away from it: on its way there – or moved up or down out of another's way (see `freeAltitude`). */
   private awayFromHold(b: Body): boolean {
     const o = this.offHold(b);
     return !!o && (o.h > 3 || o.v > 2);
+  }
+
+  /** At its hold (the item it is at), and there: within 3 m of it and 2 m of its altitude. */
+  private atHold(b: Body): boolean {
+    return !!this.offHold(b) && !this.awayFromHold(b);
   }
 
   /**
@@ -809,11 +886,13 @@ export class SwarmWays {
     if (!b || !f?.inAir || b.sent) return false;
     if (f.mode === 'HOLD') return true;
     if (f.mode === 'GUIDED') return !b.goto || p3Distance(f.p, b.goto) < 1.5;
-    if (f.mode === 'MISSION') {
-      const o = this.offHold(b);
-      return !!o && o.h <= 3 && o.v <= 2;
-    }
-    return false;
+    return f.mode === 'MISSION' && this.atHold(b);
+  }
+
+  /** Whether a command that stops the drone where it is (a pause, a hold) is on its way to it – not confirmed yet. */
+  stopping(droneId: string): boolean {
+    const kind = this.bodies.get(droneId)?.sent?.kind;
+    return kind === 'pause' || kind === 'hold';
   }
 
   /**
@@ -824,9 +903,10 @@ export class SwarmWays {
    * step's end, a drone flying on along its way no less far on than it surely gets by the step's
    * start; after that, all of the volume against what is left of their ways. Where the volume leaves
    * the drone (`Volume.rest`) is also kept that far from the climbs owed (see `owedClimb`), and all of
-   * it from where a drone moved out of another's way goes back to (see `keepPlace`). A drone holding
-   * where it is is not held back by another holding where it is that it takes no nearer to than it
-   * already is (see `besideHeld`).
+   * it from where a drone moved out of another's way goes back to (see `keepPlace`). Two on the spot
+   * are judged by their columns instead (see `besideColumn`). A drone holding where it is is not held
+   * back by another holding where it is that it takes no nearer to than it already is (see
+   * `besideHeld`), nor one that stops by one that flies off from it (see `fliesOff`).
    */
   blocker(vol: Volume, among?: (droneId: string) => boolean, now = Date.now()): string | null {
     return this.blocking(vol, among, now)?.name ?? null;
@@ -841,13 +921,19 @@ export class SwarmWays {
   private blocking(vol: Volume, among: ((droneId: string) => boolean) | undefined, now: number): Body | null {
     // The volume as far as it gets by the end of each step: the same against every drone.
     const steps: Capsule[][] = [];
+    const span = Math.max(0, vol.time - vol.age);
     const upTo = (k: number): Capsule[] =>
-      (steps[k] ??= k < TIME_STEPS && vol.upTo ? vol.upTo(Math.min(vol.length, (vol.speed * (k + 1) * vol.time) / TIME_STEPS)) : vol.all);
+      (steps[k] ??= k < TIME_STEPS && vol.upTo ? vol.upTo(Math.min(vol.length, vol.speed * (vol.age + ((k + 1) * span) / TIME_STEPS))) : vol.all);
     // Holding where it is: the lines of where it stops (see `besideHeld`).
     const self = this.bodies.get(vol.droneId);
     const here = self && this.holding(vol.droneId) ? vol.stop.map((c) => ({ ...c, r: 0 })) : null;
-    for (const [id, b] of this.bodies) {
+    // Told to go up or down on the spot: to this height.
+    const to = self ? this.upOrDown(self, vol) : null;
+    next: for (const [id, b] of this.bodies) {
       if (id === vol.droneId || b.gone || !b.fix || !(among?.(id) ?? true)) continue;
+      const beside = self && to !== null ? this.besideColumn(self, vol, to, b) : null;
+      if (beside === true) continue;
+      if (beside === false) return b;
       if (b.place && b.fix.inAir && capsulesDistance(vol.all, b.place, SWARM_MIN_SEPARATION_M) < SWARM_MIN_SEPARATION_M) return b;
       if (vol.rest.length) {
         const owed = this.owedClimb(b);
@@ -857,12 +943,180 @@ export class SwarmWays {
       // Clear of all of its way: clear at every moment.
       if (capsulesDistance(vol.all, this.way(b), SWARM_MIN_SEPARATION_M) >= SWARM_MIN_SEPARATION_M) continue;
       if (here && self && this.besideHeld(b, self, vol.then, here)) continue;
-      if (!vol.upTo || this.surelyOn(b, vol.time, now) <= 0) return b;
+      if (!vol.upTo || this.surelyOn(b, span, now) <= 0) return b;
       for (let k = 0; k <= TIME_STEPS; k++) {
-        if (capsulesDistance(upTo(k), this.way(b, this.surelyOn(b, (k * vol.time) / TIME_STEPS, now)), SWARM_MIN_SEPARATION_M) < SWARM_MIN_SEPARATION_M) return b;
+        if (capsulesDistance(upTo(k), this.way(b, this.surelyOn(b, (k * span) / TIME_STEPS, now)), SWARM_MIN_SEPARATION_M) >= SWARM_MIN_SEPARATION_M) continue;
+        if (self && this.fliesOff(b, self, vol, now)) continue next;
+        return b;
       }
     }
     return null;
+  }
+
+  /**
+   * A drone on the spot: heard from, all it does from what it last said – and by the commands on their
+   * way to it – is to hold where it is, or go up or down there. Null for any other: still moving over
+   * ground, not stopped for good yet (`Body.anchor`), on its way elsewhere, or its link lost (its own
+   * failsafe may fly it home).
+   */
+  private column(b: Body): Column | null {
+    const f = b.fix;
+    if (!f?.inAir || b.lost || b.quiet || f.level >= SPOT_MS) return null;
+    let lo = f.p.z;
+    let hi = f.p.z;
+    const goes = (z: number): void => {
+      lo = Math.min(lo, z);
+      hi = Math.max(hi, z);
+    };
+    if (f.mode === 'LAND') goes(0);
+    else if (f.mode === 'GUIDED') {
+      if (!b.goto || fromAbove(f.p, b.goto) >= SPOT_M) return null;
+      goes(b.goto.z);
+    } else if (f.mode === 'MISSION') {
+      const at = this.atHold(b) ? this.holdPoint(b, b.seq) : null;
+      if (!at || at.r > 0 || fromAbove(f.p, at.p) >= SPOT_M) return null;
+      goes(at.p.z);
+    } else if (f.mode !== 'HOLD' || b.anchor) return null;
+    for (let s = b.sent; s; s = s.prev) {
+      if (s.to === null) return null;
+      goes(s.to);
+    }
+    return { p: f.p, lo, hi };
+  }
+
+  /**
+   * The height the command takes the drone to on the spot – null when it takes it elsewhere, or only
+   * stops it: a climb, a landing, a reposition straight up or down, or back to the hold of its mission
+   * it was moved up or down from (see `freeAltitude`).
+   */
+  private upOrDown(b: Body, vol: Volume): number | null {
+    const f = b.fix;
+    if (!f) return null;
+    switch (vol.kind) {
+      case 'climb':
+        return vol.target?.alt ?? b.returnAlt ?? f.p.z;
+      case 'land':
+        return 0;
+      case 'goto': {
+        const to = vol.target?.to ? this.xyz(vol.target.to, vol.target.to.alt) : null;
+        return to && fromAbove(f.p, to) < SPOT_M ? to.z : null;
+      }
+      case 'resume': {
+        const at = this.awayFromHold(b) ? this.holdPoint(b, b.seq) : null;
+        return at && at.r <= 0 && fromAbove(f.p, at.p) < SPOT_M ? at.p.z : null;
+      }
+      default:
+        return null;
+    }
+  }
+
+  /** The point of its route at a hold (the item `index`). */
+  private holdPoint(b: Body, index: number): RoutePoint | null {
+    return b.route.find((rp) => rp.index === index && !rp.foot) ?? null;
+  }
+
+  /**
+   * How near the plan has two drones hold: at the hold either is at, or flies on to, each at its own
+   * of the same number (m) – Infinity with none ahead.
+   */
+  private plannedApart(a: Body, b: Body): number {
+    let d = Infinity;
+    for (const x of [a, b]) {
+      const k = x.holds.findIndex((h) => h >= x.seq);
+      const p = k >= 0 && a.holds[k] !== undefined ? this.holdPoint(a, a.holds[k]) : null;
+      const q = k >= 0 && b.holds[k] !== undefined ? this.holdPoint(b, b.holds[k]) : null;
+      if (p && q) d = Math.min(d, p3Distance(p.p, q.p));
+    }
+    return d;
+  }
+
+  /**
+   * Whether a drone on the spot (`self`), told to go up or down there to height `to`, keeps clear of `b`
+   * – null when either is not on the spot (see `column`). Both in columns of air, the nearest they get
+   * is told by those and the heights each goes between: at least `SWARM_MIN_SEPARATION_M`, or as far
+   * as the plan has the two (`plannedApart`; on the way home, at their return altitudes) where that is
+   * nearer – to `SEEMS_M` – or, both holding, no nearer than they hold now. Where the drone holds then,
+   * it is also to leave `b` a clear way to its climb owed (see `owes`), and back to where it was moved
+   * from (see `keepPlace`) – to half of `SEEMS_M` only: how far apart the two seem changes by a little
+   * until `b` goes, and the drone stays where it holds then. Else it waits for `b` to go first.
+   *
+   * Still on its way to the point it holds at (see `holdsOnAt`), and nearer to `b` than there, it waits
+   * until it is there.
+   */
+  private besideColumn(self: Body, vol: Volume, to: number, b: Body): boolean | null {
+    const s = this.column(self);
+    const o = s && this.column(b);
+    if (!s || !o) return null;
+    // `b` goes on to the point it holds at, the drone told to go up or down goes from where it is.
+    const its = this.holdsOnAt(b)?.[0]?.a ?? o.p;
+    const from = (p: P3): number => Math.min(fromAbove(p, o.p), fromAbove(p, its));
+    const apart = from(s.p);
+    const at = this.holdsOnAt(self)?.[0]?.a;
+    if (at && apart < Math.min(SWARM_MIN_SEPARATION_M, from(at)) - SIDE_M) return false;
+    const planned = this.plannedApart(self, b);
+    const homeward = self.returnAlt !== null && b.returnAlt !== null ? Math.min(planned, Math.hypot(apart, self.returnAlt - b.returnAlt)) : planned;
+    /** The nearest two get beside each other, one between the heights `z` and `z2`, the other between `lo` and `hi`. */
+    const nearest = (z: number, z2: number, lo: number, hi: number): number => Math.hypot(apart, heightGap(Math.min(z, z2), Math.max(z, z2), lo, hi));
+    // Moved up or down past `b` out of another's way, it comes back past it as near – to the little the two may have moved since.
+    const above = s.p.z - o.p.z;
+    const backPast = vol.kind !== 'land' && vol.target?.alt === undefined && Math.abs(above) > SEEMS_M && above * (to - (b.owesClimb && b.returnAlt !== null ? b.returnAlt : o.p.z)) < 0;
+    const least = asNearAs(vol.kind === 'climb' && vol.target?.alt === undefined ? homeward : planned) - (backPast ? SIDE_M : 0);
+    if (nearest(Math.min(s.lo, to), Math.max(s.hi, to), o.lo, o.hi) < least) {
+      if (!this.holding(self.id) || !this.holding(b.id)) return false;
+      if (nearest(s.p.z, to, o.lo, o.hi) < nearest(s.p.z, s.p.z, o.lo, o.hi) - SIDE_M) return false;
+    }
+    // Landed, it is in no one's way.
+    if (vol.kind === 'land') return true;
+    /**
+     * Whether the drone lets `b` go first, which has yet to go to height `z`: holding at `to`, it would
+     * be nearer than `atLeast` to `b`'s way there – nearer than its own way takes it to `b`, gone first.
+     * (Where the two pass each other's height whichever goes first, neither waits for the other.) Moved
+     * out of another's way (`target`) it is not to stop there at all, unless `b` is as near to that now.
+     */
+    const lets = (z: number, atLeast: number): boolean => {
+      const its = nearest(o.p.z, z, to, to);
+      const instead = vol.target?.alt === undefined ? nearest(s.p.z, to, z, z) : nearest(o.p.z, o.p.z, to, to);
+      return its < Math.min(atLeast + SIDE_M, instead - SIDE_M);
+    };
+    if (b.owesClimb && b.returnAlt !== null && lets(b.returnAlt, asNearAs(homeward))) return false;
+    const back = b.place?.[0]?.a.z;
+    return back === undefined || !lets(back, asNearAs(planned));
+  }
+
+  /**
+   * Whether `b`, flying on along its way, flies off from a drone (`self`) that flies on along its own and
+   * is told to stop by the command: by what the two do now (`Fix.pace`), it is no nearer to `b` at any
+   * moment – `SWARM_MIN_SEPARATION_M` counted, and to `SEEMS_M` – than flying on would take it, and what
+   * is left of `b`'s way once it has flown on past, with where a command on its way to it takes it, is
+   * as far from all of the command as of any (it does not come by there later). How fast `b` may be at
+   * least does not matter here: should it slow down or stop, flying on behind it is the nearer of the two.
+   */
+  private fliesOff(b: Body, self: Body, vol: Volume, now: number): boolean {
+    const f = self.fix;
+    const g = b.fix;
+    const mine = this.line(self);
+    const its = this.line(b);
+    if (!f || !g || !mine || !its || its.length < 2 || !vol.upTo || f.low < 1 || g.low < 1) return false;
+    const [from, on] = [its[0]!, its[1]!];
+    const leg = p3Distance(from, on);
+    // How far along its leg `b` is `t` seconds from now – as far as it keeps its speed on it – and where that is.
+    const room = Math.max(0, leg - slowsM(g.speed));
+    const arcAt = (t: number): number => Math.min(room, g.pace * (Math.max(0, now - g.at) / 1000 + t));
+    const place = (arc: number): P3 => p3Lerp(from, on, leg > 0 ? arc / leg : 0);
+    // How far along its own way the drone is by then, flying on.
+    const flown = (t: number): number => f.pace * (vol.age + t);
+    // The drone has stopped after `span`; `b` has flown on past where it did by `past`.
+    const span = Math.max(0, vol.time - vol.age);
+    const past = Math.min(room, arcAt(span) + SWARM_MIN_SEPARATION_M);
+    if (capsulesDistance(vol.all, this.way(b, past), SWARM_MIN_SEPARATION_M) < SWARM_MIN_SEPARATION_M) return false;
+    for (let k = 0; k <= TIME_STEPS; k++) {
+      const t = (k * span) / TIME_STEPS;
+      const there = place(arcAt(t));
+      const least = asNearAs(p3Distance(splitPath(mine, flown(t)).before.at(-1)!, there));
+      const told = k < TIME_STEPS ? vol.upTo(Math.min(vol.length, flown(t))) : vol.all;
+      if (capsulesDistance(told, [{ a: there, b: place(past), r: LINE_R }], least) < least) return false;
+    }
+    return true;
   }
 
   /**
@@ -901,7 +1155,7 @@ export class SwarmWays {
   private holdsOnAt(b: Body): Capsule[] | null {
     const f = b.fix;
     if (f?.mode === 'MISSION') {
-      const at = b.route.find((rp) => rp.index === b.seq && !rp.foot);
+      const at = this.holdPoint(b, b.seq);
       return at ? [point(at.p, at.r)] : null;
     }
     if (f?.mode === 'GUIDED' && b.goto) return [point(b.goto)];
@@ -909,24 +1163,34 @@ export class SwarmWays {
   }
 
   /**
-   * A drone (its name), of those `among` takes in, that flying on a little longer (`DEFER_S`) before
-   * the volume's command would take its drone nearer than `SWARM_MIN_SEPARATION_M` to where it may
-   * stop (see `resting`) – and nearer than the command sent now does: told now, it keeps further
-   * from it. Null when there is none, or the drone does not fly on along a way.
+   * Whether the volume's command, not clear, is better sent now than a little later (`DEFER_S`): by how
+   * near it comes to where the others (of those `among` takes in) may stop (see `resting`), nearer than
+   * `SWARM_MIN_SEPARATION_M` – the nearest one first, and where that one is as near either way, the next
+   * nearest: sent later, it comes nearer. Returns the (name of the) drone it would come nearer to then –
+   * null when flying on is no worse, or the drone does not fly on along a way. (Sent now as soon as it
+   * comes nearer to any of them later, a drone stopped right in front of one landing behind it, not to
+   * fly on over one that lands further ahead.)
    */
   nearerOnward(vol: Volume, timing: LinkTiming | null, among?: (droneId: string) => boolean): string | null {
     const b = this.bodies.get(vol.droneId);
     if (!b?.fix?.inAir || !this.line(b)) return null;
     const later = this.volumeOf(b, vol.kind, timing, DEFER_S, vol.target);
     if (!later) return null;
+    /** How near it comes to there – `SWARM_MIN_SEPARATION_M` when that far or further. */
+    const nearest = (v: Volume, there: readonly Capsule[]): number =>
+      capsulesDistance(v.all, there, SWARM_MIN_SEPARATION_M) >= SWARM_MIN_SEPARATION_M ? SWARM_MIN_SEPARATION_M : capsulesDistance(v.all, there);
+    const near: { name: string; now: number; then: number }[] = [];
     for (const [id, o] of this.bodies) {
       if (id === vol.droneId || o.gone || !o.fix || !(among?.(id) ?? true) || (!o.fix.inAir && !o.sent)) continue;
       const rest = this.resting(o);
       if (!rest.length) continue;
-      const d = capsulesDistance(later.all, rest);
-      if (d < SWARM_MIN_SEPARATION_M && d < capsulesDistance(vol.all, rest) - 0.5) return o.name;
+      near.push({ name: o.name, now: nearest(vol, rest), then: nearest(later, rest) });
     }
-    return null;
+    const sorted = (by: 'now' | 'then'): number[] => near.map((x) => x[by]).sort((x, y) => x - y);
+    const [now, then] = [sorted('now'), sorted('then')];
+    const k = now.findIndex((d, i) => Math.abs(d - then[i]!) > NEARER_M);
+    if (k < 0 || then[k]! > now[k]!) return null;
+    return near.filter((x) => x.then < x.now - NEARER_M).sort((x, y) => x.then - y.then)[0]?.name ?? null;
   }
 
   /**
