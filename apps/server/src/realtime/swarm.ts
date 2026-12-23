@@ -1223,10 +1223,10 @@ export class SwarmService {
   /**
    * Sends the members what they are owed – a pause, a step of the way home, the landing – once it
    * keeps them at least `SWARM_MIN_SEPARATION_M` from where the others may still go (see
-   * `SwarmWays`). Until then a member flies on with its mission (holding at its next hold) or holds
-   * where it is – unless flying on would take it nearer to where another may have stopped than
-   * being told now does: it is stopped now then, and what comes after its stop (its climb, its
-   * landing) waits until that is clear. Returns once the commands sent now are answered.
+   * `SwarmWays`). Until then a member holds where it is: one flying on whose climb or landing is not
+   * clear yet is stopped first (see `stopFirst`). Where its stop is not clear either it flies on with
+   * its mission until it is (holding at its next hold) – unless flying on would take it nearer to where
+   * another may have stopped than stopping now does. Returns once the commands sent now are answered.
    */
   private async advance(op: SwarmRt): Promise<void> {
     if (FINAL.has(op.state) || op.state === 'uploading' || op.state === 'ready') return;
@@ -1275,13 +1275,13 @@ export class SwarmService {
       if (by && vol) {
         // Told to stop already (it does not say so yet): the rest waits until it has.
         if (step !== 'pause' && op.ways.stopping(m.droneId)) continue;
-        const nearer = op.ways.nearerOnward(m.droneId, timing);
-        if (!nearer) {
-          changed = this.defer(op, m, step, by, t.mode) || changed;
+        if (step !== 'pause' && this.stopFirst(op, m, step, by, t.mode, timing)) {
+          changed = true;
           continue;
         }
-        if (step !== 'pause') {
-          changed = this.stopShort(op, m, step, by, nearer, t.mode, timing) || changed;
+        const nearer = step === 'pause' ? op.ways.nearerOnward(m.droneId, timing) : null;
+        if (!nearer) {
+          changed = this.defer(op, m, step, by, t.mode) || changed;
           continue;
         }
         m.deferred = null;
@@ -1300,18 +1300,22 @@ export class SwarmService {
   }
 
   /**
-   * A member held back from its climb or its landing that would fly on nearer to where `nearer` may have
-   * stopped is stopped where it is, and sent its step from there once that is clear (see `advance`).
-   * Returns whether that changed anything.
+   * A member flying on whose climb or landing is held back by `by` is stopped where it is – it is to
+   * climb, or land, there, not at its next hold – and sent that once it is clear (see `advance`): once
+   * its stop keeps it at least `SWARM_MIN_SEPARATION_M` from where the others may still go, or flying on
+   * would take it nearer to where another may have stopped. Returns whether it is stopped.
    */
-  private stopShort(op: SwarmRt, m: MemberRt, step: Owed, by: { id: string; name: string }, nearer: string, mode: string, timing: LinkTiming | null): boolean {
+  private stopFirst(op: SwarmRt, m: MemberRt, step: Owed, by: { id: string; name: string }, mode: string, timing: LinkTiming | null): boolean {
+    if (!op.ways.fliesOn(m.droneId)) return false;
     const kind = mode === 'MISSION' ? 'pause' : 'hold';
     const vol = op.ways.volume(m.droneId, kind, timing);
     if (!vol) return false;
+    const nearer = op.ways.nearerOnward(m.droneId, timing);
+    if (!nearer && op.ways.blockerOf(vol)) return false;
     m.heldBy = by.id;
     this.holdBack(
       m,
-      `${DEFERRED[step]} once that keeps it at least ${SWARM_MIN_SEPARATION_M} m from where ${by.name} may still go${this.why(op, by)} – stopped where it is until then: flying on would take it nearer to where ${nearer} may have stopped`,
+      `${DEFERRED[step]} once that keeps it at least ${SWARM_MIN_SEPARATION_M} m from where ${by.name} may still go${this.why(op, by)} – stopped where it is until then${nearer ? `: flying on would take it nearer to where ${nearer} may have stopped` : ''}`,
     );
     void this.command(op, m, kind === 'pause' ? 'mission_pause' : 'hold', 'returning', {}, kind, vol).then((ok) => {
       if (!ok) this.notTaken(op, m, kind === 'pause' ? 'Pause refused' : 'Hold refused', step);

@@ -188,6 +188,7 @@ const fromAbove = (p: P3, q: P3): number => Math.hypot(p.x - q.x, p.y - q.y);
 /** How far apart two spans of heights are (m; 0 when they overlap). */
 const heightGap = (lo: number, hi: number, lo2: number, hi2: number): number => Math.max(0, lo - hi2, lo2 - hi);
 const point = (p: P3, r = LINE_R): Capsule => ({ a: p, b: p, r });
+const HERE = point({ x: 0, y: 0, z: 0 });
 
 /** Points along lines no further apart than `STEP_M` (their own points among them). */
 function samples(lines: readonly (readonly P3[])[]): P3[] {
@@ -215,10 +216,14 @@ const fan = (pts: readonly P3[], to: P3): Capsule[] => pts.map((p) => ({ a: p, b
 function approach(a: (t: number) => P3, b: (t: number) => P3): { d: number; t: number } {
   let d = Infinity;
   let first = Infinity;
-  for (let t = 0; t <= COURSE_S; t += COURSE_STEP_S) {
-    const x = p3Distance(a(t), b(t));
+  // Where the one is from the other, in steps – also passing by between two of them.
+  let was = sub(a(0), b(0));
+  for (let t = COURSE_STEP_S; t <= COURSE_S; t += COURSE_STEP_S) {
+    const is = sub(a(t), b(t));
+    const x = capsulesDistance([{ a: was, b: is, r: 0 }], [HERE]);
     if (x < SWARM_MIN_SEPARATION_M && first === Infinity) first = t;
     d = Math.min(d, x);
+    was = is;
   }
   return { d, t: first };
 }
@@ -728,9 +733,10 @@ export class SwarmWays {
 
   /**
    * Its climb owed (see `owes`), where it waits for it at the latest – its next hold (flying on with
-   * its mission), where it was sent (repositioning), or where it holds – with the drift of a drone
-   * that stops next to it meanwhile; null when it owes none, or lands by itself first (its mission
-   * ends). Flying on to where it climbs, its climb is counted as from arriving there (`OWED_CLIMB_R`);
+   * its mission), where it was sent (repositioning), where it holds, or anywhere it may stop, told to
+   * stop – with the drift of a drone that stops next to it meanwhile; null when it owes none, or lands
+   * by itself first (its mission ends). Flying on to where it climbs, its climb is counted as from
+   * arriving there (`OWED_CLIMB_R`);
    * holding (see `holding` – in HOLD, where it was sent, or at a hold of its mission), as it would
    * be sent now: no wider than the climb it is then sent, or members holding near each other, each
    * owed its climb, would each wait for the others' (a climb's top a step above another's, 11 m
@@ -740,7 +746,9 @@ export class SwarmWays {
     if (b.owed !== undefined) return b.owed;
     const f = b.fix;
     let out: Capsule[] | null = null;
-    if (b.owesClimb && f?.inAir && b.returnAlt !== null) {
+    if (b.owesClimb && f?.inAir && b.returnAlt !== null && b.sent && this.stopping(b.id)) {
+      out = wall(samples(b.sent.vol.map((c) => [c.a, c.b])), b.returnAlt).map((c) => ({ ...c, r: c.r + REST_DRIFT_M }));
+    } else if (b.owesClimb && f?.inAir && b.returnAlt !== null) {
       const held = this.holding(b.id);
       const r = !held && f.mode === 'MISSION' ? this.routeAhead(b, false) : null;
       const at = held ? null : r ? (r.toHold ? r.pts[r.pts.length - 1]! : null) : f.mode === 'GUIDED' && b.goto && p3Distance(f.p, b.goto) > 1 ? b.goto : null;
@@ -898,6 +906,12 @@ export class SwarmWays {
     if (f.mode === 'HOLD') return true;
     if (f.mode === 'GUIDED') return !b.goto || p3Distance(f.p, b.goto) < 1.5;
     return f.mode === 'MISSION' && this.atHold(b);
+  }
+
+  /** Whether the drone flies on along its way: its mission's route to its next hold (or the end), or to where it was sent. */
+  fliesOn(droneId: string): boolean {
+    const b = this.bodies.get(droneId);
+    return !!b && !!this.line(b) && !this.holding(droneId);
   }
 
   /** Whether a command that stops the drone where it is (a pause, a hold) is on its way to it – not confirmed yet. */
@@ -1208,8 +1222,8 @@ export class SwarmWays {
     const f = b.fix!;
     const line = this.line(b);
     const age = Math.max(0, now - f.at) / 1000;
-    const brake = f.pace < 1 ? 0 : brakeM(f.speed);
-    const slowS = brake > 0 ? (2 * brake) / f.pace : 1;
+    const brake = brakeM(f.speed);
+    const slowS = (2 * brake) / Math.max(f.pace, 1);
     return (t) => {
       // Slowing down evenly from `stopS` on.
       const left = 1 - Math.min(1, Math.max(0, t - stopS) / slowS);

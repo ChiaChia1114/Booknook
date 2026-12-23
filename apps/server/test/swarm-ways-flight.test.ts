@@ -1,7 +1,7 @@
 /**
  * Formations told to pause, climb to their return altitudes or land, together – flown. `SwarmWays` is
- * asked as `SwarmService.advance` asks it: each member is told once that is clear – held back, it flies
- * on to its next hold, or is stopped first where flying on would be the nearer of the two. The drones are
+ * asked as `SwarmService.advance` asks it: each member is told once that is clear – its climb or landing
+ * held back, it is stopped first, once that is clear or flying on would be the nearer of the two. The drones are
  * a simple model of the simulator's: they take a moment to change their speed and hold where they were
  * as they switched to HOLD; their link has a delay, and they say where they are a few times a second, a
  * little off. Every member is to be told, and no two to come nearer than 10 m – or, where the plan has
@@ -176,11 +176,13 @@ function fly(c: Case): { toldAt: (number | null)[]; nearestM: number; plannedM: 
       }
       const vol = ways.volume(d.id, c.told, timing)!;
       if (ways.blockerOf(vol, undefined, now)) {
-        if (ways.stopping(d.id) || !ways.nearerOnward(d.id, timing, undefined, now)) continue;
+        const nearer = !!ways.nearerOnward(d.id, timing, undefined, now);
         if (c.told !== 'pause') {
-          send(d, 'pause', ways.volume(d.id, 'pause', timing)!.all, () => takes(d, 'HOLD', { ...d.p }));
+          const stop = ways.volume(d.id, 'pause', timing)!;
+          if (!ways.stopping(d.id) && ways.fliesOn(d.id) && (nearer || !ways.blockerOf(stop, undefined, now))) send(d, 'pause', stop.all, () => takes(d, 'HOLD', { ...d.p }));
           continue;
         }
+        if (!nearer) continue;
       }
       d.toldAt = (now - since) / 1000;
       ways.owes(d.id, false);

@@ -603,3 +603,53 @@ describe('swarm members kept apart from one whose data link is lost', () => {
     expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(MIN_M);
   }, 300_000);
 });
+
+describe('steps told to a swarm in flight, all of it heard', () => {
+  /** How far a drone has still to go on the leg north, before its next sync point (m). */
+  const toHold = (d: Drone) => haversineDistance(d.sim.telemetry(), at(0, 300));
+
+  it('"Pause all" in a column 11 m apart, long before the next sync point: each stops at once, none nearer to another than planned – and all land from there', async () => {
+    const { op, used } = await launch('Column 11 m', LINE_HOMES, { ...formation('column', 0), spacingM: 11 }, 40);
+    const tracks = trueTracks(used);
+    const from = Date.now();
+    try {
+      const paused = await action(op, 'pause');
+      expect(paused.statusCode, paused.body).toBe(200);
+      await waitFor(() => (used.every((d) => d.sim.mode === 'HOLD' && still(d)) ? true : null), 5_000);
+      for (const d of used) expect(toHold(d), d.name).toBeGreaterThan(80);
+      expect(latest(op.id).members.map((m) => [m.state, m.message])).toEqual(used.map(() => ['paused', null]));
+      expect((await action(op, 'land')).statusCode).toBe(200);
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      await landed(used);
+    } finally {
+      tracks.stop();
+    }
+    const closest = tracks.closest(from);
+    expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(MIN_M);
+  }, 300_000);
+
+  it('"Land all" in a column flown stacked – 4 m apart from above, 10 m between their altitudes: those behind stop where they are, and land one after the other – none through the air another still holds in', async () => {
+    const { op, used } = await launch('Stacked column', LINE_HOMES, { ...formation('column', 10), spacingM: 4 }, 40);
+    const tracks = trueTracks(used);
+    const from = Date.now();
+    try {
+      const landing = await action(op, 'land');
+      expect(landing.statusCode, landing.body).toBe(200);
+      // One held back from landing stops first, saying why, long before its next sync point.
+      const says = /^Lands once that keeps it at least 10 m from where Col-\d may still go – stopped where it is until then(: flying on would take it nearer to where Col-\d may have stopped)?$/;
+      await waitFor(() => swarmUpdates(op.id).find((u) => u.members.some((m) => says.test(m.message ?? ''))), 5_000);
+      await waitFor(() => (used.every((d) => d.sim.mode !== 'MISSION') ? true : null), 5_000);
+      for (const d of used) expect(toHold(d), d.name).toBeGreaterThan(80);
+      const done = await finalState(op.id);
+      expect(done.state, done.message ?? '').toBe('completed');
+      expect(done.members.map((m) => m.state)).toEqual(used.map(() => 'done'));
+      await landed(used);
+      expect(used.filter((d) => d.taken.includes('mission_pause')).length).toBeGreaterThan(0);
+    } finally {
+      tracks.stop();
+    }
+    const closest = tracks.closest(from);
+    expect(closest.distanceM, JSON.stringify(closest)).toBeGreaterThanOrEqual(MIN_M);
+  }, 300_000);
+});
