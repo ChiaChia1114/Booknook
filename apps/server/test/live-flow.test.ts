@@ -7,7 +7,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import { encodeLinkVideoFrame, decodeLiveVideoFrame } from '@athena-sky/shared';
+import { encodeLinkVideoFrame, decodeLiveVideoFrame, type Telemetry } from '@athena-sky/shared';
 import { HOLD_AFTER_MS, INITIAL_LATEST_WINDOW } from '../src/realtime/flow';
 import { addMember, api, runQueueWaitMs, signup, startServer, Viewer, waitFor, type Session, type TestServer } from './helpers';
 
@@ -383,6 +383,31 @@ describe('Live link: a drone with a slow uplink', () => {
     expect(got[0]!.got - got[0]!.at).toBeGreaterThan(UPLINK_MS - 150);
     d.stop();
     v.close();
+  });
+
+  it('what places its positions in time (the separation check) is given when each was made – or that this is not known: before it told its time, and from its clock being set back until it tells it anew', async () => {
+    const UPLINK_MS = 1000;
+    const SKEW = 30_000;
+    const BACK_MS = 5000;
+    const d = await rawDrone('Placed', { skew: SKEW, uplink: UPLINK_MS, helloTime: false });
+    const got: { t: number; at: number | null }[] = [];
+    const on = (_org: string, id: string, t: Telemetry, at: number | null) => id === d.id && got.push({ t: t.t, at });
+    s.ctx.hub.events.on('telemetry', on);
+    await waitFor(() => got.filter((g) => g.at !== null).length >= 15, 20_000);
+    d.setSkew(SKEW - BACK_MS);
+    // What it sends comes in order: its stamps go back with the first one of the clock set back.
+    const back = () => got.findIndex((g, i) => i > 0 && g.t < got[i - 1]!.t - BACK_MS / 2);
+    await waitFor(() => back() > 0 && got.length >= back() + 50, 20_000);
+    s.ctx.hub.events.off('telemetry', on);
+    d.stop();
+    const first = back();
+    // Its first ones came before its first answer to a probe; from its clock being set back until
+    // its next answer, the bound known would place what it sends 5 s too early – 50 m at 10 m/s.
+    expect(got[0]!.at).toBeNull();
+    expect(got[first]!.at).toBeNull();
+    expect(got.slice(first).filter((g) => g.at !== null).length).toBeGreaterThan(10);
+    // Where it is told, it is when it really was.
+    for (const [i, g] of got.entries()) if (g.at !== null) expect(Math.abs(g.at - (g.t - (i < first ? SKEW : SKEW - BACK_MS)))).toBeLessThan(150);
   });
 
   it('…nor when its uplink becomes slower after its hello (its first data count as made no later than the connection was accepted)', async () => {

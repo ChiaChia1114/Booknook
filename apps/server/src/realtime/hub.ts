@@ -158,6 +158,8 @@ interface DroneConn extends DroneMeta {
   videoTimer: NodeJS.Timeout | null;
   /** When the latest telemetry sample was taken, in the cloud's clock. */
   telemetryAt: number | null;
+  /** The drone's own time of its latest telemetry; `back`: its clock was set back since it last answered a probe (see `madeAt`). */
+  stamped: { t: number; back: boolean };
   /** When the latest telemetry sample arrived (see `onTelemetry`). */
   heardAt: number | null;
   /**
@@ -227,6 +229,8 @@ const MAX_EARLY = 256;
 const DRONE_PROBE_MS = 2000;
 const MAX_DRONE_PROBES = 16;
 const DRONE_PROBE_GIVE_UP_MS = 30_000;
+/** A telemetry sample stamped this much (ms) before the one it came after: the drone's clock was set back (see `Hub.madeAt`). */
+const CLOCK_BACK_MS = 500;
 /**
  * What may wait in a drone's socket before what can be skipped is (clock probes, manual control –
  * the next one replaces it): a busy downlink is never made busier.
@@ -271,7 +275,8 @@ function toBuffer(data: RawData): Buffer {
 
 /** What other services (UTM monitor, swarm controller) can observe on the hub. */
 export interface HubEvents {
-  telemetry: [orgId: string, droneId: string, telemetry: Telemetry];
+  /** What a drone says. `at`: when it was made, in the cloud's clock – null while that is not known (see `Hub.madeAt`). */
+  telemetry: [orgId: string, droneId: string, telemetry: Telemetry, at: number | null];
   progress: [orgId: string, droneId: string, seq: number, total: number];
   online: [orgId: string, droneId: string];
   offline: [orgId: string, droneId: string];
@@ -416,6 +421,7 @@ export class Hub {
       videoSwitchedAt: 0,
       videoTimer: null,
       telemetryAt: null,
+      stamped: { t: -Infinity, back: false },
       heardAt: null,
       progress: null,
       progressAt: null,
@@ -731,8 +737,12 @@ export class Hub {
     conn.heardAt = heard;
     conn.telemetry = t;
     // A sample without its time (`t`) is taken as made by its arrival alone.
-    conn.telemetryAt = this.cloudTime(conn, typeof msg.t === 'number' ? t.t : NaN);
-    this.fire('telemetry', conn.orgId, conn.droneId, t);
+    const stamp = typeof msg.t === 'number' ? t.t : NaN;
+    // The link keeps the order things are sent in: a time well before the last means its clock was set back.
+    if (stamp < conn.stamped.t - CLOCK_BACK_MS) conn.stamped.back = true;
+    if (Number.isFinite(stamp)) conn.stamped.t = stamp;
+    conn.telemetryAt = this.cloudTime(conn, stamp, heard);
+    this.fire('telemetry', conn.orgId, conn.droneId, t, this.madeAt(conn, stamp, heard));
     // A flight belongs to the loaded mission only while that mission is being flown; its
     // pilot is whoever holds control, else whoever sent the command that started it.
     if (conn.mission && t.mode === 'MISSION') this.setMissionRunning(conn, true);
@@ -1458,6 +1468,17 @@ export class Hub {
   }
 
   /**
+   * As `cloudTime`, for what places a drone's reports in time (the separation check) – null where
+   * that is not known: until it has told its time, for a report without one, and from its clock
+   * being set back until it answers the next probe (it would be placed as much too early as the
+   * clock was set back).
+   */
+  private madeAt(conn: DroneConn, droneTime: number, recv: number): number | null {
+    if (conn.stamped.back || conn.clock.bound(recv) === null || conn.clock.rtt === null || !Number.isFinite(droneTime)) return null;
+    return this.cloudTime(conn, droneTime, recv);
+  }
+
+  /**
    * The drone's round trip as last measured – at least as long as the oldest probe waiting for its
    * answer (sent after the last one answered: see `onDronePong`).
    */
@@ -1478,8 +1499,10 @@ export class Hub {
     // waiting, nor make its round trip look longer than this one shows (see `droneRtt`).
     for (const [id, at] of conn.probes) if (at <= sentAt) conn.probes.delete(id);
     conn.rtt = now - sentAt;
-    if (typeof msg.t === 'number') conn.clock.sample(sentAt, msg.t, now);
-    else conn.clock.roundTrip(sentAt, now);
+    if (typeof msg.t === 'number') {
+      conn.clock.sample(sentAt, msg.t, now);
+      conn.stamped.back = false;
+    } else conn.clock.roundTrip(sentAt, now);
   }
 
   // =======================================================================================
@@ -1987,22 +2010,26 @@ export class Hub {
   }
 
   /**
-   * The organisation's connected drones, by name: their name and latest telemetry – from what the
-   * hub holds (nothing read), for what looks at them with every update (e.g. the separation check).
+   * The organisation's connected drones, in no order – from what the hub holds (nothing read,
+   * nothing sorted), for what looks at them with every update (e.g. the separation check).
    */
-  connectedDrones(orgId: string): { droneId: string; name: string; telemetry: Telemetry | null }[] {
-    return this.connectedConns(orgId).map((conn) => ({ droneId: conn.droneId, name: conn.name, telemetry: conn.telemetry }));
+  connectedDrones(orgId: string): readonly { readonly droneId: string; readonly name: string }[] {
+    return this.connsOf(orgId);
   }
 
+  /** The organisation's connected drones, by name – as the database orders names (see binaryCompare). */
   private connectedConns(orgId: string): DroneConn[] {
+    return this.connsOf(orgId).sort((a, b) => binaryCompare(a.name, b.name) || binaryCompare(a.droneId, b.droneId));
+  }
+
+  private connsOf(orgId: string): DroneConn[] {
     const out: DroneConn[] = [];
     for (const id of this.orgDrones.get(orgId) ?? []) {
       const conn = this.drones.get(id);
       // A deleted drone is gone, even while its link is still closing.
       if (conn && !conn.removed) out.push(conn);
     }
-    // As the database orders names (see binaryCompare).
-    return out.sort((a, b) => binaryCompare(a.name, b.name) || binaryCompare(a.droneId, b.droneId));
+    return out;
   }
 
   onlineUsers(orgId: string): OnlineUser[] {

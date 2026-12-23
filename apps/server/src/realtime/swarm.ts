@@ -1883,6 +1883,14 @@ export class SwarmService {
     return !!x && x === this.flownWith(b);
   }
 
+  /**
+   * The operation a drone flies as one of now – the same for every drone of it (see
+   * `sameOperation`) – or null. The UTM monitor keeps it with each position it checks.
+   */
+  operationFlown(droneId: string): object | null {
+    return this.flownWith(droneId);
+  }
+
   /** The ways of the operation a drone flies as one of (see `sameOperation`), or null. */
   private flownWith(droneId: string): SwarmWays | null {
     const op = this.opOf(droneId);

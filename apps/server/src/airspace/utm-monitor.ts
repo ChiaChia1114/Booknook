@@ -9,6 +9,7 @@ import type { AirspaceZoneDto, AuthGeometry, BBox, NotificationCategory, Notific
 import { haversineDistance, lerpLon, shapeDistanceM, type Shape } from '@athena-sky/shared';
 import { runSliced, type Steps } from '../lib/slice';
 import { MONITOR_WORK, workOwner } from '../lib/turns';
+import { binaryCompare } from '../lib/util';
 import type { Db } from '../db/database';
 import { parseJson } from '../db/database';
 import { getOrgSettings } from '../orgs/org-service';
@@ -65,26 +66,145 @@ const REFRESH_MS = 10_000;
 /** Whether a point lies in a box (near the antimeridian: yes). */
 const inBox = (b: BBox, p: { lat: number; lon: number }) => boxesOverlap(b, { minLat: p.lat, maxLat: p.lat, minLon: p.lon, maxLon: p.lon });
 
-/** A position of a drone when its telemetry arrived. */
+/** A position of a drone. */
 interface Fix {
+  /**
+   * When it was there, in the cloud's clock: when that was made (see `HubEvents.telemetry`) – while
+   * that is not known (`timed` false), when it came.
+   */
   t: number;
+  timed: boolean;
   lat: number;
   lon: number;
   altMsl: number;
+  inAir: boolean;
+  /**
+   * The swarm operation it flew as one of (see `SwarmService.operationFlown`) as this came – until the
+   * next: two drones are held to a swarm's separation only where both flew as one then, not by what
+   * they are now (one that has landed, or left the operation since, flew with it before).
+   */
+  swarm: object | null;
 }
 
-/** Position on a drone's recent track at time `s` (linear between fixes, held beyond them). */
-function fixAt(track: Fix[], s: number): Fix {
-  if (s <= track[0]!.t) return track[0]!;
-  for (let i = 1; i < track.length; i++) {
-    const b = track[i]!;
-    if (s <= b.t) {
-      const a = track[i - 1]!;
-      const f = b.t > a.t ? (s - a.t) / (b.t - a.t) : 1;
-      return { t: s, lat: a.lat + (b.lat - a.lat) * f, lon: lerpLon(a.lon, b.lon, f), altMsl: a.altMsl + (b.altMsl - a.altMsl) * f };
-    }
+/** The recent positions of a drone. */
+interface Track {
+  /** In the order they were made (see `TRACK_KEEP_MS`). */
+  fixes: Fix[];
+  /**
+   * The box they lie in – it may be larger: older ones too, until it is measured again (every
+   * longitude if they lie on both sides of the antimeridian). Drones elsewhere are not measured.
+   */
+  box: BBox;
+  /** How many of those in the box have gone since. */
+  gone: number;
+}
+
+/** The box positions lie in (see `Track.box`). */
+function boxOf(fixes: readonly Fix[]): BBox {
+  const b = { minLat: 90, maxLat: -90, minLon: 180, maxLon: -180 };
+  for (const f of fixes) widen(b, f);
+  return b;
+}
+
+function widen(b: BBox, f: Fix): void {
+  b.minLat = Math.min(b.minLat, f.lat);
+  b.maxLat = Math.max(b.maxLat, f.lat);
+  b.minLon = Math.min(b.minLon, f.lon);
+  b.maxLon = Math.max(b.maxLon, f.lon);
+}
+
+/** Positions of a drone are kept this long (ms, by when they were made): one drone's may come this much later than another's. */
+export const TRACK_KEEP_MS = 20_000;
+/** …and at most this many. */
+const TRACK_MAX = 400;
+/** Not interpolated across a gap in a drone's telemetry longer than this (ms). */
+const TRACK_GAP_MS = 3000;
+
+/** The index of the first fix made at `s` or later (the track's length if none). */
+function firstFrom(track: Fix[], s: number): number {
+  let lo = 0;
+  let hi = track.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (track[mid]!.t < s) lo = mid + 1;
+    else hi = mid;
   }
-  return track[track.length - 1]!;
+  return lo;
+}
+
+/**
+ * Position on a drone's track at time `s` (linear between fixes; in the air if it was at either):
+ * null outside the track or within a gap of it (`TRACK_GAP_MS`) – where it was then is not known.
+ */
+function fixAt(track: Fix[], s: number): Fix | null {
+  if (!track.length || s < track[0]!.t || s > track[track.length - 1]!.t) return null;
+  const i = firstFrom(track, s);
+  const b = track[i]!;
+  if (b.t === s || i === 0) return b;
+  const a = track[i - 1]!;
+  if (b.t - a.t > TRACK_GAP_MS) return null;
+  const f = (s - a.t) / (b.t - a.t);
+  return { t: s, timed: a.timed, lat: a.lat + (b.lat - a.lat) * f, lon: lerpLon(a.lon, b.lon, f), altMsl: a.altMsl + (b.altMsl - a.altMsl) * f, inAir: a.inAir || b.inAir, swarm: a.swarm };
+}
+
+/** Whether two drones flew as one swarm operation all along `lo`–`hi` (see `Fix.swarm`). */
+function oneSwarmAlong(a: Fix[], b: Fix[], lo: number, hi: number): boolean {
+  const g = fixAt(a, lo)?.swarm;
+  if (!g) return false;
+  for (const track of [a, b]) {
+    for (let i = Math.max(0, firstFrom(track, lo) - 1); i < track.length && track[i]!.t <= hi; i++) if (track[i]!.swarm !== g) return false;
+  }
+  return true;
+}
+
+/** How far a drone flew (horizontally, m) between `from` and `to` along its track – a bound of how far it can have been from where it was at either. */
+function flown(track: Fix[], from: number, to: number): number {
+  let d = 0;
+  let prev = fixAt(track, from);
+  for (let i = firstFrom(track, from); i < track.length; i++) {
+    const f = track[i]!;
+    if (f.t <= from) continue;
+    if (f.t >= to) break;
+    if (prev) d += haversineDistance(prev, f);
+    prev = f;
+  }
+  const end = fixAt(track, to);
+  if (prev && end) d += haversineDistance(prev, end);
+  return d;
+}
+
+/**
+ * The closest two drones came within the separation they are held to – a swarm's where both flew as
+ * one operation then, else the fleet's – between `from` and `to`, where both tracks are known: null
+ * if they did not. (Not across a gap: `from`–`to` holds none of the first's.)
+ */
+function closestAlong(mine: Fix[], theirs: Fix[], from: number, to: number): { h: number; v: number } | null {
+  const lo = Math.max(from, theirs[0]!.t);
+  const hi = Math.min(to, theirs[theirs.length - 1]!.t);
+  if (lo > hi) return null;
+  const a1 = fixAt(mine, hi);
+  const b1 = fixAt(theirs, hi);
+  if (a1 && b1) {
+    // Too far apart to have come close in between: each was at most as far from where it was then
+    // as it flew.
+    const reach = oneSwarmAlong(mine, theirs, lo, hi) ? SWARM_SEPARATION_HORIZONTAL_M : SEPARATION_HORIZONTAL_M;
+    if (haversineDistance(a1, b1) - flown(mine, lo, hi) - flown(theirs, lo, hi) >= reach) return null;
+  }
+  let closest: { h: number; v: number } | null = null;
+  const steps = Math.min(60, Math.max(1, Math.ceil((hi - lo) / 100)));
+  for (let k = 0; k <= steps; k++) {
+    const at = lo + ((hi - lo) * k) / steps;
+    const a = fixAt(mine, at);
+    const b = fixAt(theirs, at);
+    if (!a?.inAir || !b?.inAir) continue;
+    const swarm = !!a.swarm && a.swarm === b.swarm;
+    const maxH = swarm ? SWARM_SEPARATION_HORIZONTAL_M : SEPARATION_HORIZONTAL_M;
+    const maxV = swarm ? SWARM_SEPARATION_VERTICAL_M : SEPARATION_VERTICAL_M;
+    const h = haversineDistance(a, b);
+    const v = Math.abs(a.altMsl - b.altMsl);
+    if (h < maxH && v < maxV && (!closest || Math.hypot(h, v) < Math.hypot(closest.h, closest.v))) closest = { h, v };
+  }
+  return closest;
 }
 
 interface Condition {
@@ -96,6 +216,7 @@ interface Condition {
 interface PairCondition extends Condition {
   orgId: string;
   /** The drone the alert is about and the other one, as first said. */
+  droneId: string;
   name: string;
   otherId: string;
   otherName: string;
@@ -136,8 +257,8 @@ export interface UtmMonitorOptions {
 
 export class UtmMonitor {
   private readonly lastCheck = new Map<string, number>();
-  /** Last positions of every drone (server time), to check separation between two updates. */
-  private readonly recent = new Map<string, Fix[]>();
+  /** Recent positions of every drone, to check separation along them. */
+  private readonly recent = new Map<string, Track>();
   /** Active conditions by drone, then by condition key. */
   private readonly active = new Map<string, Map<string, Condition>>();
   /** Loss-of-separation conditions by pair key (sorted drone ids). */
@@ -164,14 +285,17 @@ export class UtmMonitor {
       hub: Hub;
       airspace: AirspaceService;
       notifications: NotificationService;
-      /** True when both drones fly as one swarm operation (see `SwarmService.sameOperation`). */
-      sameSwarm?: (a: string, b: string) => boolean;
+      /**
+       * The swarm operation a drone flies as one of now – the same for every drone of it (see
+       * `SwarmService.operationFlown`) – or null: drones flying as one are held to a swarm's separation.
+       */
+      swarmOf?: (droneId: string) => object | null;
     },
     opts: UtmMonitorOptions = {},
   ) {
     this.intervalMs = opts.intervalMs ?? 2000;
     this.clearAfterMs = opts.clearAfterMs ?? 10_000;
-    deps.hub.events.on('telemetry', (orgId, droneId, t) => this.onTelemetry(orgId, droneId, t));
+    deps.hub.events.on('telemetry', (orgId, droneId, t, at) => this.onTelemetry(orgId, droneId, t, at));
     deps.hub.events.on('event', (orgId, droneId, e) => this.onDroneEvent(orgId, droneId, e));
     deps.hub.events.on('offline', (orgId, droneId) => this.clearDrone(orgId, droneId));
   }
@@ -387,15 +511,38 @@ export class UtmMonitor {
     return out;
   }
 
-  private onTelemetry(orgId: string, droneId: string, t: Telemetry): void {
+  private onTelemetry(orgId: string, droneId: string, t: Telemetry, at: number | null = null): void {
     const now = Date.now();
-    const track = this.recent.get(droneId) ?? [];
-    track.push({ t: now, lat: t.lat, lon: t.lon, altMsl: t.altMsl });
-    if (track.length > 8) track.shift();
-    this.recent.set(droneId, track);
+    const timed = at !== null && Number.isFinite(at);
+    const fix: Fix = { t: timed ? at : now, timed, lat: t.lat, lon: t.lon, altMsl: t.altMsl, inAir: t.inAir, swarm: this.deps.swarmOf?.(droneId) ?? null };
+    let track = this.recent.get(droneId);
+    // Those placed by when they came and those placed by when they were made are not in one order
+    // (it has just told its time, say): the track starts anew.
+    if (!track || track.fixes[0]!.timed !== timed) {
+      track = { fixes: [], box: boxOf([]), gone: 0 };
+      this.recent.set(droneId, track);
+    }
+    // In the order the positions were made (what a link delays comes later; a time told better
+    // since may put one before the last).
+    const fixes = track.fixes;
+    let i = fixes.length;
+    while (i > 0 && fixes[i - 1]!.t > fix.t) i--;
+    fixes.splice(i, 0, fix);
+    widen(track.box, fix);
+    const newest = fixes[fixes.length - 1]!.t;
+    let old = 0;
+    while (old < fixes.length - 1 && (newest - fixes[old]!.t > TRACK_KEEP_MS || fixes.length - old > TRACK_MAX)) old++;
+    if (old) {
+      fixes.splice(0, old);
+      track.gone += old;
+      if (track.gone > fixes.length) {
+        track.box = boxOf(fixes);
+        track.gone = 0;
+      }
+    }
     // Separation is checked with every update, along the stretch flown since the previous one:
     // two drones passing each other between updates are caught too.
-    this.checkSeparation(orgId, droneId, this.deps.hub.droneName(droneId) ?? 'Drone', t, now);
+    if (i >= old) this.checkSeparation(orgId, droneId, this.deps.hub.droneName(droneId) ?? 'Drone', fixes, i - old, now);
     if (now - (this.lastCheck.get(droneId) ?? 0) < this.intervalMs) return;
     const name = this.deps.hub.droneName(droneId) ?? 'Drone';
     const found = this.detect(orgId, droneId, name, t, now);
@@ -423,76 +570,61 @@ export class UtmMonitor {
     }
   }
 
-  private checkSeparation(orgId: string, droneId: string, name: string, t: Telemetry, now: number): void {
-    const mine = this.recent.get(droneId);
-    if (!mine?.length) return;
-    const cur = mine[mine.length - 1]!;
-    const prev = mine.length > 1 ? mine[mine.length - 2]! : null;
-    // The stretch since the previous update (not across a gap in the telemetry).
-    const from = prev && cur.t - prev.t <= 3000 ? prev.t : cur.t;
+  /**
+   * Separation along the stretch of a drone's track (`mine`) round its fix `i` – from the one before
+   * to the one after it, not across a gap – against each other drone's track, where that is known:
+   * where another's positions come later (a slower link), what is not known of it yet is checked as
+   * they come – against this track then (positions are kept `TRACK_KEEP_MS`).
+   */
+  private checkSeparation(orgId: string, droneId: string, name: string, mine: Fix[], i: number, now: number): void {
+    const fix = mine[i]!;
+    const prev = i > 0 ? mine[i - 1]! : null;
+    const next = i < mine.length - 1 ? mine[i + 1]! : null;
+    const from = prev && fix.t - prev.t <= TRACK_GAP_MS ? prev.t : fix.t;
+    const to = next && next.t - fix.t <= TRACK_GAP_MS ? next.t : fix.t;
+    // On the ground all along: close to none.
+    const aloft = fix.inAir || (from < fix.t && prev!.inAir) || (to > fix.t && next!.inAir);
+    // Only those that have been near where it flew are measured (see `Track.box`).
+    const around = grow(boxOf(mine.slice(from < fix.t ? i - 1 : i, (to > fix.t ? i + 1 : i) + 1)), SEPARATION_HORIZONTAL_M + 1);
     // Only the drones connected now can have come close (what the hub holds – nothing is read with
-    // every update, however many drones the organisation has); a closeness reported with one that
-    // is no longer connected is cleared below.
-    const checked = new Set<string>();
-    for (const other of this.deps.hub.connectedDrones(orgId)) {
+    // every update, however many drones the organisation has).
+    const close: { droneId: string; name: string; closest: { h: number; v: number } }[] = [];
+    for (const other of aloft ? this.deps.hub.connectedDrones(orgId) : []) {
       if (other.droneId === droneId) continue;
-      const key = [droneId, other.droneId].sort().join('|');
-      checked.add(key);
-      const o = other.telemetry;
-      const theirs = this.recent.get(other.droneId);
-      const swarm = this.deps.sameSwarm?.(droneId, other.droneId) ?? false;
-      const maxH = swarm ? SWARM_SEPARATION_HORIZONTAL_M : SEPARATION_HORIZONTAL_M;
-      const maxV = swarm ? SWARM_SEPARATION_VERTICAL_M : SEPARATION_VERTICAL_M;
-      let closest: { h: number; v: number } | null = null;
-      if (t.inAir && !!o?.inAir && now - o.t < 10_000 && theirs?.length) {
-        const a0 = fixAt(mine, from);
-        const b0 = fixAt(theirs, from);
-        const b1 = fixAt(theirs, cur.t);
-        // Too far apart to have come close in between.
-        const moved = haversineDistance(a0, cur) + haversineDistance(b0, b1);
-        if (haversineDistance(cur, b1) - moved < maxH) {
-          const steps = Math.min(30, Math.max(1, Math.ceil((cur.t - from) / 100)));
-          for (let k = 0; k <= steps; k++) {
-            const at = from + ((cur.t - from) * k) / steps;
-            const a = fixAt(mine, at);
-            const b = fixAt(theirs, at);
-            const h = haversineDistance(a, b);
-            const v = Math.abs(a.altMsl - b.altMsl);
-            if (h < maxH && v < maxV && (!closest || Math.hypot(h, v) < Math.hypot(closest.h, closest.v))) closest = { h, v };
-          }
-        }
-      }
-      const c = this.pairs.get(key);
-      if (closest) {
-        if (c) {
-          // Closer than so far: said (see `tellClosest`).
-          c.lastSeen = now;
-          if (Math.hypot(closest.h, closest.v) < Math.hypot(c.closest.h, c.closest.v)) c.closest = closest;
-          this.tellClosest(c, now);
-          continue;
-        }
-        const said = separationSaid({ name, otherId: other.droneId, otherName: other.name, closest });
-        const n = this.deps.notifications.create(orgId, { level: 'warning', category: 'separation', code: 'loss_of_separation', droneId, title: 'Loss of separation', ...said });
-        this.pairs.set(key, {
-          orgId,
-          notificationId: n.id,
-          lastSeen: now,
-          name,
-          otherId: other.droneId,
-          otherName: other.name,
-          closest,
-          said: said.message,
-          told: Math.hypot(closest.h, closest.v),
-          toldAt: now,
-        });
-      } else if (c && now - c.lastSeen > this.clearAfterMs) {
-        this.endPair(key, c, now);
-      }
+      const track = this.recent.get(other.droneId);
+      const closest = track && boxesOverlap(track.box, around) ? closestAlong(mine, track.fixes, from, to) : null;
+      if (closest) close.push({ droneId: other.droneId, name: other.name, closest });
     }
+    if (close.length > 1) close.sort((a, b) => binaryCompare(a.name, b.name) || binaryCompare(a.droneId, b.droneId));
+    for (const { closest, ...other } of close) {
+      const key = [droneId, other.droneId].sort().join('|');
+      const c = this.pairs.get(key);
+      if (c) {
+        // Closer than so far: said (see `tellClosest`).
+        c.lastSeen = now;
+        if (Math.hypot(closest.h, closest.v) < Math.hypot(c.closest.h, c.closest.v)) c.closest = closest;
+        this.tellClosest(c, now);
+        continue;
+      }
+      const said = separationSaid({ name, otherId: other.droneId, otherName: other.name, closest });
+      const n = this.deps.notifications.create(orgId, { level: 'warning', category: 'separation', code: 'loss_of_separation', droneId, title: 'Loss of separation', ...said });
+      this.pairs.set(key, {
+        orgId,
+        notificationId: n.id,
+        lastSeen: now,
+        droneId,
+        name,
+        otherId: other.droneId,
+        otherName: other.name,
+        closest,
+        said: said.message,
+        told: Math.hypot(closest.h, closest.v),
+        toldAt: now,
+      });
+    }
+    // Not close for a while (the other apart, on the ground, or no longer connected): it ends.
     for (const [key, c] of this.pairs) {
-      if (checked.has(key) || c.orgId !== orgId || !key.split('|').includes(droneId)) continue;
-      // The other drone is no longer connected: not close now.
-      if (now - c.lastSeen > this.clearAfterMs) this.endPair(key, c, now);
+      if ((c.droneId === droneId || c.otherId === droneId) && now - c.lastSeen > this.clearAfterMs) this.endPair(key, c, now);
     }
   }
 
@@ -547,6 +679,6 @@ export class UtmMonitor {
     this.active.delete(droneId);
     this.lastCheck.delete(droneId);
     this.recent.delete(droneId);
-    for (const [key, c] of this.pairs) if (key.split('|').includes(droneId)) this.endPair(key, c, Date.now());
+    for (const [key, c] of this.pairs) if (c.droneId === droneId || c.otherId === droneId) this.endPair(key, c, Date.now());
   }
 }

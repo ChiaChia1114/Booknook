@@ -246,7 +246,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     });
   ctx.notifications = new NotificationService({ db, hub: ctx.hub, webhooks: ctx.webhooks, log: app.log });
   ctx.utm = new UtmMonitor(
-    { db, hub: ctx.hub, airspace: ctx.airspace, notifications: ctx.notifications, sameSwarm: (a, b) => ctx.swarms.sameOperation(a, b) },
+    { db, hub: ctx.hub, airspace: ctx.airspace, notifications: ctx.notifications, swarmOf: (id) => ctx.swarms.operationFlown(id) },
     opts.utm,
   );
   ctx.swarms = new SwarmService({ db, hub: ctx.hub, notifications: ctx.notifications, webhooks: ctx.webhooks, airspace: ctx.airspace, planner: ctx.planner, log: app.log });
